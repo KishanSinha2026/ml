@@ -1,0 +1,374 @@
+export type WorkspaceId =
+  | 'data-setup'
+  | 'data-intelligence'
+  | 'training-studio'
+  | 'model-intelligence'
+  | 'model-lifecycle';
+
+export type WorkflowStageId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+
+export type ConnectorEngine =
+  | 'postgresql'
+  | 'mysql'
+  | 'mariadb'
+  | 'sqlserver'
+  | 'oracle'
+  | 'snowflake'
+  | 'databricks'
+  | 'bigquery'
+  | 'redshift';
+
+export interface ConnectionRecord {
+  id: string;
+  name: string;
+  engine: ConnectorEngine;
+  category: 'Relational' | 'Cloud Warehouse' | 'Lakehouse';
+  environment: 'PROD' | 'STAGING' | 'DEV';
+  host: string;
+  database: string;
+  status: 'healthy' | 'warning' | 'error';
+  lastValidated: string;
+  tablesCount: number;
+  schemasCount: number;
+  readOnly: boolean;
+  details: Record<string, string | number | boolean>;
+}
+
+export interface SchemaColumn {
+  name: string;
+  dataType: 'INT' | 'FLOAT' | 'VARCHAR' | 'BOOLEAN' | 'DATE' | 'TIMESTAMP';
+  nullable: boolean;
+  isPrimaryKey?: boolean;
+  isForeignKey?: boolean;
+  isPii?: boolean;
+  description?: string;
+  uniqueCount: number;
+  missingPct: number;
+  sampleValues: string[];
+}
+
+export interface SchemaTable {
+  name: string;
+  schema: string;
+  type: 'TABLE' | 'VIEW';
+  rowCount: number;
+  description: string;
+  columns: SchemaColumn[];
+}
+
+export interface SchemaGroup {
+  name: string;
+  tables: SchemaTable[];
+}
+
+export interface JoinSpec {
+  id: string;
+  leftTable: string;
+  rightTable: string;
+  leftColumn: string;
+  rightColumn: string;
+  joinType: 'INNER' | 'LEFT' | 'RIGHT' | 'FULL';
+  cardinalityWarning?: string;
+}
+
+export type ProblemParadigm = 'supervised' | 'unsupervised';
+export type MLCategory =
+  | 'regression'
+  | 'classification'
+  | 'forecasting'
+  | 'clustering'
+  | 'anomaly_detection'
+  | 'recommendation';
+
+export type ColumnRole =
+  | 'Feature'
+  | 'Target'
+  | 'Identifier'
+  | 'Time'
+  | 'Group'
+  | 'Sample Weight'
+  | 'Excluded';
+
+export type SimpleRole = 'Skip' | 'X' | 'Y';
+
+export type PreparationMode = 'auto' | 'manual' | 'hybrid';
+
+export type ImputationMethod =
+  | 'none'
+  | 'mean'
+  | 'median'
+  | 'mode'
+  | 'constant'
+  | 'knn'
+  | 'ffill'
+  | 'bfill'
+  | 'drop_rows'
+  | 'drop_column'
+  | 'missing_indicator';
+
+export type OutlierMethod = 'iqr' | 'zscore' | 'modified_zscore' | 'percentile';
+export type OutlierTreatment = 'keep' | 'trim' | 'cap' | 'winsorize' | 'transform' | 'mark';
+export type EncodingMethod = 'none' | 'onehot' | 'ordinal' | 'frequency' | 'target_oof' | 'binary';
+export type ScalingMethod = 'none' | 'standard' | 'minmax' | 'robust' | 'maxabs';
+export type TransformMethod = 'none' | 'log1p' | 'power' | 'yeo_johnson' | 'box_cox';
+export type ImbalanceMethod = 'none' | 'class_weight' | 'oversample' | 'undersample' | 'smote' | 'threshold';
+
+export interface ColumnPrepConfig {
+  column: string;
+  enabled: boolean;
+  issue: string;
+  imputation: ImputationMethod;
+  constantValue?: string;
+  outlierMethod: OutlierMethod;
+  outlierTreatment: OutlierTreatment;
+  outlierParam: number;
+  encoding: EncodingMethod;
+  scaling: ScalingMethod;
+  transform: TransformMethod;
+  aiRecommendation: string;
+  expectedImpact: string;
+  accepted: boolean;
+}
+
+export interface EngineeredFeature {
+  id: string;
+  name: string;
+  formula: string;
+  type: 'arithmetic' | 'ratio' | 'date' | 'binning' | 'interaction' | 'lag' | 'rolling' | 'group_agg';
+  enabled: boolean;
+  leakageSafe: boolean;
+  note: string;
+}
+
+export interface DatasetRow {
+  [key: string]: string | number | boolean | null;
+}
+
+export type AlgorithmId =
+  | 'linear_regression'
+  | 'ridge'
+  | 'lasso'
+  | 'elastic_net'
+  | 'decision_tree'
+  | 'random_forest'
+  | 'gradient_boosting'
+  | 'xgboost'
+  | 'lightgbm'
+  | 'catboost'
+  | 'logistic_regression'
+  | 'svm'
+  | 'knn'
+  | 'naive_bayes'
+  | 'kmeans'
+  | 'dbscan'
+  | 'agglomerative'
+  | 'gmm'
+  | 'birch'
+  | 'arima'
+  | 'sarima'
+  | 'exp_smoothing'
+  | 'prophet'
+  | 'rf_lag'
+  | 'xgb_lag'
+  | 'lgbm_lag'
+  | 'isolation_forest'
+  | 'lof'
+  | 'one_class_svm'
+  | 'stat_anomaly'
+  | 'user_knn'
+  | 'item_knn'
+  | 'collab_filter'
+  | 'svd'
+  | 'als'
+  | 'mean_baseline';
+
+export interface AlgorithmCatalogItem {
+  id: AlgorithmId;
+  name: string;
+  category: MLCategory;
+  description: string;
+  useCases: string;
+  strengths: string[];
+  limitations: string[];
+  complexity: 'Low' | 'Medium' | 'High';
+  explainability: 'High' | 'Medium' | 'Low';
+  recommended: boolean;
+  recommendationReason: string;
+  defaultParams: Record<string, number | string | boolean>;
+  needsScaling: boolean;
+}
+
+export type SplitStrategy =
+  | 'random'
+  | 'stratified'
+  | 'group'
+  | 'time'
+  | 'kfold'
+  | 'stratified_kfold'
+  | 'group_kfold'
+  | 'timeseries_cv';
+
+export type ComputeProfileId = 'small' | 'medium' | 'large' | 'custom';
+
+export type ModelHealthStatus =
+  | 'Healthy Generalization'
+  | 'Possible Underfitting'
+  | 'Possible Overfitting'
+  | 'Weak and Unstable'
+  | 'Below Baseline'
+  | 'Insufficient Evidence'
+  | 'High Validation Variability';
+
+export interface ModelCandidateResult {
+  id: string;
+  runId: string;
+  experimentId: string;
+  algorithmId: AlgorithmId;
+  name: string;
+  isBaseline?: boolean;
+  isChampion?: boolean;
+  rank: number;
+  r2: number;
+  rmse: number;
+  mae: number;
+  mape: number;
+  explainedVariance: number;
+  maxError: number;
+  trainR2: number;
+  evalR2: number;
+  cvMean: number;
+  cvStd: number;
+  generalizationGap: number;
+  predictionCorr: number;
+  health: ModelHealthStatus;
+  healthExplanation: string;
+  durationMs: number;
+  modelSizeKb: number;
+  latencyMs: number;
+  explainabilityScore: number;
+  hyperparameters: Record<string, string | number | boolean>;
+  foldScores: number[];
+  biasProxy: number;
+  varianceProxy: number;
+  predictionPoints?: Array<{ actual: number; predicted: number; residual: number }>;
+  retrainSpread?: Array<{ iter: string; valR2: number }>;
+  featureImportances: Array<{
+    feature: string;
+    permutation: number;
+    permutationStd: number;
+    native: number;
+    shap: number;
+    coefficient?: number;
+  }>;
+  demoSource: boolean;
+  approvalStatus: 'Candidate' | 'Nominated' | 'Champion' | 'Rejected';
+}
+
+export interface AIRecommendation {
+  id: string;
+  stage: WorkflowStageId;
+  category: 'Data Quality' | 'Correlation' | 'Underfitting' | 'Overfitting' | 'Weak Predictive Signal' | 'Model Instability' | 'Configuration' | 'Leakage';
+  severity: 'High' | 'Medium' | 'Low';
+  title: string;
+  detectedIssue: string;
+  evidence: string;
+  suggestedAction: string;
+  expectedBenefit: string;
+  tradeOff: string;
+  affectedConfig: string;
+  estimatedCost?: string;
+  status: 'pending' | 'accepted' | 'modified' | 'ignored';
+  mcpTool: string;
+  configDiff?: Array<{
+    key: string;
+    before: string;
+    after: string;
+  }>;
+  applyPayload?: {
+    type: 'exclude_column' | 'set_imputation' | 'set_outlier' | 'set_max_depth' | 'set_min_samples_leaf' | 'set_cv' | 'set_target';
+    column?: string;
+    value?: string | number;
+  };
+}
+
+export interface TrainingRunSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  experimentId: string;
+  datasetVersion: string;
+  featureCount: number;
+  excludedFeatures: string[];
+  validationStrategy: SplitStrategy;
+  durationMs: number;
+  bestModel: string;
+  bestR2: number;
+  bestRmse: number;
+  bestMae: number;
+  baselineR2: number;
+  generalizationGap: number;
+  cvStd: number;
+  hyperparameterNotes: string;
+  isDemoReference: boolean;
+  models: ModelCandidateResult[];
+}
+
+export interface McpToolTrace {
+  id: string;
+  timestamp: string;
+  toolName: string;
+  module: string;
+  status: 'completed' | 'running' | 'warning';
+  latencyMs: number;
+  summary: string;
+  executionId: string;
+}
+
+export interface RegisteredModelRecord {
+  id: string;
+  name: string;
+  version: string;
+  experimentId: string;
+  runId: string;
+  datasetVersion: string;
+  algorithm: string;
+  alias: 'Candidate' | 'Champion' | 'Production';
+  approvalStatus: 'Pending Approval' | 'Approved' | 'Rejected' | 'Draft';
+  owner: string;
+  r2: number;
+  rmse: number;
+  mae: number;
+  createdAt: string;
+  tags: string[];
+  limitations: string;
+}
+
+export interface DeploymentRecord {
+  id: string;
+  name: string;
+  modelName: string;
+  modelVersion: string;
+  environment: 'Production' | 'Staging' | 'Shadow';
+  type: 'REST API' | 'Batch Inference' | 'Scheduled Job';
+  status: 'Running' | 'Stopped' | 'Pending Approval' | 'Degraded';
+  computeProfile: ComputeProfileId;
+  endpointUrl: string;
+  requestsPerMin: number;
+  errorRate: number;
+  p95LatencyMs: number;
+  replicas: number;
+  rateLimitRpm: number;
+  timeoutSec: number;
+  authMode: 'Bearer Token' | 'OAuth2 Client Credentials' | 'mTLS';
+  createdAt: string;
+}
+
+export interface MonitoringAlert {
+  id: string;
+  severity: 'High' | 'Medium' | 'Low';
+  metric: string;
+  feature?: string;
+  message: string;
+  detectedAt: string;
+  status: 'Open' | 'Acknowledged' | 'Resolved';
+}
