@@ -23,7 +23,7 @@ export interface ConnectionRecord {
   name: string;
   engine: ConnectorEngine;
   category: 'Relational' | 'Cloud Warehouse' | 'Lakehouse';
-  environment: 'PROD' | 'STAGING' | 'DEV';
+  environment: 'PROD' | 'STAGING' | 'DEV' | 'TESTING';
   host: string;
   database: string;
   status: 'healthy' | 'warning' | 'error';
@@ -252,6 +252,8 @@ export interface ModelCandidateResult {
   varianceProxy: number;
   predictionPoints?: Array<{ actual: number; predicted: number; residual: number }>;
   retrainSpread?: Array<{ iter: string; valR2: number }>;
+  learningCurve?: Array<{ size: string; train: number; val: number }>;
+  artifactPath?: string;
   featureImportances: Array<{
     feature: string;
     permutation: number;

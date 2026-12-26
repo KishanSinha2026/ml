@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Card, DataTypePill, InfoBanner } from '../../components/ui/primitives';
 import { CATEGORY_META } from '../../services/mockCatalog';
-import { DEMO_DATASET_ROWS, SALES_CUSTOMERS_SCHEMA } from '../../services/mockDataset';
+import { inferSchemaFromRows } from '../../utils/stats';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { MLCategory, SimpleRole } from '../../types/automl';
 import { cn } from '../../utils/cn';
@@ -32,6 +32,7 @@ const CATEGORY_ICONS: Record<MLCategory, typeof Activity> = {
 
 export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
   const {
+    datasetRows,
     connections,
     selectedConnectionId,
     selectedSchema,
@@ -55,9 +56,9 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
     setSimpleColumnRole,
     setTargetColumn,
     selectAllFeatures,
-    addMcpTrace,
   } = useAutoMLStore();
 
+  const schemaCols = inferSchemaFromRows(datasetRows);
   const conn = connections.find((c) => c.id === selectedConnectionId) || connections[0];
   const featureCount = Object.values(columnRoles).filter((r) => r === 'Feature').length;
   const categories = (Object.keys(CATEGORY_META) as MLCategory[]).filter(
@@ -68,13 +69,6 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
     setParadigm('supervised');
     setMLCategory('regression');
     setTargetColumn('tenure_months');
-    addMcpTrace({
-      toolName: 'validate_model_configuration',
-      module: 'model_configuration',
-      status: 'completed',
-      latencyMs: 38,
-      summary: 'Accepted MCP recommendation: Regression targeting continuous column tenure_months.',
-    });
   };
 
   const applySampleDetails = () => {
@@ -126,17 +120,17 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
             <div className="grid grid-cols-2 sm:grid-cols-4 border border-[#E2E8F0] rounded-[8px] divide-x divide-[#E2E8F0] bg-slate-50/40">
               <div className="p-2.5">
                 <div className="text-[11px] text-[#64748B]">Engine</div>
-                <div className="text-[12.5px] font-semibold capitalize mt-0.5">{conn.engine}</div>
+                <div className="text-[12.5px] font-semibold capitalize mt-0.5">{conn?.engine ?? '—'}</div>
               </div>
               <div className="p-2.5">
                 <div className="text-[11px] text-[#64748B]">Environment</div>
                 <div className="mt-0.5">
-                  <Badge tone={conn.environment === 'PROD' ? 'red' : 'blue'}>{conn.environment}</Badge>
+                  <Badge tone={conn?.environment === 'PROD' ? 'red' : 'blue'}>{conn?.environment ?? 'UNSET'}</Badge>
                 </div>
               </div>
               <div className="p-2.5">
                 <div className="text-[11px] text-[#64748B]">Last synced</div>
-                <div className="text-[12.5px] font-semibold mt-0.5">{conn.lastValidated}</div>
+                <div className="text-[12.5px] font-semibold mt-0.5">{conn?.lastValidated ?? '—'}</div>
               </div>
               <div className="p-2.5">
                 <div className="text-[11px] text-[#64748B]">Active source</div>
@@ -407,14 +401,14 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {SALES_CUSTOMERS_SCHEMA.map((col) => {
+                    {schemaCols.map((col) => {
                       const role = columnRoles[col.name] || 'Feature';
                       const simple: SimpleRole = role === 'Target' ? 'Y' : role === 'Feature' ? 'X' : 'Skip';
-                      const missingCount = DEMO_DATASET_ROWS.filter(
+                      const missingCount = datasetRows.filter(
                         (r) => r[col.name] === null || r[col.name] === undefined
                       ).length;
-                      const missingPct = (missingCount / DEMO_DATASET_ROWS.length) * 100;
-                      const samples = DEMO_DATASET_ROWS.slice(0, 3)
+                      const missingPct = datasetRows.length ? (missingCount / datasetRows.length) * 100 : 0;
+                      const samples = datasetRows.slice(0, 3)
                         .map((r) => (r[col.name] === null ? 'NULL' : String(r[col.name])))
                         .join(', ');
 
@@ -487,7 +481,7 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
             <h3 className="text-[15px] font-semibold text-[#0F172A] mt-1">{modelName || 'Untitled Model'}</h3>
             <p className="text-[12px] text-[#64748B] mt-1">{modelDescription}</p>
             <div className="flex flex-wrap gap-1.5 mt-3">
-              <Badge tone="green">{conn.name.split(' ')[0]}</Badge>
+              <Badge tone="green">{conn?.name?.split(' ')[0] ?? 'No source'}</Badge>
               <Badge tone="slate">{businessDomain}</Badge>
               <Badge tone="slate">{visibility} team</Badge>
               {tags.map((t) => (

@@ -5,9 +5,6 @@ import { useAutoMLStore } from '../../stores/useAutoMLStore';
 export function ExperimentComparisonView() {
   const {
     experimentRuns,
-    commitNewExperimentRun,
-    algoParams,
-    excludedColumns,
     backendConnected,
     isTraining,
     executeRealTraining,
@@ -16,15 +13,8 @@ export function ExperimentComparisonView() {
   const latest = experimentRuns[0];
   const previous = experimentRuns[1];
 
-  const handleSimulateSecondRun = () => {
-    if (backendConnected) {
-      executeRealTraining('Real Comparison Retrain');
-      return;
-    }
-    commitNewExperimentRun(
-      'Regularized Comparison Run (Demo)',
-      `max_depth=${algoParams.gradient_boosting?.max_depth ?? 6}, min_samples_leaf=5, excluded=[${excludedColumns.join(', ')}]`
-    );
+  const handleRetrain = () => {
+    executeRealTraining('Real Comparison Retrain');
   };
 
   return (
@@ -39,9 +29,9 @@ export function ExperimentComparisonView() {
             Side-by-side comparison of dataset versions, configurations, validation metrics, and generalization gaps.
           </p>
         </div>
-        <Button variant="primary" size="sm" disabled={isTraining} onClick={handleSimulateSecondRun}>
+        <Button variant="primary" size="sm" disabled={isTraining || !backendConnected} onClick={handleRetrain}>
           <RefreshCw className={`w-3.5 h-3.5 ${isTraining ? 'animate-spin' : ''}`} />{' '}
-          {isTraining ? 'Training real models...' : backendConnected ? 'Run Real Retrain & Compare' : 'Run Regularized Retrain to Compare'}
+          {isTraining ? 'Training real models...' : 'Run Real Retrain & Compare'}
         </Button>
       </div>
 

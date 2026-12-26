@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { CheckCheck, RotateCcw, ShieldCheck } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner, MetricTile } from '../../components/ui/primitives';
-import { SALES_CUSTOMERS_SCHEMA } from '../../services/mockDataset';
+import { computeNumericSummary, inferSchemaFromRows } from '../../utils/stats';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type {
   EncodingMethod,
@@ -11,7 +11,6 @@ import type {
   ScalingMethod,
   TransformMethod,
 } from '../../types/automl';
-import { computeNumericSummary } from '../../utils/stats';
 
 export function PreprocessingTab() {
   const {
@@ -27,6 +26,7 @@ export function PreprocessingTab() {
     setImbalanceMethod,
   } = useAutoMLStore();
 
+  const schemaCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
   const rows = Object.values(prepConfigs);
 
   const previewStats = useMemo(() => {
@@ -37,7 +37,7 @@ export function PreprocessingTab() {
     let encodedExpansion = 0;
     let rowsAffected = removeDuplicates ? 3 : 0;
 
-    for (const meta of SALES_CUSTOMERS_SCHEMA) {
+    for (const meta of schemaCols) {
       if (meta.name === 'tenure_months') continue;
       const cfg = prepConfigs[meta.name];
       const miss = datasetRows.filter((r) => r[meta.name] === null || r[meta.name] === undefined).length;
@@ -68,13 +68,13 @@ export function PreprocessingTab() {
       }
     }
 
-    const activeRawCols = SALES_CUSTOMERS_SCHEMA.filter(
+    const activeRawCols = schemaCols.filter(
       (c) => c.name !== 'tenure_months' && !excludedColumns.includes(c.name)
     ).length;
 
     return {
-      originalDims: `${datasetRows.length} × ${SALES_CUSTOMERS_SCHEMA.length}`,
-      preparedDims: `${removeDuplicates ? datasetRows.length - 3 : datasetRows.length} × ${activeRawCols + encodedExpansion}`,
+      originalDims: `${datasetRows.length} × ${schemaCols.length}`,
+      preparedDims: `${removeDuplicates ? Math.max(0, datasetRows.length - 3) : datasetRows.length} × ${activeRawCols + encodedExpansion}`,
       missingBefore,
       missingAfter,
       outliersBefore,
@@ -82,7 +82,7 @@ export function PreprocessingTab() {
       encodedExpansion,
       rowsAffected,
     };
-  }, [datasetRows, prepConfigs, removeDuplicates, excludedColumns]);
+  }, [datasetRows, schemaCols, prepConfigs, removeDuplicates, excludedColumns]);
 
   return (
     <div className="space-y-4">
@@ -133,7 +133,7 @@ export function PreprocessingTab() {
             <tbody>
               {rows.map((cfg) => {
                 const isExcluded = excludedColumns.includes(cfg.column);
-                const meta = SALES_CUSTOMERS_SCHEMA.find((c) => c.name === cfg.column);
+                const meta = schemaCols.find((c) => c.name === cfg.column);
                 const isNum = meta?.kind === 'numeric';
                 return (
                   <tr

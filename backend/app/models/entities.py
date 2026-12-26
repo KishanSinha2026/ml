@@ -3,7 +3,53 @@ from sqlalchemy import Column, DateTime, Float, Integer, String, Text
 from ..core.database import Base
 
 
+class DataConnection(Base):
+    __tablename__ = "data_connections"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(120), nullable=False)
+    engine = Column(String(40), nullable=False)
+    category = Column(String(40), nullable=False)
+    environment = Column(String(24), default="DEV")
+    host = Column(String(255), nullable=False)
+    port = Column(Integer, nullable=True)
+    database_name = Column(String(120), nullable=False)
+    username = Column(String(120), default="")
+    encrypted_secret = Column(Text, default="")
+    extra_config_json = Column(Text, default="{}")
+    connection_url_encrypted = Column(Text, nullable=False)
+    status = Column(String(24), default="unknown")
+    last_error = Column(Text, default="")
+    last_validated_at = Column(DateTime, nullable=True)
+    tables_count = Column(Integer, default=0)
+    schemas_count = Column(Integer, default=0)
+    read_only = Column(Integer, default=1)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class DatasetSnapshot(Base):
+    __tablename__ = "dataset_versions"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False)
+    description = Column(Text, default="")
+    connection_id = Column(String(64), nullable=False)
+    schema_name = Column(String(120), default="main")
+    table_name = Column(String(120), nullable=False)
+    version = Column(String(32), default="v1.0")
+    row_count = Column(Integer, default=0)
+    column_count = Column(Integer, default=0)
+    selected_columns_json = Column(Text, default="[]")
+    joins_json = Column(Text, default="[]")
+    row_filter_sql = Column(Text, default="")
+    custom_sql = Column(Text, default="")
+    sampling_strategy = Column(String(32), default="none")
+    sample_size = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class SalesCustomerRow(Base):
+    """Explicit testing-environment table seeded only inside ProvAI's local SQLite testing database."""
     __tablename__ = "sales_customers"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
@@ -22,10 +68,13 @@ class TrainingRunRecord(Base):
 
     id = Column(String(64), primary_key=True)
     label = Column(String(200), nullable=False)
+    status = Column(String(32), default="completed")
     experiment_id = Column(String(64), nullable=False)
     parent_run_id = Column(String(64), nullable=False)
+    connection_id = Column(String(64), default="")
+    table_name = Column(String(120), default="sales_customers")
     dataset_version = Column(String(32), default="v1.0")
-    feature_count = Column(Integer, default=6)
+    feature_count = Column(Integer, default=0)
     excluded_columns_json = Column(Text, default="[]")
     duration_ms = Column(Integer, default=0)
     best_model = Column(String(80), nullable=False)
@@ -34,9 +83,127 @@ class TrainingRunRecord(Base):
     best_mae = Column(Float, nullable=False)
     generalization_gap = Column(Float, default=0.0)
     cv_std = Column(Float, default=0.0)
+    engine = Column(String(40), default="numpy_deterministic")
     notes = Column(Text, default="")
     mlflow_enabled = Column(Integer, default=0)
+    logs_json = Column(Text, default="[]")
     payload_json = Column(Text, nullable=False)
+    artifact_dir = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ChampionSelection(Base):
+    __tablename__ = "champion_selections"
+
+    id = Column(String(64), primary_key=True)
+    training_job_id = Column(String(64), nullable=False)
+    model_run_id = Column(String(64), nullable=False)
+    model_name = Column(String(100), nullable=False)
+    priority = Column(String(40), default="balanced")
+    approved_by = Column(String(120), default="Prateek Sharma")
+    status = Column(String(32), default="Champion")
+    holdout_evaluated = Column(Integer, default=0)
+    holdout_r2 = Column(Float, nullable=True)
+    holdout_rmse = Column(Float, nullable=True)
+    holdout_mae = Column(Float, nullable=True)
+    holdout_n = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class RegisteredModelEntry(Base):
+    __tablename__ = "registered_model_references"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False)
+    version = Column(String(32), nullable=False)
+    experiment_id = Column(String(64), nullable=False)
+    run_id = Column(String(64), nullable=False)
+    dataset_version = Column(String(32), default="v1.0")
+    algorithm = Column(String(80), nullable=False)
+    alias = Column(String(32), default="Candidate")
+    approval_status = Column(String(32), default="Pending Approval")
+    approved_by = Column(String(120), default="")
+    owner = Column(String(120), default="local_user")
+    r2 = Column(Float, nullable=False)
+    rmse = Column(Float, nullable=False)
+    mae = Column(Float, nullable=False)
+    artifact_path = Column(Text, nullable=False)
+    limitations = Column(Text, default="")
+    tags_json = Column(Text, default="[]")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ApprovalRequest(Base):
+    __tablename__ = "approval_requests"
+
+    id = Column(String(64), primary_key=True)
+    entity_type = Column(String(40), nullable=False)
+    entity_id = Column(String(64), nullable=False)
+    requested_action = Column(String(64), nullable=False)
+    actor = Column(String(120), nullable=False)
+    decision = Column(String(32), default="Approved")
+    notes = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class DeploymentEntry(Base):
+    __tablename__ = "deployments"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False)
+    registered_model_id = Column(String(64), nullable=False)
+    model_name = Column(String(160), nullable=False)
+    model_version = Column(String(32), nullable=False)
+    environment = Column(String(32), default="Staging")
+    deployment_type = Column(String(32), default="REST API")
+    status = Column(String(32), default="Stopped")
+    compute_profile = Column(String(32), default="small")
+    endpoint_url = Column(Text, nullable=False)
+    artifact_path = Column(Text, nullable=False)
+    input_schema_json = Column(Text, default="[]")
+    replicas = Column(Integer, default=1)
+    rate_limit_rpm = Column(Integer, default=300)
+    timeout_sec = Column(Integer, default=30)
+    auth_mode = Column(String(48), default="Bearer Token")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class InferenceRequestLog(Base):
+    __tablename__ = "inference_logs"
+
+    id = Column(String(64), primary_key=True)
+    deployment_id = Column(String(64), index=True, nullable=False)
+    input_json = Column(Text, nullable=False)
+    prediction_value = Column(Float, nullable=True)
+    latency_ms = Column(Float, nullable=False)
+    success = Column(Integer, default=1)
+    error_message = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class MonitoringConfigEntry(Base):
+    __tablename__ = "monitoring_configurations"
+
+    id = Column(String(64), primary_key=True)
+    deployment_id = Column(String(64), default="")
+    psi_threshold = Column(Float, default=0.2)
+    ks_alpha = Column(Float, default=0.05)
+    frequency = Column(String(24), default="Daily")
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class MonitoringAlertEntry(Base):
+    __tablename__ = "monitoring_alerts"
+
+    id = Column(String(64), primary_key=True)
+    deployment_id = Column(String(64), default="")
+    severity = Column(String(24), nullable=False)
+    metric = Column(String(48), nullable=False)
+    feature = Column(String(80), default="")
+    value = Column(Float, default=0.0)
+    threshold = Column(Float, default=0.0)
+    message = Column(Text, nullable=False)
+    status = Column(String(24), default="Open")
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -46,7 +213,21 @@ class McpExecutionLog(Base):
     id = Column(String(64), primary_key=True)
     tool_name = Column(String(100), nullable=False)
     module = Column(String(80), nullable=False)
+    execution_mode = Column(String(40), default="direct_backend_service")
     status = Column(String(24), default="completed")
     latency_ms = Column(Integer, default=0)
+    arguments_json = Column(Text, default="{}")
     summary = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AuditLogEntry(Base):
+    __tablename__ = "audit_logs"
+
+    id = Column(String(64), primary_key=True)
+    actor = Column(String(120), default="local_user")
+    action = Column(String(80), nullable=False)
+    entity_type = Column(String(64), nullable=False)
+    entity_id = Column(String(64), default="")
+    details = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.utcnow)

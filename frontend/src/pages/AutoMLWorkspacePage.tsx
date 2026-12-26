@@ -78,7 +78,7 @@ export function AutoMLWorkspacePage() {
               <Badge tone="slate">{activeStageMeta.mode} API</Badge>
             </div>
             <div className="flex items-center gap-1.5 flex-wrap text-[11.5px] text-[#64748B] mt-0.5">
-              <span className="capitalize font-medium text-slate-700">{conn.engine}</span>
+              <span className="capitalize font-medium text-slate-700">{conn?.engine ?? 'disconnected'}</span>
               <ChevronRight className="w-3 h-3 text-slate-300" />
               <span className="font-mono text-slate-700">{selectedSchema}</span>
               <ChevronRight className="w-3 h-3 text-slate-300" />

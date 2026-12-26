@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import { Plus, ShieldCheck, Layers } from 'lucide-react';
 import { Badge, Button, Card } from '../../components/ui/primitives';
-import { SALES_CUSTOMERS_SCHEMA } from '../../services/mockDataset';
+import { inferSchemaFromRows } from '../../utils/stats';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import { cn } from '../../utils/cn';
 
@@ -23,6 +23,8 @@ const PCA_VARIANCE = [
 
 export function FeatureEngineeringTab() {
   const {
+    datasetRows,
+    targetColumn,
     columnRoles,
     excludedColumns,
     featureSelectionMethod,
@@ -40,8 +42,9 @@ export function FeatureEngineeringTab() {
   const [newFormula, setNewFormula] = useState('');
   const [newType, setNewType] = useState<'arithmetic' | 'ratio' | 'interaction' | 'binning'>('ratio');
 
-  const activeFeatures = SALES_CUSTOMERS_SCHEMA.filter(
-    (c) => c.name !== 'tenure_months' && !excludedColumns.includes(c.name)
+  const schemaCols = inferSchemaFromRows(datasetRows);
+  const activeFeatures = schemaCols.filter(
+    (c) => c.name !== targetColumn && !excludedColumns.includes(c.name)
   ).length;
   const enabledEngineered = engineeredFeatures.filter((f) => f.enabled).length;
 
@@ -135,7 +138,7 @@ export function FeatureEngineeringTab() {
               </tr>
             </thead>
             <tbody>
-              {SALES_CUSTOMERS_SCHEMA.filter((c) => c.name !== 'tenure_months').map((col) => {
+              {schemaCols.filter((c) => c.name !== targetColumn).map((col) => {
                 const inc = !excludedColumns.includes(col.name) && columnRoles[col.name] !== 'Excluded';
                 const isId = col.name === 'customer_id';
                 const isChurn = col.name === 'churned';

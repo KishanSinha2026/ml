@@ -379,6 +379,37 @@ export function computeVIF(rows: DatasetRow[], numericCols: string[]): Array<{ f
   });
 }
 
+export interface InferredColumnMeta {
+  name: string;
+  label: string;
+  dataType: 'INT' | 'FLOAT' | 'VARCHAR' | 'BOOLEAN';
+  kind: 'numeric' | 'categorical';
+  isPrimaryKey?: boolean;
+  isPii?: boolean;
+  description: string;
+}
+
+export function inferSchemaFromRows(rows: DatasetRow[]): InferredColumnMeta[] {
+  if (!rows || rows.length === 0) return [];
+  const cols = Object.keys(rows[0]);
+  return cols.map((name) => {
+    const sample = rows.slice(0, 100).map((r) => r[name]).filter((v) => v !== null && v !== undefined && v !== '');
+    const allNum = sample.length > 0 && sample.every((v) => typeof v === 'number' || (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))));
+    const allInt = allNum && sample.every((v) => Number.isInteger(Number(v)));
+    const kind: 'numeric' | 'categorical' = allNum ? 'numeric' : 'categorical';
+    const dataType: InferredColumnMeta['dataType'] = allNum ? (allInt ? 'INT' : 'FLOAT') : 'VARCHAR';
+    const lower = name.toLowerCase();
+    return {
+      name,
+      label: name,
+      dataType,
+      kind,
+      isPrimaryKey: lower === 'id' || lower.endsWith('_id'),
+      description: `Detected ${dataType} column (${kind})`,
+    };
+  });
+}
+
 /**
  * Transparent Data Quality Score (0–100):
  * - Completeness (35%): 1 - overall missing cell ratio

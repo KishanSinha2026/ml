@@ -13,9 +13,9 @@ import {
 } from 'recharts';
 import { AlertTriangle, ShieldAlert, Check } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
-import { DEMO_PROMPT_TARGET_ASSOCIATIONS, SALES_CUSTOMERS_SCHEMA } from '../../services/mockDataset';
+import { DEMO_PROMPT_TARGET_ASSOCIATIONS } from '../../services/mockDataset';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
-import { computeCorrelationValue, computeVIF } from '../../utils/stats';
+import { computeCorrelationValue, computeVIF, inferSchemaFromRows } from '../../utils/stats';
 import { cn } from '../../utils/cn';
 
 function corrCellColor(val: number): string {
@@ -54,14 +54,16 @@ export function CorrelationTab() {
   });
   const [targetChartMode, setTargetChartMode] = useState<'computed' | 'demo'>('computed');
 
+  const schemaCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
+
   const activeCols = useMemo(
     () =>
-      SALES_CUSTOMERS_SCHEMA.filter(
+      schemaCols.filter(
         (c) =>
           c.name.toLowerCase().includes(featureSearch.toLowerCase()) &&
           (c.name !== 'customer_id' || !excludedColumns.includes('customer_id'))
       ),
-    [featureSearch, excludedColumns]
+    [schemaCols, featureSearch, excludedColumns]
   );
 
   // Full correlation matrix computed deterministically in browser
@@ -121,8 +123,9 @@ export function CorrelationTab() {
 
   // Target association ranking
   const computedTargetAssoc = useMemo(() => {
-    const targetMeta = SALES_CUSTOMERS_SCHEMA.find((c) => c.name === targetColumn) || SALES_CUSTOMERS_SCHEMA[7];
-    return SALES_CUSTOMERS_SCHEMA.filter((c) => c.name !== targetMeta.name)
+    const targetMeta = schemaCols.find((c) => c.name === targetColumn) || schemaCols[schemaCols.length - 1];
+    if (!targetMeta) return [];
+    return schemaCols.filter((c) => c.name !== targetMeta.name)
       .map((c) => {
         if (c.name === 'customer_id') {
           return { feature: c.name, score: shuffleRows ? 0.11 : 0.94, method: shuffleRows ? 'Ordinal rank (shuffled)' : 'Ordinal rank proxy (ID order)', risk: shuffleRows ? ('Low' as const) : ('High' as const) };
@@ -144,27 +147,27 @@ export function CorrelationTab() {
         };
       })
       .sort((a, b) => b.score - a.score);
-  }, [datasetRows, shuffleRows, targetColumn, corrMethod]);
+  }, [datasetRows, schemaCols, shuffleRows, targetColumn, corrMethod]);
 
   const targetChartData = targetChartMode === 'demo' ? DEMO_PROMPT_TARGET_ASSOCIATIONS : computedTargetAssoc;
 
   // VIF scores on numeric features
   const vifRows = useMemo(() => {
-    const nums = SALES_CUSTOMERS_SCHEMA.filter((c) => c.kind === 'numeric' && c.name !== targetColumn).map(
+    const nums = schemaCols.filter((c) => c.kind === 'numeric' && c.name !== targetColumn).map(
       (c) => c.name
     );
     return computeVIF(datasetRows, nums).map((row) => ({
       ...row,
       flagged: row.vif >= vifThreshold,
     }));
-  }, [datasetRows, targetColumn, vifThreshold]);
+  }, [datasetRows, schemaCols, targetColumn, vifThreshold]);
 
   const selectedCellInfo = useMemo(() => {
     if (!selectedPair) return null;
     const cell = matrix[selectedPair.a]?.[selectedPair.b];
     if (!cell) return null;
-    const metaA = SALES_CUSTOMERS_SCHEMA.find((c) => c.name === selectedPair.a);
-    const metaB = SALES_CUSTOMERS_SCHEMA.find((c) => c.name === selectedPair.b);
+    const metaA = schemaCols.find((c) => c.name === selectedPair.a);
+    const metaB = schemaCols.find((c) => c.name === selectedPair.b);
     const scatter =
       metaA?.kind === 'numeric' && metaB?.kind === 'numeric'
         ? datasetRows.slice(0, 140)

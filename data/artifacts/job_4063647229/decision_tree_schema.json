@@ -1,0 +1,12 @@
+{
+  "features": [
+    "age",
+    "region",
+    "contract_type",
+    "monthly_charges",
+    "support_tickets",
+    "churned"
+  ],
+  "target": "tenure_months",
+  "algorithm": "decision_tree"
+}

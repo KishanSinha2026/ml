@@ -23,40 +23,10 @@ import type { ModelCandidateResult } from '../../types/automl';
 import { DEMO_DATASET_ROWS } from '../../services/mockDataset';
 import { cn, formatNumber } from '../../utils/cn';
 
-function buildDeterministicPredPoints(model: ModelCandidateResult) {
-  // Generate realistic visual scatter around actual tenure_months based on model's RMSE & r
-  const r = Math.max(0.05, model.predictionCorr);
-  return DEMO_DATASET_ROWS.slice(0, 90).map((row, idx) => {
-    const actual = Number(row.tenure_months ?? 30);
-    const pseudoNoise = ((idx * 37) % 29) - 14;
-    const mean = 30;
-    const predicted = model.isBaseline
-      ? mean
-      : Math.max(1, Math.min(72, mean + r * (actual - mean) + pseudoNoise * (1 - r * 0.5)));
-    return {
-      actual,
-      predicted: Number(predicted.toFixed(1)),
-      residual: Number((actual - predicted).toFixed(1)),
-    };
-  });
-}
-
 export function PerformanceInspectTab({ model }: { model: ModelCandidateResult }) {
   const { mlCategory, decisionThreshold, setDecisionThreshold } = useAutoMLStore();
-  const points = useMemo(
-    () => (model.predictionPoints && model.predictionPoints.length > 0 ? model.predictionPoints : buildDeterministicPredPoints(model)),
-    [model]
-  );
-
-  const learningCurve = useMemo(() => {
-    const sizes = [15, 30, 50, 70, 85, 100];
-    return sizes.map((pct) => {
-      const f = pct / 100;
-      const train = model.isBaseline ? 0 : Math.min(0.85, model.trainR2 + (1 - f) * 0.28);
-      const val = model.isBaseline ? -0.04 : Math.max(-0.2, model.evalR2 - (1 - f) * 0.22);
-      return { size: `${pct}%`, train: Number(train.toFixed(3)), val: Number(val.toFixed(3)) };
-    });
-  }, [model]);
+  const points = model.predictionPoints || [];
+  const learningCurve = model.learningCurve || [];
 
   const residualHist = useMemo(() => {
     const buckets = [-35, -25, -15, -5, 5, 15, 25, 35].map((c) => ({
@@ -193,7 +163,6 @@ export function HealthInspectTab({ model }: { model: ModelCandidateResult }) {
     setRegularization,
     backendConnected,
     executeRealTraining,
-    commitNewExperimentRun,
   } = useAutoMLStore();
 
   const barData = [
@@ -315,16 +284,10 @@ export function HealthInspectTab({ model }: { model: ModelCandidateResult }) {
             <Button
               variant="primary"
               size="xs"
-              onClick={() =>
-                backendConnected
-                  ? executeRealTraining(`Real Regularized (${regPreset}) Run`)
-                  : commitNewExperimentRun(
-                      `Regularized (${regPreset}) Retrain (Demo)`,
-                      `depth=${treeMaxDepth}, leaf=${treeMinSamplesLeaf}, L2=${regL2Lambda}, subsample=${treeSubsample}`
-                    )
-              }
+              disabled={!backendConnected}
+              onClick={() => executeRealTraining(`Regularized (${regPreset}) Run`)}
             >
-              <RefreshCw className="w-3 h-3" /> {backendConnected ? 'Retrain Live (Sklearn + MLflow)' : 'Retrain Now as New Run'}
+              <RefreshCw className="w-3 h-3" /> Retrain Live (Backend + MLflow)
             </Button>
           </div>
         </Card>
@@ -529,20 +492,11 @@ export function DiagnosticsInspectTab({ model }: { model: ModelCandidateResult }
   const { biasVarianceIterations, setBiasVarianceIterations } = useAutoMLStore();
   const [running, setRunning] = useState(false);
 
-  const retrainSpread = useMemo(() => {
-    if (model.retrainSpread && model.retrainSpread.length > 0) {
-      return model.retrainSpread.map((item) => ({
-        iter: item.iter,
-        valR2: item.valR2,
-        variance: model.varianceProxy,
-      }));
-    }
-    return Array.from({ length: biasVarianceIterations }, (_, i) => ({
-      iter: `R${i + 1}`,
-      valR2: Number((model.cvMean + Math.sin(i * 1.7) * model.cvStd * 1.2).toFixed(3)),
-      variance: Number((model.varianceProxy * (0.88 + ((i * 7) % 5) * 0.06)).toFixed(1)),
-    }));
-  }, [model, biasVarianceIterations]);
+  const retrainSpread = (model.retrainSpread || []).map((item) => ({
+    iter: item.iter,
+    valR2: item.valR2,
+    variance: model.varianceProxy,
+  }));
 
   const rerunBV = () => {
     setRunning(true);
@@ -627,25 +581,14 @@ export function ImprovementInspectTab({ onRetrain }: { onRetrain: () => void }) 
   const {
     recommendations,
     actOnRecommendation,
-    algoParams,
-    excludedColumns,
     backendConnected,
     isTraining,
     executeRealTraining,
-    commitNewExperimentRun,
   } = useAutoMLStore();
   const modelRecs = recommendations.filter((r) => r.stage === 7);
 
   const handleApplyAndRetrain = async () => {
-    if (backendConnected) {
-      await executeRealTraining('Real Improved Retrain');
-      onRetrain();
-      return;
-    }
-    commitNewExperimentRun(
-      'Improved Regularized Retrain (Demo)',
-      `max_depth=${algoParams.gradient_boosting?.max_depth ?? 6}, min_samples_leaf=${algoParams.gradient_boosting?.min_samples_leaf ?? 5}, excluded=[${excludedColumns.join(', ')}]`
-    );
+    await executeRealTraining('Improved Retrain (Backend + MLflow)');
     onRetrain();
   };
 

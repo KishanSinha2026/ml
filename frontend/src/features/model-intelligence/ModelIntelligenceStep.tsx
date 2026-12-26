@@ -87,6 +87,24 @@ export function ModelIntelligenceStep({
 
   const meetsCriteria = (bestCandidate?.r2 ?? 0) >= 0.2;
 
+  if (!selectedModel) {
+    return (
+      <Card className="p-8 text-center space-y-3">
+        <h2 className="text-[16px] font-semibold text-[#0F172A]">No Trained Models Yet</h2>
+        <p className="text-[13px] text-[#64748B]">
+          No completed backend training run is available in the database. Run real training to populate the leaderboard, health diagnostics, and explainability views.
+        </p>
+        <Button
+          variant="primary"
+          disabled={!backendConnected || isTraining}
+          onClick={() => executeRealTraining('ProvAI Initial Training Run')}
+        >
+          <Sparkles className="w-3.5 h-3.5" /> {isTraining ? 'Training...' : 'Run Real Training Now'}
+        </Button>
+      </Card>
+    );
+  }
+
   return (
     <div className="space-y-4">
       {/* Leaderboard Header */}

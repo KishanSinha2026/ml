@@ -11,10 +11,9 @@ import {
 } from 'recharts';
 import { AlertTriangle, Eye, CheckCircle2, Trash2 } from 'lucide-react';
 import { Badge, Button, Card, DataTypePill, Drawer, InfoBanner, MetricTile } from '../../components/ui/primitives';
-import { SALES_CUSTOMERS_SCHEMA } from '../../services/mockDataset';
+import { buildHistogram, calculateDataQualityScore, computeNumericSummary, inferSchemaFromRows } from '../../utils/stats';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { ColumnRole } from '../../types/automl';
-import { buildHistogram, calculateDataQualityScore, computeNumericSummary } from '../../utils/stats';
 import { cn, formatNumber } from '../../utils/cn';
 
 const ROLE_OPTIONS: ColumnRole[] = [
@@ -42,7 +41,9 @@ export function EdaTab() {
   const [drawerCol, setDrawerCol] = useState<string | null>(null);
   const [showFormula, setShowFormula] = useState(false);
 
-  // Compute live EDA metrics from the active synthetic sales.customers dataset
+  const schemaCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
+
+  // Compute live EDA metrics from the active database dataset
   const eda = useMemo(() => {
     const totalRows = datasetRows.length;
     const seen = new Set<string>();
@@ -53,7 +54,7 @@ export function EdaTab() {
       else seen.add(key);
     }
 
-    let totalCells = totalRows * SALES_CUSTOMERS_SCHEMA.length;
+    let totalCells = Math.max(1, totalRows * schemaCols.length);
     let missingCells = 0;
     let outlierSum = 0;
     let numCount = 0;
@@ -61,7 +62,7 @@ export function EdaTab() {
     let constantCols = 0;
     let highCardCols = 0;
 
-    const colProfiles = SALES_CUSTOMERS_SCHEMA.map((meta) => {
+    const colProfiles = schemaCols.map((meta) => {
       const vals = datasetRows.map((r) => r[meta.name]);
       const miss = vals.filter((v) => v === null || v === undefined || v === '').length;
       missingCells += miss;
@@ -128,7 +129,7 @@ export function EdaTab() {
 
     return {
       totalRows,
-      totalCols: SALES_CUSTOMERS_SCHEMA.length,
+      totalCols: schemaCols.length,
       missingCells,
       duplicates,
       numCount,
@@ -140,11 +141,11 @@ export function EdaTab() {
       quality,
       colProfiles,
     };
-  }, [datasetRows, excludedColumns]);
+  }, [datasetRows, schemaCols, excludedColumns]);
 
   const targetDist = useMemo(() => {
-    const col = targetColumn || 'tenure_months';
-    const meta = SALES_CUSTOMERS_SCHEMA.find((c) => c.name === col);
+    const col = targetColumn || schemaCols[schemaCols.length - 1]?.name || 'tenure_months';
+    const meta = schemaCols.find((c) => c.name === col);
     if (meta?.kind === 'numeric') {
       const nums = datasetRows.map((r) => Number(r[col])).filter((v) => Number.isFinite(v));
       return buildHistogram(nums, 12).map((b) => ({ name: b.bin, count: b.count }));
