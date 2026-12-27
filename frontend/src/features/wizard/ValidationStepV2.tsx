@@ -1,4 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Loader2, RefreshCw } from 'lucide-react';
+import { api } from '../../services/apiClient';
 import {
   ResponsiveContainer,
   BarChart,
@@ -9,7 +11,7 @@ import {
   Tooltip,
   Cell,
 } from 'recharts';
-import { Badge, TabsBar } from '../../components/ui/primitives';
+import { Badge, Button, TabsBar } from '../../components/ui/primitives';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import {
   buildHistogram,
@@ -32,15 +34,63 @@ interface CheckItem {
 export function ValidationStepV2() {
   const {
     datasetRows,
+    selectedConnectionId,
+    selectedSchema,
     selectedTable,
+    selectedDatasetColumns,
     targetColumn,
     mlCategory,
     excludedColumns,
     corrMethod,
+    corrThreshold,
+    backendConnected,
+    addStepLogs,
+    clearStepLogs,
     setCorrSettings,
   } = useAutoMLStore();
 
   const [tab, setTab] = useState<ValidationTab>('checks');
+  const [validating, setValidating] = useState(false);
+  const [valError, setValError] = useState<string | null>(null);
+  const [valDurationMs, setValDurationMs] = useState<number | null>(null);
+  const [backendChecks, setBackendChecks] = useState<CheckItem[] | null>(null);
+
+  const runRealValidation = useCallback(async () => {
+    if (!backendConnected || !selectedTable || datasetRows.length === 0) return;
+    setValidating(true);
+    setValError(null);
+    clearStepLogs('Validation');
+    addStepLogs([{ stage: 'Validation', level: 'INFO', message: `Connecting to backend validator for '${selectedTable}'...` }]);
+    try {
+      const res = await api.runValidation({
+        connection_id: selectedConnectionId,
+        schema_name: selectedSchema,
+        table_name: selectedTable,
+        selected_columns: selectedDatasetColumns,
+        target_column: targetColumn || undefined,
+        excluded_columns: excludedColumns,
+        ml_category: mlCategory,
+        corr_method: corrMethod,
+        corr_threshold: corrThreshold,
+      });
+      setBackendChecks(res.checks);
+      setValDurationMs(res.duration_ms);
+      addStepLogs(res.logs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setValError(msg);
+      addStepLogs([{ stage: 'Validation', level: 'ERR', message: `Validation failed: ${msg}` }]);
+    } finally {
+      setValidating(false);
+    }
+  }, [backendConnected, selectedConnectionId, selectedSchema, selectedTable, selectedDatasetColumns, targetColumn, excludedColumns, mlCategory, corrMethod, corrThreshold, datasetRows.length, addStepLogs, clearStepLogs]);
+
+  useEffect(() => {
+    if (backendConnected && selectedTable && datasetRows.length > 0) {
+      void runRealValidation();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backendConnected, selectedConnectionId, selectedTable, targetColumn, mlCategory]);
   const schemaCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
   const numericCols = useMemo(() => schemaCols.filter((c) => c.kind === 'numeric'), [schemaCols]);
   const [selectedNumCol, setSelectedNumCol] = useState<string>('');
@@ -192,9 +242,10 @@ export function ValidationStepV2() {
     return items;
   }, [datasetRows, selectedTable, schemaCols, targetColumn, mlCategory, columnMetrics, driftItems, excludedColumns]);
 
-  const passCount = checks.filter((c) => c.status === 'Pass').length;
-  const warnCount = checks.filter((c) => c.status === 'Warning').length;
-  const blockCount = checks.filter((c) => c.status === 'Blocking').length;
+  const displayedChecks = backendChecks ?? checks;
+  const passCount = displayedChecks.filter((c) => c.status === 'Pass').length;
+  const warnCount = displayedChecks.filter((c) => c.status === 'Warning').length;
+  const blockCount = displayedChecks.filter((c) => c.status === 'Blocking').length;
 
   const missingData = useMemo(
     () =>
@@ -262,15 +313,39 @@ export function ValidationStepV2() {
   return (
     <div className="bg-white border border-[#E2E8F0] rounded-[12px] p-6 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-[16px] font-semibold text-[#0F172A]">
-          Step 3 · Data validation and profiling
-        </h2>
-        <div className="flex items-center gap-1.5">
+        <div>
+          <h2 className="text-[16px] font-semibold text-[#0F172A]">
+            Step 3 · Data validation and profiling
+          </h2>
+          <p className="text-[11.5px] text-[#64748B] mt-0.5">
+            {validating
+              ? 'Running live backend validation & logging every check…'
+              : valDurationMs !== null
+                ? `Verified by backend in ${valDurationMs} ms — live logs shown in right panel.`
+                : 'Runs real backend profiling, leakage, constant-col & PSI drift checks.'}
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5 flex-wrap">
           <Badge tone="green">{passCount} passed</Badge>
           <Badge tone="amber">{warnCount} warnings</Badge>
           <Badge tone="red">{blockCount} blocking</Badge>
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={validating || !backendConnected || !selectedTable}
+            onClick={() => void runRealValidation()}
+          >
+            {validating ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+            Re-run
+          </Button>
         </div>
       </div>
+
+      {valError && (
+        <div className="rounded-[9px] border border-red-200 bg-red-50 px-3.5 py-2.5 text-[12px] text-red-700">
+          {valError}
+        </div>
+      )}
 
       <TabsBar
         active={tab}
@@ -286,7 +361,7 @@ export function ValidationStepV2() {
 
       {tab === 'checks' && (
         <div className="space-y-2.5">
-          {checks.map((ck) => (
+          {displayedChecks.map((ck) => (
             <div
               key={ck.id}
               className={cn(

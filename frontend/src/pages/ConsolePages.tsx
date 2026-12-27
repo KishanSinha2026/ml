@@ -472,7 +472,7 @@ export function ExploreIndustriesPage() {
 
 export function GenericModelsPage() {
   const navigate = useNavigate();
-  const { paradigm, mlCategory, setParadigm, setMLCategory, setModelMeta, setWorkspaceAndStage } = useAutoMLStore();
+  const { paradigm, mlCategory, setParadigm, setMLCategory, setModelMeta, setCategoryLockedFromGeneric, setWorkspaceAndStage } = useAutoMLStore();
   const cats = paradigm === 'supervised' ? GENERIC_SUPERVISED : GENERIC_UNSUPERVISED;
 
   return (
@@ -564,6 +564,7 @@ export function GenericModelsPage() {
                   onClick={(e) => {
                     e.stopPropagation();
                     setMLCategory(c.id);
+                    setCategoryLockedFromGeneric(true);
                     setModelMeta({ modelName: `${c.name} - V1` });
                     setWorkspaceAndStage('data-setup', 1);
                     navigate('/workspace');

@@ -378,4 +378,83 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // Real Validation, Preprocessing Preview & ProvAI Suggestion Chat
+  runValidation: (payload: {
+    connection_id: string;
+    schema_name: string;
+    table_name: string;
+    selected_columns: string[];
+    target_column?: string;
+    excluded_columns: string[];
+    ml_category: string;
+    corr_method: string;
+    corr_threshold: number;
+  }) =>
+    apiFetch<{
+      checks: Array<{ id: string; title: string; detail: string; status: 'Pass' | 'Warning' | 'Blocking' }>;
+      report: unknown;
+      drift: { status?: string; features?: Array<{ feature: string; psi?: number; status?: string }> } | null;
+      duration_ms: number;
+      logs: Array<{ ts: string; stage: string; level: string; message: string }>;
+    }>('/automl/validate', { method: 'POST', body: JSON.stringify(payload) }),
+
+  previewPreprocessing: (payload: {
+    connection_id: string;
+    schema_name: string;
+    table_name: string;
+    selected_columns: string[];
+    target_column?: string;
+    excluded_columns: string[];
+    global_prep: Record<string, unknown>;
+    feature_eng: Record<string, unknown>;
+  }) =>
+    apiFetch<{
+      sampled_for_preview: boolean;
+      duration_ms: number;
+      before: { rows: number; columns: number; missing_cells: number; duplicates: number };
+      after: { rows: number; columns: number; missing_cells: number; imputed_cells: number; outliers_capped: number; encoded_expansion: number };
+      created_features: string[];
+      dropped_features: string[];
+      logs: Array<{ ts: string; stage: string; level: string; message: string }>;
+    }>('/automl/preprocess/preview', { method: 'POST', body: JSON.stringify(payload) }),
+
+  provaiChat: (payload: {
+    connection_id: string;
+    schema_name: string;
+    table_name: string;
+    selected_columns: string[];
+    target_column?: string;
+    excluded_columns: string[];
+    training_job_id?: string;
+    question: string;
+  }) =>
+    apiFetch<{
+      execution_id: string;
+      answer: string;
+      source: string;
+      model: string;
+      latency_ms: number;
+      suggestion: {
+        paradigm: 'supervised' | 'unsupervised';
+        problem_type: string;
+        target_column: string;
+        excluded_columns: string[];
+        recommended_algorithms: string[];
+        reason: string;
+        train_pct: number;
+        val_pct: number;
+        test_pct: number;
+        cv_folds: number;
+        batch_enabled: boolean;
+        batch_size: number;
+        optuna_enabled: boolean;
+        optuna_trials: number;
+        quality_score: number;
+        rows: number;
+        columns: number;
+        leakage_count: number;
+      };
+      logs: Array<{ ts: string; stage: string; level: string; message: string }>;
+    }>('/provai/chat', { method: 'POST', body: JSON.stringify(payload) }),
 };

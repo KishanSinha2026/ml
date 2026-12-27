@@ -94,6 +94,7 @@ export interface AutoMLStore {
   tags: string[];
   paradigm: ProblemParadigm;
   mlCategory: MLCategory;
+  categoryLockedFromGeneric: boolean;
   targetColumn: string;
   entityIdColumn: string;
   timeColumn: string;
@@ -165,6 +166,10 @@ export interface AutoMLStore {
 
   recommendations: AIRecommendation[];
   mcpTraces: McpToolTrace[];
+  stepLogs: Array<{ id: string; ts: string; stage: string; level: string; message: string }>;
+  addStepLogs: (entries: Array<{ ts?: string; stage: string; level?: string; message: string }>) => void;
+  clearStepLogs: (stage?: string) => void;
+  setCategoryLockedFromGeneric: (locked: boolean) => void;
   experimentRuns: TrainingRunSnapshot[];
   registeredModels: RegisteredModelRecord[];
   deployments: DeploymentRecord[];
@@ -426,6 +431,8 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
 
   recommendations: [],
   mcpTraces: [],
+  stepLogs: [],
+  categoryLockedFromGeneric: false,
   experimentRuns: [],
   registeredModels: [],
   deployments: [],
@@ -794,6 +801,23 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   },
 
   setOrganization: (organization) => set({ organization }),
+  setCategoryLockedFromGeneric: (categoryLockedFromGeneric) => set({ categoryLockedFromGeneric }),
+  addStepLogs: (entries) =>
+    set((s) => {
+      const nowTs = new Date().toTimeString().slice(0, 8);
+      const added = entries.map((e, idx) => ({
+        id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        ts: e.ts || nowTs,
+        stage: e.stage,
+        level: e.level || 'INFO',
+        message: e.message,
+      }));
+      return { stepLogs: [...s.stepLogs, ...added].slice(-250) };
+    }),
+  clearStepLogs: (stage) =>
+    set((s) => ({
+      stepLogs: stage ? s.stepLogs.filter((l) => l.stage !== stage) : [],
+    })),
   setProjectName: (projectName) => set({ projectName }),
   setWorkspaceAndStage: (activeWorkspace, activeStage) => set({ activeWorkspace, activeStage }),
   setDataIntelTab: (dataIntelTab) => set({ dataIntelTab }),

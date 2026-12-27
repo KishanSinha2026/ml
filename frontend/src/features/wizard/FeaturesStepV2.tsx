@@ -24,11 +24,13 @@ export function FeaturesStepV2() {
     datasetRows,
     paradigm,
     mlCategory,
+    categoryLockedFromGeneric,
     targetColumn,
     columnRoles,
     excludedColumns,
     setParadigm,
     setMLCategory,
+    setCategoryLockedFromGeneric,
     setSimpleColumnRole,
     selectAllFeatures,
   } = useAutoMLStore();
@@ -78,6 +80,26 @@ export function FeaturesStepV2() {
           </div>
         </div>
 
+        {/* Paradigm & Category — shown only once if already chosen from Generic Models */}
+        {categoryLockedFromGeneric ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-blue-200 bg-blue-50/60 px-4 py-3">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="w-6 h-6 rounded-full bg-[#2563EB] text-white flex items-center justify-center shrink-0">
+                <Check className="w-3.5 h-3.5" />
+              </span>
+              <div className="text-[13px] text-[#0F172A]">
+                <span className="font-semibold capitalize">{paradigm}</span>
+                <span className="mx-1.5 text-slate-400">·</span>
+                <span className="font-semibold capitalize text-[#2563EB]">{mlCategory.replace('_', ' ')}</span>
+                <span className="ml-2 text-[11.5px] text-[#64748B]">(Selected in Generic Models — no need to pick again)</span>
+              </div>
+            </div>
+            <Button variant="secondary" size="xs" onClick={() => setCategoryLockedFromGeneric(false)}>
+              Change
+            </Button>
+          </div>
+        ) : (
+        <>
         {/* Paradigm Selector */}
         <div className="space-y-2.5">
           <div className="flex items-center gap-2 text-[13px] font-semibold text-[#0F172A]">
@@ -160,6 +182,8 @@ export function FeaturesStepV2() {
             })}
           </div>
         </div>
+        </>
+        )}
       </div>
 
       {/* Column Role Assignment Table */}

@@ -1,5 +1,7 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, Play } from 'lucide-react';
+import { Button } from '../../components/ui/primitives';
+import { api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import { PreprocessingTab } from '../data-intelligence/PreprocessingTab';
 import type {
@@ -13,8 +15,60 @@ import type {
 import { cn } from '../../utils/cn';
 
 export function PreprocessingStepV2() {
-  const { globalPrep, featureEng, setGlobalPrep, setFeatureEng } = useAutoMLStore();
+  const {
+    globalPrep,
+    featureEng,
+    selectedConnectionId,
+    selectedSchema,
+    selectedTable,
+    selectedDatasetColumns,
+    targetColumn,
+    excludedColumns,
+    removeDuplicates,
+    backendConnected,
+    addStepLogs,
+    clearStepLogs,
+    setGlobalPrep,
+    setFeatureEng,
+  } = useAutoMLStore();
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewResult, setPreviewResult] = useState<{
+    duration_ms: number;
+    before: { rows: number; columns: number; missing_cells: number; duplicates: number };
+    after: { rows: number; columns: number; missing_cells: number; imputed_cells: number; outliers_capped: number; encoded_expansion: number };
+    created_features: string[];
+    dropped_features: string[];
+  } | null>(null);
+
+  const runPreview = async () => {
+    if (!backendConnected || !selectedTable) return;
+    setRunning(true);
+    setPreviewError(null);
+    clearStepLogs('Preprocessing');
+    addStepLogs([{ stage: 'Preprocessing', level: 'INFO', message: `Sending real preprocessing plan for '${selectedTable}' to backend...` }]);
+    try {
+      const res = await api.previewPreprocessing({
+        connection_id: selectedConnectionId,
+        schema_name: selectedSchema,
+        table_name: selectedTable,
+        selected_columns: selectedDatasetColumns,
+        target_column: targetColumn || undefined,
+        excluded_columns: excludedColumns,
+        global_prep: { ...globalPrep, removeDuplicates } as unknown as Record<string, unknown>,
+        feature_eng: featureEng as unknown as Record<string, unknown>,
+      });
+      setPreviewResult(res);
+      addStepLogs(res.logs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPreviewError(msg);
+      addStepLogs([{ stage: 'Preprocessing', level: 'ERR', message: `Preprocessing failed: ${msg}` }]);
+    } finally {
+      setRunning(false);
+    }
+  };
 
   const feRows: Array<{
     key: 'numerical' | 'interactions' | 'date' | 'selection' | 'domain';
@@ -164,7 +218,62 @@ export function PreprocessingStepV2() {
     <div className="space-y-4">
       {/* Main Clean V2 Preprocessing Card matching media_1798277896309_a770b667.png */}
       <div className="bg-white border border-[#E2E8F0] rounded-[12px] p-6">
-        <h2 className="text-[16px] font-semibold text-[#0F172A] mb-3">Step 5 · Data preprocessing</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div>
+            <h2 className="text-[16px] font-semibold text-[#0F172A]">Step 5 · Data preprocessing</h2>
+            <p className="text-[11.5px] text-[#64748B] mt-0.5">
+              Preview runs your actual configuration on the backend and streams real step logs to the right panel.
+            </p>
+          </div>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={running || !backendConnected || !selectedTable}
+            onClick={() => void runPreview()}
+          >
+            {running ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+            Run Preprocessing Preview
+          </Button>
+        </div>
+
+        {previewError && (
+          <div className="mb-3 rounded-[9px] border border-red-200 bg-red-50 px-3.5 py-2 text-[12px] text-red-700">
+            {previewError}
+          </div>
+        )}
+
+        {previewResult && (
+          <div className="mb-4 rounded-[10px] border border-emerald-200 bg-emerald-50/50 p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] font-semibold text-emerald-900">
+              <span>Live Preprocessing Preview Complete ({previewResult.duration_ms} ms)</span>
+              <span className="font-mono text-[11px] text-emerald-700">Logs streamed → right panel</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11.5px]">
+              <div className="bg-white rounded-[7px] border border-emerald-100 px-2.5 py-1.5">
+                <div className="text-[#64748B]">Rows</div>
+                <div className="font-semibold text-[#0F172A] tabular-nums">{previewResult.before.rows.toLocaleString()} → {previewResult.after.rows.toLocaleString()}</div>
+              </div>
+              <div className="bg-white rounded-[7px] border border-emerald-100 px-2.5 py-1.5">
+                <div className="text-[#64748B]">Missing cells</div>
+                <div className="font-semibold text-[#0F172A] tabular-nums">{previewResult.before.missing_cells.toLocaleString()} → {previewResult.after.missing_cells.toLocaleString()}</div>
+              </div>
+              <div className="bg-white rounded-[7px] border border-emerald-100 px-2.5 py-1.5">
+                <div className="text-[#64748B]">Imputed / Capped</div>
+                <div className="font-semibold text-[#0F172A] tabular-nums">{previewResult.after.imputed_cells.toLocaleString()} / {previewResult.after.outliers_capped.toLocaleString()}</div>
+              </div>
+              <div className="bg-white rounded-[7px] border border-emerald-100 px-2.5 py-1.5">
+                <div className="text-[#64748B]">Est. model cols</div>
+                <div className="font-semibold text-[#0F172A] tabular-nums">{previewResult.before.columns} → {previewResult.after.columns}</div>
+              </div>
+            </div>
+            {(previewResult.created_features.length > 0 || previewResult.dropped_features.length > 0) && (
+              <div className="text-[11px] text-emerald-900">
+                {previewResult.created_features.length > 0 && <div><strong>Created:</strong> {previewResult.created_features.join(', ')}</div>}
+                {previewResult.dropped_features.length > 0 && <div><strong>Dropped/Excluded:</strong> {previewResult.dropped_features.join(', ')}</div>}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="divide-y divide-slate-100">
           {/* Missing values: numeric */}

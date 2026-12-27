@@ -68,21 +68,80 @@ export function AutoMLWorkspacePage() {
 
   const [chat, setChat] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [activity, setActivity] = useState<string[]>([]);
-  const { trainingLogs, lastTrainError, activeJobId, activeJobStatus } = useAutoMLStore();
-  const log = (message: string) => setActivity(old => [message, ...old].slice(0, 80));
+  const [logFilter, setLogFilter] = useState<'all' | 'Validation' | 'Preprocessing' | 'Training' | 'Evaluation'>('all');
+  const {
+    trainingLogs,
+    stepLogs,
+    addStepLogs,
+    clearStepLogs,
+    lastTrainError,
+    activeJobId,
+    activeJobStatus,
+    leaderboardModels,
+    finalTestMetrics,
+  } = useAutoMLStore();
+
+  const log = (message: string, stageOverride?: string, level: 'INFO' | 'OK' | 'WARN' | 'ERR' = 'INFO') => {
+    addStepLogs([{ stage: stageOverride || STAGES[activeStage - 1].label, level, message }]);
+  };
+
+  // Automatically log real Evaluation summary when leaderboard loads
+  useEffect(() => {
+    if (leaderboardModels.length > 0 && activeStage === 7) {
+      const top = leaderboardModels.find((m) => !m.isBaseline) || leaderboardModels[0];
+      if (top) {
+        addStepLogs([
+          {
+            stage: 'Evaluation',
+            level: 'OK',
+            message: `Evaluated ${leaderboardModels.length} model(s) — top candidate: ${top.name} (CV R² ${top.r2.toFixed(3)}, RMSE ${top.rmse.toFixed(2)}, Gap ${top.generalizationGap.toFixed(2)}, Health: ${top.health}).`,
+          },
+        ]);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeStage, leaderboardModels.length]);
+
+  useEffect(() => {
+    if (finalTestMetrics) {
+      addStepLogs([
+        {
+          stage: 'Evaluation',
+          level: 'OK',
+          message: `Locked holdout evaluation complete (${finalTestMetrics.n_rows ?? '?'} rows): R² ${finalTestMetrics.r2.toFixed(3)}, RMSE ${finalTestMetrics.rmse.toFixed(2)}, MAE ${finalTestMetrics.mae.toFixed(2)}.`,
+        },
+      ]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [finalTestMetrics?.r2, finalTestMetrics?.rmse]);
+
+  // Combine stepLogs + real trainingLogs into a unified right-side stream
+  const unifiedLogs = useMemo(() => {
+    const trainEntries = trainingLogs.map((line, i) => {
+      const m = line.match(/^\[(\d{2}:\d{2}:\d{2})\]\s*(?:\[([^\]]+)\]\s*)?(.*)$/);
+      return {
+        id: `train-${i}`,
+        ts: m ? m[1] : '',
+        stage: 'Training',
+        level: /fail|error|cancel/i.test(line) ? 'ERR' : /warn|timeout/i.test(line) ? 'WARN' : /complete|done|best|champion|saved/i.test(line) ? 'OK' : 'INFO',
+        message: m ? `${m[2] ? `[${m[2]}] ` : ''}${m[3]}` : line,
+      };
+    });
+    const all = [...stepLogs, ...trainEntries];
+    if (logFilter === 'all') return all;
+    return all.filter((l) => l.stage.toLowerCase().includes(logFilter.toLowerCase()));
+  }, [stepLogs, trainingLogs, logFilter]);
 
   useEffect(() => useAutoMLStore.subscribe((now, before) => {
-    if (now.selectedTable !== before.selectedTable) log('Dataset: ' + now.selectedTable);
-    if (now.targetColumn !== before.targetColumn) log('Target: ' + now.targetColumn);
-    if (now.excludedColumns !== before.excludedColumns) log('Excluded: ' + (now.excludedColumns.join(', ') || 'none'));
-    if (now.prepConfigs !== before.prepConfigs) {
-      const changes = Object.keys(now.prepConfigs).filter(k => now.prepConfigs[k] !== before.prepConfigs[k]);
-      if (changes.length) log('Preprocessing updated: ' + changes.join(', '));
+    if (now.selectedTable !== before.selectedTable && now.selectedTable) {
+      now.addStepLogs([{ stage: 'Source', level: 'OK', message: `Dataset selected: ${now.selectedTable} (${now.datasetRows.length} rows)` }]);
     }
-    if (now.selectedAlgorithms.join() !== before.selectedAlgorithms.join()) log('Models: ' + now.selectedAlgorithms.join(', '));
-    if (now.cvFolds !== before.cvFolds || now.splitStrategy !== before.splitStrategy)
-      log('Validation: ' + now.splitStrategy + ', ' + now.cvFolds + ' folds');
+    if (now.targetColumn !== before.targetColumn && now.targetColumn) {
+      now.addStepLogs([{ stage: 'Features', level: 'INFO', message: `Target (Y) set to: ${now.targetColumn}` }]);
+    }
+    if (now.selectedAlgorithms.join() !== before.selectedAlgorithms.join()) {
+      now.addStepLogs([{ stage: 'Training', level: 'INFO', message: `Candidate models: ${now.selectedAlgorithms.join(', ')}` }]);
+    }
   }), []);
 
   const inferredCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
@@ -128,7 +187,7 @@ export function AutoMLWorkspacePage() {
   const approve = async () => {
     if (busy || isTraining) return;
     if (activeStage === 6 && (!activeJobId || activeJobStatus !== 'completed')) {
-      log('Start training and wait for this run to complete.');
+      log('Start training and wait for this run to complete.', 'Training', 'WARN');
       return;
     }
     const state = useAutoMLStore.getState();
@@ -141,15 +200,31 @@ export function AutoMLWorkspacePage() {
       5: ['auto_select_training_parameters'], 6: ['compare_models_and_select_champion'],
       7: ['diagnose_overfitting'],
     };
+    const stageName = STAGES[activeStage - 1].label;
     setBusy(true);
     try {
+      // Real backend preprocessing preview logs right before moving from Step 5 → Step 6
+      if (activeStage === 5 && backendConnected && selectedTable) {
+        log('Running real preprocessing dry-run before Training...', 'Preprocessing', 'INFO');
+        const prepRes = await api.previewPreprocessing({
+          connection_id: state.selectedConnectionId,
+          schema_name: state.selectedSchema,
+          table_name: selectedTable,
+          selected_columns: state.selectedDatasetColumns,
+          target_column: targetColumn || undefined,
+          excluded_columns: excludedColumns,
+          global_prep: { ...state.globalPrep, removeDuplicates: state.removeDuplicates } as unknown as Record<string, unknown>,
+          feature_eng: state.featureEng as unknown as Record<string, unknown>,
+        });
+        addStepLogs(prepRes.logs);
+      }
       for (const tool of tools[activeStage] || []) {
-        log('Running · ' + tool.replaceAll('_', ' '));
+        log('Running ProvAI Suggestion · ' + tool.replaceAll('_', ' '), stageName, 'INFO');
         const response = await api.invokeTool(tool, args);
-        log(response.summary);
+        log(response.summary, stageName, 'OK');
         const detail = response.result as { recommendations?: { title: string }[]; leakage_findings?: { message: string }[] };
-        detail.leakage_findings?.slice(0, 5).forEach(item => log(item.message));
-        detail.recommendations?.slice(0, 5).forEach(item => log(item.title));
+        detail.leakage_findings?.slice(0, 5).forEach(item => log(item.message, stageName, 'WARN'));
+        detail.recommendations?.slice(0, 5).forEach(item => log(item.title, stageName, 'INFO'));
         if (activeStage === 5) {
           const { parameters: p } = response.result as { parameters: {
             algorithms: typeof selectedAlgorithms; cv_folds: number; tree_max_depth: number;
@@ -160,11 +235,11 @@ export function AutoMLWorkspacePage() {
           setTrainingSubTab('configure');
         }
       }
-      log('Approved · ' + STAGES[activeStage - 1].label);
+      log('Approved · ' + stageName, stageName, 'OK');
       goStage((activeStage + 1) as WorkflowStageId);
       void state.refreshMcpTraces();
     } catch (error) {
-      log('Error · ' + (error instanceof Error ? error.message : String(error)));
+      log('Error · ' + (error instanceof Error ? error.message : String(error)), stageName, 'ERR');
     } finally {
       setBusy(false);
     }
@@ -191,9 +266,9 @@ export function AutoMLWorkspacePage() {
       <div className="flex gap-2 px-6 pt-4 max-w-[1520px] mx-auto w-full">
         <Button disabled={busy || isTraining} variant={chat ? 'secondary' : 'primary'} onClick={() => setChat(false)}>Start</Button>
         <Button disabled={busy || isTraining} variant={chat ? 'primary' : 'secondary'} onClick={() => setChat(true)}>Chat</Button>
-        <span className="self-center text-sm text-slate-600">{chat ? 'Automatic training' : 'MCP · Review each step before continuing'}</span>
+        <span className="self-center text-sm text-slate-600">{chat ? 'Chat · Answer, ProvAI Suggestion & One-Click Training' : 'ProvAI Suggestion · Review each step before continuing'}</span>
       </div>
-      {chat ? <TrainingChat busy={busy} setBusy={setBusy} /> : <>
+      {chat ? <TrainingChat busy={busy} setBusy={setBusy} onOpenEvaluation={() => { setChat(false); goStage(7); }} /> : <>
       {/* Top Wizard Title & Stepper Header */}
       <div className="bg-[#F8FAFC] px-6 pt-5 pb-3 max-w-[1520px] mx-auto w-full space-y-3.5">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -315,15 +390,65 @@ export function AutoMLWorkspacePage() {
           {activeStage === 9 && <ReviewStepV2 />}
         </div>
 
-        {/* Sticky Right-hand EXPERIMENT SUMMARY Panel matching screenshots */}
-        <aside className="xl:col-span-3 xl:sticky xl:top-[68px]">
-          <div className="bg-white border border-slate-200 rounded-xl p-4 mb-3">
-            <h2 className="font-semibold text-sm mb-2">Activity · {STAGES[activeStage - 1].label}</h2>
-            <div aria-live="polite" className="max-h-60 overflow-auto text-xs space-y-2 break-words text-slate-600">
-              {lastTrainError && <p className="text-red-700">{lastTrainError}</p>}
-              {!busy && !isTraining && <p className="text-blue-700">Review and edit this step before approval.</p>}
-              {activeStage >= 6 && trainingLogs.slice(-10).reverse().map((line, i) => <p key={i}>{line}</p>)}
-              {activity.map((line, i) => <p key={i} className={line.startsWith('Error') ? 'text-red-700' : ''}>{line}</p>)}
+        {/* Sticky Right-hand LIVE LOGS + EXPERIMENT SUMMARY Panel */}
+        <aside className="xl:col-span-3 xl:sticky xl:top-[68px] space-y-3">
+          <div className="bg-[#0F172A] text-slate-100 border border-slate-800 rounded-[12px] overflow-hidden shadow-subtle">
+            <div className="px-3.5 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className={cn('w-2 h-2 rounded-full shrink-0', (busy || isTraining) ? 'bg-emerald-400 animate-pulse' : 'bg-blue-400')} />
+                <h2 className="font-semibold text-[12px] tracking-wide uppercase truncate">Live Logs · {unifiedLogs.length}</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => clearStepLogs()}
+                className="text-[10.5px] text-slate-400 hover:text-white transition-colors shrink-0"
+              >
+                Clear
+              </button>
+            </div>
+            <div className="px-2.5 py-1.5 border-b border-slate-800 flex items-center gap-1 overflow-x-auto scrollbar-thin">
+              {(['all', 'Validation', 'Preprocessing', 'Training', 'Evaluation'] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setLogFilter(f)}
+                  className={cn(
+                    'px-2 py-0.5 rounded-[5px] text-[10.5px] font-medium whitespace-nowrap transition-colors',
+                    logFilter === f ? 'bg-[#2563EB] text-white' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                  )}
+                >
+                  {f === 'all' ? 'All' : f === 'Preprocessing' ? 'Prep' : f === 'Validation' ? 'Val' : f === 'Evaluation' ? 'Eval' : 'Train'}
+                </button>
+              ))}
+            </div>
+            <div aria-live="polite" className="p-3 max-h-[300px] overflow-y-auto space-y-1.5 font-mono text-[11px] leading-relaxed">
+              {lastTrainError && (
+                <div className="text-red-300 bg-red-950/60 border border-red-800/60 rounded px-2 py-1 break-words">
+                  [ERR] {lastTrainError}
+                </div>
+              )}
+              {unifiedLogs.length === 0 ? (
+                <p className="text-slate-400 text-[11px]">
+                  Real backend logs for Validation, Preprocessing, Training, and Evaluation will stream here live.
+                </p>
+              ) : (
+                [...unifiedLogs].reverse().slice(0, 120).map((entry) => (
+                  <div key={entry.id} className="break-words flex items-start gap-1.5">
+                    {entry.ts && <span className="text-slate-500 shrink-0">{entry.ts}</span>}
+                    <span
+                      className={cn(
+                        'shrink-0 font-semibold',
+                        entry.level === 'OK' ? 'text-emerald-400' : entry.level === 'WARN' ? 'text-amber-400' : entry.level === 'ERR' ? 'text-red-400' : 'text-sky-400'
+                      )}
+                    >
+                      [{entry.stage === 'Preprocessing' ? 'PREP' : entry.stage === 'Validation' ? 'VAL' : entry.stage === 'Evaluation' ? 'EVAL' : entry.stage === 'Training' ? 'TRN' : entry.stage.slice(0, 4).toUpperCase()}]
+                    </span>
+                    <span className={entry.level === 'ERR' ? 'text-red-300' : entry.level === 'WARN' ? 'text-amber-200' : 'text-slate-200'}>
+                      {entry.message}
+                    </span>
+                  </div>
+                ))
+              )}
             </div>
           </div>
           <div className="bg-white border border-[#E2E8F0] rounded-[12px] p-5 space-y-4 shadow-subtle">

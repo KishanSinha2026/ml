@@ -159,7 +159,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         valPct: r.recommended_split.val_pct,
         testPct: r.recommended_split.test_pct,
       });
-      setMcpSplitNote(`MCP applied ${r.recommended_strategy} (${r.recommended_cv_folds}-fold): ${r.reason}`);
+      setMcpSplitNote(`ProvAI Suggestion applied ${r.recommended_strategy} (${r.recommended_cv_folds}-fold): ${r.reason}`);
       await refreshMcpTraces();
     } catch (err) {
       setMcpSplitNote(err instanceof Error ? err.message : String(err));
@@ -349,7 +349,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
             onClick={handleMcpAutoConfigure}
           >
             {mcpAutoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-            Auto-Select (MCP)
+            Auto-Select (ProvAI Suggestion)
           </Button>
           <Button variant="primary" onClick={onStartTraining}>
             <Play className="w-3.5 h-3.5" /> Start Training Run
@@ -360,7 +360,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
       {mcpAutoSummary && (
         <InfoBanner tone="green" className="space-y-1">
           <div className="font-semibold">
-            MCP Auto-Selected Training Parameters (for {mcpAutoSummary.rows.toLocaleString()} rows — review or adjust anytime before training):
+            ProvAI Suggestion Auto-Selected Training Parameters (for {mcpAutoSummary.rows.toLocaleString()} rows — review or adjust anytime before training):
           </div>
           <ul className="list-disc pl-5 text-[11.5px] space-y-0.5">
             {mcpAutoSummary.reasons.map((rs, i) => (
@@ -376,7 +376,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
           <div className="flex items-center gap-2 mb-3">
             <Sparkles className="w-4 h-4 text-[#2563EB]" />
             <h3 className="text-[13.5px] font-semibold">Quick AutoML Defaults</h3>
-            <Badge tone="blue">MCP Recommended</Badge>
+            <Badge tone="blue">ProvAI Suggestion</Badge>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
@@ -531,7 +531,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
                 onClick={handleRecommendSplit}
               >
                 {mcpSplitLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
-                MCP Recommend
+                ProvAI Suggestion
               </Button>
               <Badge tone="amber">
                 <Lock className="w-3 h-3" /> Holdout Test Set Locked

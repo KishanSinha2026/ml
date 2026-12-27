@@ -90,7 +90,7 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
         {/* Left Main Configuration Area */}
         <div className="xl:col-span-9 space-y-4">
           <InfoBanner tone="amber">
-            <strong>MCP Metadata Insight:</strong> Database schema verified (600 rows, 8 columns). <code>tenure_months</code> is continuous numeric — recommended problem type is <strong>Regression</strong>.
+            <strong>ProvAI Suggestion Insight:</strong> Database schema verified (600 rows, 8 columns). <code>tenure_months</code> is continuous numeric — recommended problem type is <strong>Regression</strong>.
           </InfoBanner>
 
           {/* Basic Details Card (mirrors user's uploaded screenshot) */}
@@ -500,7 +500,7 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
           <Card className="p-3.5 bg-blue-50/40 border-blue-200">
             <div className="flex items-center gap-1.5 text-[12px] font-semibold text-blue-900">
               <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
-              MCP Recommendation
+              ProvAI Suggestion
             </div>
             <div className="mt-2 text-[12px] text-slate-700 space-y-1.5">
               <div>
@@ -517,7 +517,7 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
               </p>
             </div>
             <Button variant="outline" size="xs" className="w-full mt-3" onClick={handleAcceptAiRecommendation}>
-              Apply MCP Recommendation
+              Apply ProvAI Suggestion
             </Button>
           </Card>
         </div>

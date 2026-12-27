@@ -1925,3 +1925,637 @@ def export_model_to_github(req: ExportGithubRequest, db: Session = Depends(get_d
         "command": f'git add {rel_path}; git commit -m "Export MLflow model card {file_slug}"; git push origin {git_info.get("branch") or "main"}',
         "card": card,
     }
+
+
+# ---------- Real Validation, Preprocessing Preview & ProvAI Conversational Suggestion ----------
+
+def _slog(stage: str, level: str, message: str) -> dict[str, str]:
+    return {
+        "ts": datetime.utcnow().strftime("%H:%M:%S"),
+        "stage": stage,
+        "level": level,
+        "message": message,
+    }
+
+
+class ValidateDatasetRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    selected_columns: list[str] = Field(default_factory=list)
+    target_column: str | None = None
+    excluded_columns: list[str] = Field(default_factory=list)
+    ml_category: str = "regression"
+    corr_method: str = "pearson"
+    corr_threshold: float = 0.85
+
+
+@app.post(f"{settings.api_prefix}/automl/validate")
+def validate_dataset(req: ValidateDatasetRequest, db: Session = Depends(get_db)):
+    t0 = time.perf_counter()
+    logs: list[dict[str, str]] = []
+    checks: list[dict[str, Any]] = []
+    logs.append(_slog("Validation", "INFO", f"Starting real validation on '{req.schema_name}.{req.table_name}' (conn={req.connection_id})"))
+    try:
+        df = _load_df_from_connection(
+            db, req.connection_id, req.schema_name, req.table_name,
+            req.selected_columns or None,
+        )
+    except Exception as exc:
+        logs.append(_slog("Validation", "ERR", f"Failed to load dataset: {exc}"))
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    n_rows, n_cols = int(df.shape[0]), int(df.shape[1])
+    logs.append(_slog("Validation", "OK", f"Loaded {n_rows:,} rows × {n_cols} columns from source."))
+    checks.append({
+        "id": "access",
+        "title": "Dataset accessibility",
+        "detail": f"Loaded '{req.table_name}' with {n_rows:,} rows and {n_cols} columns.",
+        "status": "Pass" if n_rows > 0 else "Blocking",
+    })
+    if n_rows == 0:
+        logs.append(_slog("Validation", "ERR", "Dataset is empty (0 rows)."))
+        return {"checks": checks, "logs": logs, "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)), "report": None, "drift": None}
+
+    target = req.target_column if req.target_column and req.target_column in df.columns else None
+    logs.append(_slog("Validation", "INFO", f"Running statistical profiling (corr={req.corr_method}, threshold={req.corr_threshold})..."))
+    report = profile_dataframe(
+        df,
+        target_column=target or "",
+        corr_method=req.corr_method,
+        excluded_columns=req.excluded_columns,
+        corr_threshold=req.corr_threshold,
+    )
+    qs = report.get("quality_score", {})
+    logs.append(_slog("Validation", "OK", f"Profile complete · Quality score {qs.get('total', 0)}/100 · Missing cells: {report['missing_cells']:,} · Duplicates: {report['duplicates']:,}"))
+
+    if req.ml_category in ("clustering", "anomaly_detection", "association_rules"):
+        checks.append({
+            "id": "target",
+            "title": "Unsupervised target check",
+            "detail": f"No target column required for {req.ml_category.replace('_', ' ')}.",
+            "status": "Pass",
+        })
+        logs.append(_slog("Validation", "INFO", f"Unsupervised mode ({req.ml_category}): skipping target requirement."))
+    elif not target:
+        checks.append({
+            "id": "target",
+            "title": "Target column availability",
+            "detail": "No target column assigned yet. Select target (Y) in Step 4 (Features).",
+            "status": "Warning",
+        })
+        logs.append(_slog("Validation", "WARN", "No target column selected yet — assign Y in Features step."))
+    else:
+        t_miss = int(df[target].isna().sum())
+        t_miss_pct = round((t_miss / max(1, n_rows)) * 100.0, 2)
+        t_uniq = int(df[target].nunique(dropna=True))
+        t_is_num = bool(pd.api.types.is_numeric_dtype(df[target]))
+        checks.append({
+            "id": "target",
+            "title": "Target availability",
+            "detail": f"Target '{target}' has {t_miss:,} missing values ({t_miss_pct}%).",
+            "status": "Warning" if t_miss > 0 else "Pass",
+        })
+        logs.append(_slog("Validation", "WARN" if t_miss > 0 else "OK", f"Target '{target}': dtype={df[target].dtype}, unique={t_uniq:,}, missing={t_miss:,} ({t_miss_pct}%)."))
+        if req.ml_category == "regression" and (not t_is_num or t_uniq <= 2):
+            checks.append({
+                "id": "target_type",
+                "title": "Target matches ML type",
+                "detail": f"'{target}' appears categorical/binary ({t_uniq} unique), while task is Regression. Consider Classification.",
+                "status": "Warning",
+            })
+            logs.append(_slog("Validation", "WARN", f"Target mismatch: '{target}' looks discrete/binary ({t_uniq} unique) for Regression."))
+        elif req.ml_category == "classification" and t_is_num and t_uniq > 25:
+            checks.append({
+                "id": "target_type",
+                "title": "Target matches ML type",
+                "detail": f"'{target}' has {t_uniq:,} numeric unique values, while task is Classification. Consider Regression.",
+                "status": "Warning",
+            })
+            logs.append(_slog("Validation", "WARN", f"Target mismatch: '{target}' has {t_uniq:,} numeric values for Classification."))
+        else:
+            checks.append({
+                "id": "target_type",
+                "title": "Target matches ML type",
+                "detail": f"'{target}' ({df[target].dtype}, {t_uniq:,} unique) fits {req.ml_category}.",
+                "status": "Pass",
+            })
+            logs.append(_slog("Validation", "OK", f"Target '{target}' matches ML category '{req.ml_category}'."))
+
+    checks.append({
+        "id": "sample_size",
+        "title": "Sample size",
+        "detail": f"{n_rows:,} rows loaded ({'sufficient for cross-validation' if n_rows >= 100 else 'recommend >= 100 rows for stable CV'}).",
+        "status": "Warning" if n_rows < 50 else "Pass",
+    })
+    dup_cnt = int(report["duplicates"])
+    checks.append({
+        "id": "duplicates",
+        "title": "Duplicate records",
+        "detail": f"{dup_cnt:,} exact duplicate rows detected ({round((dup_cnt / max(1, n_rows)) * 100, 2)}%)." if dup_cnt > 0 else "No exact duplicate rows detected.",
+        "status": "Warning" if dup_cnt > 0 else "Pass",
+    })
+    if dup_cnt > 0:
+        logs.append(_slog("Validation", "WARN", f"Detected {dup_cnt:,} duplicate rows."))
+
+    const_cnt = int(report["constant_columns"])
+    if const_cnt > 0:
+        const_names = [c["name"] for c in report["column_profiles"] if c.get("unique_count", 0) <= 1]
+        checks.append({
+            "id": "constant_cols",
+            "title": "Constant columns",
+            "detail": f"{const_cnt} constant column(s): {', '.join(const_names[:6])}. Safe to exclude.",
+            "status": "Warning",
+        })
+        logs.append(_slog("Validation", "WARN", f"Constant column(s) found: {', '.join(const_names[:6])}"))
+
+    sensitive = [
+        c["name"] for c in report["column_profiles"]
+        if any(k in c["name"].lower() for k in ("email", "phone", "ssn", "password", "full_name", "first_name", "last_name", "address", "token", "secret"))
+        and c["name"] not in req.excluded_columns
+    ]
+    if sensitive:
+        checks.append({
+            "id": "sensitive",
+            "title": "Sensitive / PII column review",
+            "detail": f"Potential PII not yet excluded: {', '.join(sensitive[:6])}.",
+            "status": "Warning",
+        })
+        logs.append(_slog("Validation", "WARN", f"PII review flagged: {', '.join(sensitive[:6])}"))
+
+    id_cols = [
+        c["name"] for c in report["column_profiles"]
+        if c.get("is_identifier_like") and c["name"] not in req.excluded_columns and c["name"] != target
+    ]
+    if id_cols:
+        checks.append({
+            "id": "id_leakage",
+            "title": "Identifier leakage check",
+            "detail": f"Identifier-like column(s) still included: {', '.join(id_cols[:6])}.",
+            "status": "Warning",
+        })
+        logs.append(_slog("Validation", "WARN", f"Identifier-like column(s) included: {', '.join(id_cols[:6])}"))
+
+    for lf in (report.get("leakage_findings") or [])[:4]:
+        logs.append(_slog("Validation", "WARN" if lf.get("severity") == "High" else "INFO", f"Leakage check: {lf.get('message')}"))
+
+    # Real half-split internal PSI drift check
+    drift_summary = None
+    feat_cols = [c for c in df.columns if c != target and c not in req.excluded_columns][:12]
+    if n_rows >= 20 and feat_cols:
+        logs.append(_slog("Validation", "INFO", f"Computing internal half-split PSI drift across {len(feat_cols)} feature(s)..."))
+        mid = n_rows // 2
+        drift_summary = compute_drift_report(df.iloc[:mid], df.iloc[mid:], feat_cols)
+        drifted = [f["feature"] for f in drift_summary.get("features", []) if f.get("status") == "Drift Detected"]
+        if drifted:
+            checks.append({
+                "id": "drift",
+                "title": "Internal data drift (first half vs second half)",
+                "detail": f"Shift detected in: {', '.join(drifted[:6])}.",
+                "status": "Warning",
+            })
+            logs.append(_slog("Validation", "WARN", f"Internal PSI shift detected in: {', '.join(drifted[:6])}"))
+        else:
+            checks.append({
+                "id": "drift",
+                "title": "Internal data drift (first half vs second half)",
+                "detail": "No significant distribution shift between earlier and later rows.",
+                "status": "Pass",
+            })
+            logs.append(_slog("Validation", "OK", "Internal PSI drift check passed — distributions look consistent."))
+
+    dur_ms = max(1, round((time.perf_counter() - t0) * 1000))
+    pass_n = sum(1 for c in checks if c["status"] == "Pass")
+    warn_n = sum(1 for c in checks if c["status"] == "Warning")
+    blk_n = sum(1 for c in checks if c["status"] == "Blocking")
+    logs.append(_slog("Validation", "OK" if blk_n == 0 else "ERR", f"Validation finished in {dur_ms} ms — {pass_n} pass, {warn_n} warn, {blk_n} blocking."))
+
+    _audit(db, "validation_completed", "dataset", req.connection_id, json.dumps({"table": req.table_name, "pass": pass_n, "warn": warn_n, "blocking": blk_n}))
+    db.commit()
+    return {
+        "checks": checks,
+        "report": report,
+        "drift": drift_summary,
+        "duration_ms": dur_ms,
+        "logs": logs,
+    }
+
+
+class PreprocessPreviewRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    selected_columns: list[str] = Field(default_factory=list)
+    target_column: str | None = None
+    excluded_columns: list[str] = Field(default_factory=list)
+    global_prep: dict[str, Any] = Field(default_factory=dict)
+    feature_eng: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post(f"{settings.api_prefix}/automl/preprocess/preview")
+def preprocess_preview(req: PreprocessPreviewRequest, db: Session = Depends(get_db)):
+    t0 = time.perf_counter()
+    logs: list[dict[str, str]] = []
+    logs.append(_slog("Preprocessing", "INFO", f"Starting real preprocessing preview on '{req.schema_name}.{req.table_name}'..."))
+    try:
+        raw = _load_df_from_connection(
+            db, req.connection_id, req.schema_name, req.table_name,
+            req.selected_columns or None,
+        )
+    except Exception as exc:
+        logs.append(_slog("Preprocessing", "ERR", f"Failed to load dataset: {exc}"))
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Bound preview strictly on giant tables for instant UI feedback while still real
+    sampled = False
+    if len(raw) > 50000:
+        df = raw.sample(n=50000, random_state=42).copy()
+        sampled = True
+        logs.append(_slog("Preprocessing", "INFO", f"Loaded {len(raw):,} rows; running exact preview on 50,000-row sample."))
+    else:
+        df = raw.copy()
+
+    excluded = [c for c in req.excluded_columns if c in df.columns and c != req.target_column]
+    before_rows, before_cols = int(len(raw)), int(raw.shape[1])
+    before_missing = int(df.isna().sum().sum())
+    before_dups = int(df.duplicated().sum())
+
+    logs.append(_slog("Preprocessing", "INFO", f"Raw input: {len(df):,} rows × {df.shape[1]} cols · {before_missing:,} missing cells · {before_dups:,} duplicates."))
+
+    # 1. Exclude selected columns
+    dropped_features: list[str] = []
+    if excluded:
+        df = df.drop(columns=excluded, errors="ignore")
+        dropped_features.extend(excluded)
+        logs.append(_slog("Preprocessing", "OK", f"Excluded {len(excluded)} column(s): {', '.join(excluded[:8])}"))
+
+    gp = req.global_prep or {}
+    fe = req.feature_eng or {}
+
+    # 2. Duplicate removal if enabled
+    if gp.get("removeDuplicates", False) and before_dups > 0:
+        df = df.drop_duplicates()
+        logs.append(_slog("Preprocessing", "OK", f"Removed {before_dups:,} duplicate row(s)."))
+
+    feature_cols = [c for c in df.columns if c != req.target_column]
+    num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
+    cat_cols = [c for c in feature_cols if c not in num_cols]
+
+    # 3. Missing value imputation
+    num_imp = str(gp.get("numericImputation", "median"))
+    cat_imp = str(gp.get("categoricalImputation", "mode"))
+    imputed_num_cells = 0
+    for c in num_cols:
+        miss = int(df[c].isna().sum())
+        if miss > 0 and num_imp != "none":
+            if num_imp == "mean":
+                fill_val = float(df[c].mean())
+            elif num_imp == "constant":
+                fill_val = 0.0
+            else:
+                fill_val = float(df[c].median())
+            df[c] = df[c].fillna(fill_val)
+            imputed_num_cells += miss
+    if imputed_num_cells:
+        logs.append(_slog("Preprocessing", "OK", f"Numeric imputation ({num_imp}): filled {imputed_num_cells:,} missing cell(s)."))
+    elif num_cols:
+        logs.append(_slog("Preprocessing", "INFO", f"Numeric imputation ({num_imp}): 0 missing numeric cells."))
+
+    imputed_cat_cells = 0
+    for c in cat_cols:
+        miss = int(df[c].isna().sum())
+        if miss > 0 and cat_imp != "none":
+            if cat_imp == "constant":
+                fill_val = "Unknown"
+            else:
+                modes = df[c].mode(dropna=True)
+                fill_val = str(modes.iloc[0]) if len(modes) else "Unknown"
+            df[c] = df[c].fillna(fill_val)
+            imputed_cat_cells += miss
+    if imputed_cat_cells:
+        logs.append(_slog("Preprocessing", "OK", f"Categorical imputation ({cat_imp}): filled {imputed_cat_cells:,} missing cell(s)."))
+
+    # 4. Outlier detection & capping preview
+    outlier_method = str(gp.get("outlierHandling", "keep"))
+    capped_values = 0
+    if outlier_method in ("cap", "winsorize", "iqr_cap", "zscore_cap", "trim"):
+        for c in num_cols:
+            s = pd.to_numeric(df[c], errors="coerce")
+            q1, q3 = s.quantile(0.25), s.quantile(0.75)
+            iqr = q3 - q1
+            if pd.notna(iqr) and iqr > 0:
+                lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+                cnt = int(((s < lo) | (s > hi)).sum())
+                if cnt > 0:
+                    df[c] = s.clip(lo, hi)
+                    capped_values += cnt
+        logs.append(_slog("Preprocessing", "OK", f"Outlier treatment ({outlier_method}): capped {capped_values:,} extreme value(s)."))
+    else:
+        logs.append(_slog("Preprocessing", "INFO", f"Outlier policy '{outlier_method}': original numeric values preserved."))
+
+    # 5. Feature engineering
+    created_features: list[str] = []
+    if fe.get("domainDerivedEnabled") and fe.get("domainDerivedMethod") == "missing_count":
+        df["__row_missing_count"] = raw.loc[df.index, feature_cols].isna().sum(axis=1)
+        created_features.append("__row_missing_count")
+        logs.append(_slog("Preprocessing", "OK", "Created derived feature '__row_missing_count'."))
+    elif fe.get("domainDerivedEnabled") and fe.get("domainDerivedMethod") == "row_stats" and len(num_cols) >= 2:
+        df["__num_row_mean"] = df[num_cols].mean(axis=1)
+        df["__num_row_std"] = df[num_cols].std(axis=1).fillna(0.0)
+        created_features.extend(["__num_row_mean", "__num_row_std"])
+        logs.append(_slog("Preprocessing", "OK", "Created derived features '__num_row_mean' and '__num_row_std'."))
+
+    if fe.get("numericalTransformsEnabled") and fe.get("numericalTransformsMethod") not in ("none", "", None):
+        method = str(fe.get("numericalTransformsMethod"))
+        t_cnt = 0
+        for c in num_cols[:6]:
+            s = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+            if method == "log1p" and (s >= 0).all():
+                df[f"{c}_log1p"] = np.log1p(s)
+                created_features.append(f"{c}_log1p")
+                t_cnt += 1
+            elif method == "sqrt" and (s >= 0).all():
+                df[f"{c}_sqrt"] = np.sqrt(s)
+                created_features.append(f"{c}_sqrt")
+                t_cnt += 1
+            elif method == "power_sq":
+                df[f"{c}_sq"] = s ** 2
+                created_features.append(f"{c}_sq")
+                t_cnt += 1
+        logs.append(_slog("Preprocessing", "OK", f"Numerical transform ({method}): created {t_cnt} transformed feature(s)."))
+
+    if fe.get("featureInteractionsEnabled") and fe.get("featureInteractionsMethod") not in ("none", "", None) and len(num_cols) >= 2:
+        a, b = num_cols[0], num_cols[1]
+        df[f"{a}_x_{b}"] = df[a] * df[b]
+        created_features.append(f"{a}_x_{b}")
+        logs.append(_slog("Preprocessing", "OK", f"Feature interaction ({fe.get('featureInteractionsMethod')}): added '{a}_x_{b}'."))
+
+    if fe.get("dateExtractionEnabled") and fe.get("dateExtractionMethod") not in ("none", "", None):
+        dt_added = 0
+        for c in cat_cols:
+            sample = df[c].dropna().astype(str).head(25)
+            if len(sample) >= 5 and sample.str.match(r"^\d{4}-\d{2}-\d{2}").mean() > 0.7:
+                parsed = pd.to_datetime(df[c], errors="coerce")
+                df[f"{c}_year"] = parsed.dt.year
+                df[f"{c}_month"] = parsed.dt.month
+                created_features.extend([f"{c}_year", f"{c}_month"])
+                dt_added += 2
+        if dt_added:
+            logs.append(_slog("Preprocessing", "OK", f"Date extraction: generated {dt_added} calendar column(s)."))
+
+    # 6. Encoding expansion estimate (actual column count)
+    enc_mode = str(gp.get("categoricalEncoding", "onehot"))
+    encoded_cols_added = 0
+    if cat_cols and enc_mode == "onehot":
+        for c in cat_cols:
+            n_u = int(df[c].nunique(dropna=True))
+            if n_u <= 25:
+                encoded_cols_added += max(0, n_u - 1)
+            else:
+                logs.append(_slog("Preprocessing", "INFO", f"High cardinality '{c}' ({n_u} values) will use frequency encoding automatically."))
+        logs.append(_slog("Preprocessing", "OK", f"Categorical encoding ({enc_mode}): estimated +{encoded_cols_added} encoded column(s) during fit."))
+    elif cat_cols:
+        logs.append(_slog("Preprocessing", "INFO", f"Categorical encoding set to '{enc_mode}' for {len(cat_cols)} categorical column(s)."))
+
+    # 7. Scaling note
+    scaling = str(gp.get("scaling", "standard"))
+    logs.append(_slog("Preprocessing", "INFO", f"Numeric scaling ({scaling}) will be fitted strictly inside each training fold (zero leakage)."))
+
+    # 8. Feature selection check
+    if fe.get("featureSelectionEnabled") and fe.get("featureSelectionMethod") == "variance":
+        low_var = [c for c in num_cols if df[c].std(ddof=0) <= 1e-9]
+        if low_var:
+            dropped_features.extend(low_var)
+            logs.append(_slog("Preprocessing", "WARN", f"Variance filter would drop {len(low_var)} constant column(s): {', '.join(low_var[:5])}"))
+
+    after_missing = int(df.isna().sum().sum())
+    after_cols = int(df.shape[1]) + encoded_cols_added
+    dur_ms = max(1, round((time.perf_counter() - t0) * 1000))
+    logs.append(_slog("Preprocessing", "OK", f"Preview ready in {dur_ms} ms — {before_missing:,} → {after_missing:,} missing cells · ~{after_cols} model features."))
+
+    return {
+        "sampled_for_preview": sampled,
+        "duration_ms": dur_ms,
+        "before": {
+            "rows": before_rows,
+            "columns": before_cols,
+            "missing_cells": before_missing,
+            "duplicates": before_dups,
+        },
+        "after": {
+            "rows": int(len(df)),
+            "columns": after_cols,
+            "missing_cells": after_missing,
+            "imputed_cells": imputed_num_cells + imputed_cat_cells,
+            "outliers_capped": capped_values,
+            "encoded_expansion": encoded_cols_added,
+        },
+        "created_features": created_features,
+        "dropped_features": dropped_features,
+        "logs": logs,
+    }
+
+
+class ProvAIChatRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    selected_columns: list[str] = Field(default_factory=list)
+    target_column: str | None = None
+    excluded_columns: list[str] = Field(default_factory=list)
+    training_job_id: str | None = None
+    question: str
+
+
+@app.post(f"{settings.api_prefix}/provai/chat")
+def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
+    t0 = time.perf_counter()
+    logs: list[dict[str, str]] = []
+    q = req.question.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="Please enter a question or description.")
+
+    logs.append(_slog("ProvAI Suggestion", "INFO", f"Received prompt: \"{q[:100]}\""))
+    try:
+        df = _load_df_from_connection(
+            db, req.connection_id, req.schema_name, req.table_name,
+            req.selected_columns or None,
+        )
+    except Exception as exc:
+        logs.append(_slog("ProvAI Suggestion", "ERR", f"Could not load dataset '{req.table_name}': {exc}"))
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    n_rows, n_cols = int(len(df)), int(df.shape[1])
+    logs.append(_slog("ProvAI Suggestion", "OK", f"Loaded '{req.table_name}' ({n_rows:,} rows × {n_cols} cols)."))
+
+    # Infer target from user text -> explicit target -> last sensible column
+    q_low = q.lower()
+    inferred_target = ""
+    for col in df.columns:
+        cl = col.lower()
+        if cl in q_low or cl.replace("_", " ") in q_low:
+            inferred_target = col
+            break
+    if not inferred_target and req.target_column and req.target_column in df.columns:
+        inferred_target = req.target_column
+    if not inferred_target:
+        non_id = [c for c in df.columns if not re.search(r"(^id$|_id$|uuid|email|phone)", c.lower())]
+        inferred_target = non_id[-1] if non_id else df.columns[-1]
+    logs.append(_slog("ProvAI Suggestion", "INFO", f"Identified target column candidate: '{inferred_target}'."))
+
+    report = profile_dataframe(df, target_column=inferred_target, excluded_columns=req.excluded_columns)
+    logs.append(_slog("ProvAI Suggestion", "OK", f"Profiled data · Quality {report['quality_score']['total']}/100 · Missing cells: {report['missing_cells']:,} · Leakage alerts: {len(report['leakage_findings'])}."))
+
+    # Detect IDs / PII to exclude automatically in suggestion
+    auto_exclude = [
+        c["name"] for c in report["column_profiles"]
+        if c["name"] != inferred_target and (
+            c.get("is_identifier_like")
+            or any(k in c["name"].lower() for k in ("email", "phone", "ssn", "password", "token", "secret"))
+            or c.get("unique_count", 0) <= 1
+        )
+    ]
+    merged_exclude = list(dict.fromkeys([*req.excluded_columns, *auto_exclude]))
+    if auto_exclude:
+        logs.append(_slog("ProvAI Suggestion", "WARN", f"Suggest excluding {len(auto_exclude)} ID/PII/constant col(s): {', '.join(auto_exclude[:6])}."))
+
+    # Detect problem type from text + target dtype
+    t_series = df[inferred_target]
+    t_is_num = bool(pd.api.types.is_numeric_dtype(t_series))
+    t_uniq = int(t_series.nunique(dropna=True))
+
+    if re.search(r"\b(anomal|outlier|unusual|fraud)\b", q_low) and not re.search(r"\bpredict\b", q_low):
+        problem_type = "anomaly_detection"
+        paradigm = "unsupervised"
+        algos = ["isolation_forest", "lof", "one_class_svm"]
+        reason = f"Your request focuses on spotting unusual records across {n_rows:,} rows."
+    elif re.search(r"\b(cluster|segment|group)\b", q_low):
+        problem_type = "clustering"
+        paradigm = "unsupervised"
+        algos = ["kmeans", "minibatch_kmeans", "gmm"]
+        reason = f"Your request describes grouping similar rows without needing a target label."
+    elif re.search(r"\b(association|basket|co-occur|apriori)\b", q_low):
+        problem_type = "association_rules"
+        paradigm = "unsupervised"
+        algos = ["apriori"]
+        reason = "Your request asks for frequently co-occurring items/values (Apriori rules)."
+    elif re.search(r"\b(classif|churn|yes/no|binary|category|label)\b", q_low) or (not t_is_num or t_uniq <= 2):
+        problem_type = "classification"
+        paradigm = "supervised"
+        algos = ["logistic_regression", "random_forest", "gradient_boosting"]
+        reason = f"Target '{inferred_target}' is categorical/binary ({t_uniq} unique values) across {n_rows:,} rows."
+    else:
+        problem_type = "regression"
+        paradigm = "supervised"
+        if n_rows >= 50000:
+            algos = ["ridge", "decision_tree", "random_forest", "gradient_boosting"]
+        elif n_rows >= 500:
+            algos = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"]
+        else:
+            algos = ["linear_regression", "ridge", "lasso", "decision_tree"]
+        reason = f"Target '{inferred_target}' is continuous numeric ({t_uniq:,} unique values) across {n_rows:,} rows."
+
+    batch_enabled = bool(n_rows >= 5000)
+    batch_size = 10000 if n_rows >= 50000 else (2000 if n_rows >= 5000 else 5000)
+    cv_folds = 3 if n_rows >= 50000 else 4
+    optuna_enabled = bool(problem_type == "regression" and n_rows < 50000)
+    optuna_trials = 6 if n_rows >= 5000 else 8
+    logs.append(_slog("ProvAI Suggestion", "OK", f"Recommended {problem_type} ({', '.join(algos)}) · batch={batch_enabled} · cv={cv_folds}-fold."))
+
+    # Optional context from an existing training job
+    prev_models: list[dict[str, Any]] = []
+    if req.training_job_id:
+        job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
+        if job:
+            prev_models = [
+                {"name": m.get("name"), "r2": m.get("r2"), "rmse": m.get("rmse"), "gap": m.get("generalizationGap"), "health": m.get("health")}
+                for m in json.loads(job.payload_json).get("models", [])[:5]
+            ]
+
+    # Answer the user's question FIRST using live LLM (metadata only!) with honest deterministic fallback
+    llm_status = get_llm_status()
+    answer = ""
+    source = "deterministic_rule"
+    model_label = "provai-deterministic"
+    if llm_status["configured"]:
+        try:
+            logs.append(_slog("ProvAI Suggestion", "INFO", f"Asking live assistant ({llm_status['provider']}:{llm_status['model']}) using metadata only..."))
+            llm_res = ask_llm_with_context(
+                f"{q}\n\nRespond clearly in 2-4 concise sentences answering the user's question first, then briefly confirm why {problem_type} with {', '.join(algos[:3])} fits.",
+                {
+                    "table": req.table_name,
+                    "rows": n_rows,
+                    "columns": n_cols,
+                    "target_column": inferred_target,
+                    "quality_score": report["quality_score"],
+                    "missing_cells": report["missing_cells"],
+                    "duplicates": report["duplicates"],
+                    "top_associations": report["target_associations"][:5],
+                    "leakage_findings": report["leakage_findings"][:4],
+                    "suggested_problem_type": problem_type,
+                    "suggested_algorithms": algos,
+                    "previous_models": prev_models,
+                },
+            )
+            answer = llm_res["answer"]
+            source = llm_res["model"]
+            model_label = llm_res["model"]
+            logs.append(_slog("ProvAI Suggestion", "OK", f"Answer generated via {model_label} in {llm_res['latency_ms']} ms."))
+        except Exception as exc:
+            logs.append(_slog("ProvAI Suggestion", "WARN", f"Live LLM unavailable ({exc}); using deterministic answer."))
+
+    if not answer:
+        top_assoc = report["target_associations"][:3]
+        assoc_str = ", ".join(f"{a['feature']} ({a['score']:.2f})" for a in top_assoc) if top_assoc else "no strong associations computed"
+        leak_str = f"{len(report['leakage_findings'])} potential leakage alert(s) found." if report["leakage_findings"] else "No high-risk leakage alerts found."
+        answer = (
+            f"Based on '{req.table_name}' ({n_rows:,} rows × {n_cols} columns, quality score {report['quality_score']['total']}/100, "
+            f"{report['missing_cells']:,} missing cells): top associations with '{inferred_target}' are {assoc_str}. {leak_str} "
+            f"For your goal, I suggest {problem_type.replace('_', ' ')} using {', '.join(algos)}."
+        )
+
+    suggestion = {
+        "paradigm": paradigm,
+        "problem_type": problem_type,
+        "target_column": "" if paradigm == "unsupervised" else inferred_target,
+        "excluded_columns": merged_exclude,
+        "recommended_algorithms": algos,
+        "reason": reason,
+        "train_pct": 70,
+        "val_pct": 15,
+        "test_pct": 15,
+        "cv_folds": cv_folds,
+        "batch_enabled": batch_enabled,
+        "batch_size": batch_size,
+        "optuna_enabled": optuna_enabled,
+        "optuna_trials": optuna_trials,
+        "quality_score": report["quality_score"]["total"],
+        "rows": n_rows,
+        "columns": n_cols,
+        "leakage_count": len(report["leakage_findings"]),
+    }
+
+    lat_ms = max(1, round((time.perf_counter() - t0) * 1000))
+    exec_id = f"sug_{uuid.uuid4().hex[:8]}"
+    db.add(McpExecutionLog(
+        id=exec_id,
+        tool_name="provai_suggestion_chat",
+        module="provai_suggestion",
+        execution_mode=model_label,
+        status="completed",
+        latency_ms=lat_ms,
+        arguments_json=json.dumps({"table": req.table_name, "target": inferred_target, "question": q[:200]}),
+        summary=f"Answered prompt & suggested {problem_type} ({', '.join(algos[:3])}) for {req.table_name}",
+    ))
+    db.commit()
+
+    return {
+        "execution_id": exec_id,
+        "answer": answer,
+        "source": source,
+        "model": model_label,
+        "latency_ms": lat_ms,
+        "suggestion": suggestion,
+        "logs": logs,
+    }
+
