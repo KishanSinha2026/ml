@@ -1,6 +1,7 @@
 import { create } from 'zustand';
-import { api, type BackendHealth } from '../services/apiClient';
+import { api, API_BASE, type BackendHealth } from '../services/apiClient';
 import { SALES_CUSTOMERS_SCHEMA } from '../services/mockDataset';
+import { inferSchemaFromRows } from '../utils/stats';
 import type {
   AIRecommendation,
   AlgorithmId,
@@ -11,6 +12,8 @@ import type {
   DatasetRow,
   DeploymentRecord,
   EngineeredFeature,
+  FeatureEngineeringSettings,
+  GlobalPreprocessingSettings,
   ImbalanceMethod,
   JoinSpec,
   MLCategory,
@@ -84,6 +87,7 @@ export interface AutoMLStore {
 
   modelName: string;
   modelDescription: string;
+  owner: string;
   businessDomain: string;
   department: string;
   visibility: 'Private' | 'Project' | 'Org';
@@ -99,6 +103,8 @@ export interface AutoMLStore {
   justifiedLeakageCols: string[];
 
   prepMode: PreparationMode;
+  globalPrep: GlobalPreprocessingSettings;
+  featureEng: FeatureEngineeringSettings;
   corrMethod: 'pearson' | 'spearman' | 'kendall' | 'cramers_v' | 'point_biserial' | 'mutual_info';
   corrThreshold: number;
   vifThreshold: number;
@@ -127,6 +133,9 @@ export interface AutoMLStore {
   randomSeed: number;
   earlyStopping: boolean;
   timeoutSec: number;
+  batchEnabled: boolean;
+  batchSize: number;
+  maxBatches: number;
   computeProfile: ComputeProfileId;
   customCpus: number;
   customMemoryGb: number;
@@ -208,7 +217,7 @@ export interface AutoMLStore {
   setRegularization: (patch: Partial<Pick<AutoMLStore, 'regPreset' | 'regL1Alpha' | 'regL2Lambda' | 'elasticL1Ratio' | 'treeMaxDepth' | 'treeMinSamplesLeaf' | 'treeSubsample' | 'treeColsampleByTree' | 'treeCcpAlpha' | 'shuffleSplit'>>) => void;
   applyRegularizationPreset: (preset: 'none' | 'moderate' | 'strong') => void;
 
-  setModelMeta: (patch: Partial<Pick<AutoMLStore, 'modelName' | 'modelDescription' | 'businessDomain' | 'department' | 'visibility' | 'tags' | 'entityIdColumn' | 'timeColumn' | 'itemColumn'>>) => void;
+  setModelMeta: (patch: Partial<Pick<AutoMLStore, 'modelName' | 'modelDescription' | 'owner' | 'businessDomain' | 'department' | 'visibility' | 'tags' | 'entityIdColumn' | 'timeColumn' | 'itemColumn'>>) => void;
   setParadigm: (p: ProblemParadigm) => void;
   setMLCategory: (c: MLCategory) => void;
   setTargetColumn: (col: string) => void;
@@ -218,6 +227,8 @@ export interface AutoMLStore {
   toggleJustifyLeakage: (col: string) => void;
 
   setPrepMode: (mode: PreparationMode) => void;
+  setGlobalPrep: (patch: Partial<GlobalPreprocessingSettings>) => void;
+  setFeatureEng: (patch: Partial<FeatureEngineeringSettings>) => void;
   setCorrSettings: (patch: Partial<Pick<AutoMLStore, 'corrMethod' | 'corrThreshold' | 'vifThreshold' | 'showPositiveCorr' | 'showNegativeCorr'>>) => void;
   updateColumnPrep: (col: string, patch: Partial<ColumnPrepConfig>) => void;
   applyAllPrepRecommendations: () => void;
@@ -228,7 +239,7 @@ export interface AutoMLStore {
   toggleEngineeredFeature: (id: string) => void;
   addEngineeredFeature: (feat: EngineeredFeature) => void;
 
-  setTrainingSettings: (patch: Partial<Pick<AutoMLStore, 'trainingMode' | 'splitStrategy' | 'trainPct' | 'valPct' | 'testPct' | 'cvFolds' | 'optunaEnabled' | 'optunaTrials' | 'optimizationMetric' | 'randomSeed' | 'earlyStopping' | 'timeoutSec' | 'computeProfile' | 'customCpus' | 'customMemoryGb'>>) => void;
+  setTrainingSettings: (patch: Partial<Pick<AutoMLStore, 'trainingMode' | 'splitStrategy' | 'trainPct' | 'valPct' | 'testPct' | 'cvFolds' | 'optunaEnabled' | 'optunaTrials' | 'optimizationMetric' | 'randomSeed' | 'earlyStopping' | 'timeoutSec' | 'batchEnabled' | 'batchSize' | 'maxBatches' | 'computeProfile' | 'customCpus' | 'customMemoryGb'>>) => void;
   toggleAlgorithm: (id: AlgorithmId) => void;
   updateAlgoParam: (id: AlgorithmId, param: string, value: number | string | boolean) => void;
   actOnRecommendation: (id: string, action: 'accepted' | 'modified' | 'ignored') => void;
@@ -274,8 +285,8 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
 
   organization: 'Acme Enterprise Analytics',
   projectName: 'Customer Tenure Regression',
-  activeWorkspace: 'model-intelligence',
-  activeStage: 7,
+  activeWorkspace: 'data-setup',
+  activeStage: 1,
   dataIntelTab: 'eda',
   modelInspectTab: 'health',
   workflowStatus: 'Draft',
@@ -321,6 +332,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
 
   modelName: 'Customer Tenure Predictor',
   modelDescription: 'Predict tenure_months from customer billing, contract, and support attributes.',
+  owner: 'Workspace Operator',
   businessDomain: 'Customer',
   department: 'Revenue Operations',
   visibility: 'Project',
@@ -336,6 +348,25 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   justifiedLeakageCols: [],
 
   prepMode: 'hybrid',
+  globalPrep: {
+    numericImputation: 'median',
+    categoricalImputation: 'mode',
+    categoricalEncoding: 'onehot',
+    scaling: 'standard',
+    outlierHandling: 'cap',
+  },
+  featureEng: {
+    numericalTransformsEnabled: false,
+    numericalTransformsMethod: 'none',
+    featureInteractionsEnabled: false,
+    featureInteractionsMethod: 'none',
+    dateExtractionEnabled: false,
+    dateExtractionMethod: 'none',
+    featureSelectionEnabled: false,
+    featureSelectionMethod: 'none',
+    domainDerivedEnabled: false,
+    domainDerivedMethod: 'none',
+  },
   corrMethod: 'pearson',
   corrThreshold: 0.85,
   vifThreshold: 5,
@@ -364,6 +395,9 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   randomSeed: 42,
   earlyStopping: false,
   timeoutSec: 300,
+  batchEnabled: true,
+  batchSize: 5000,
+  maxBatches: 5,
   computeProfile: 'small',
   customCpus: 2,
   customMemoryGb: 4,
@@ -402,24 +436,38 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   connectBackend: async () => {
     try {
       const health = await api.health();
-      set({ backendConnected: true, backendHealth: health, apiError: null });
-      await Promise.all([
-        get().refreshConnections(),
-        get().refreshExperiments(),
-        get().refreshModels(),
-        get().refreshDeployments(),
-        get().refreshMonitoring(),
-        get().refreshMcpTraces(),
-      ]);
-      const data = await api.getSalesCustomers();
-      set({ datasetRows: data.rows });
-      await get().refreshRecommendations();
+      set((s) => ({
+        backendConnected: true,
+        backendHealth: health,
+        apiError: null,
+        selectedAlgorithms: health.supported_algorithms?.length
+          ? s.selectedAlgorithms.filter((a) => health.supported_algorithms.includes(a))
+          : s.selectedAlgorithms,
+      }));
     } catch (err) {
       set({
         backendConnected: false,
         backendHealth: null,
-        apiError: `Backend unreachable at http://127.0.0.1:8008 (${err instanceof Error ? err.message : String(err)})`,
+        apiError: `Backend unreachable at ${API_BASE} (${err instanceof Error ? err.message : String(err)})`,
       });
+      return;
+    }
+
+    // Load each domain independently so a dataset issue never flags the server offline
+    await Promise.allSettled([
+      get().refreshConnections(),
+      get().refreshExperiments(),
+      get().refreshModels(),
+      get().refreshDeployments(),
+      get().refreshMonitoring(),
+      get().refreshMcpTraces(),
+    ]);
+    try {
+      const data = await api.getSalesCustomers();
+      set({ datasetRows: data.rows });
+      await get().refreshRecommendations();
+    } catch (err) {
+      set({ apiError: err instanceof Error ? err.message : String(err) });
     }
   },
 
@@ -506,14 +554,20 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   },
 
   refreshRecommendations: async () => {
+    const s = get();
+    if (!s.selectedConnectionId || !s.selectedTable || !s.targetColumn) {
+      set({ recommendations: [] });
+      return;
+    }
     try {
-      const s = get();
       const res = await api.getRecommendations({
-        connection_id: s.selectedConnectionId || 'conn-local-testing',
+        connection_id: s.selectedConnectionId,
         schema_name: s.selectedSchema,
         table_name: s.selectedTable,
-        target_column: s.targetColumn || 'tenure_months',
+        selected_columns: s.selectedDatasetColumns,
+        target_column: s.targetColumn,
         excluded_columns: s.excludedColumns,
+        training_job_id: s.experimentRuns[0]?.id || undefined,
       });
       set({ recommendations: res.recommendations });
     } catch {
@@ -533,7 +587,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   executeRealTraining: async (label = 'ProvAI Live Training Run') => {
     const s = get();
     if (!s.backendConnected) {
-      set({ lastTrainError: 'Backend unavailable. Start FastAPI on http://127.0.0.1:8008 before training.' });
+      set({ lastTrainError: `Backend unavailable. Start FastAPI (${API_BASE}) before training.` });
       return;
     }
     if (pollTimer) {
@@ -551,23 +605,52 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
     });
 
     try {
+      const supported = s.backendHealth?.supported_algorithms ?? [
+        'linear_regression',
+        'ridge',
+        'lasso',
+        'elastic_net',
+        'decision_tree',
+        'random_forest',
+        'gradient_boosting',
+      ];
+      const validAlgos = s.selectedAlgorithms.filter((a) => supported.includes(a));
+      if (validAlgos.length === 0) {
+        set({
+          isTraining: false,
+          activeJobStatus: 'failed',
+          lastTrainError: `No supported algorithms selected. Supported: ${supported.join(', ')}`,
+        });
+        return;
+      }
+
       const startRes = await api.startTraining({
-        connection_id: s.selectedConnectionId || 'conn-local-testing',
+        connection_id: s.selectedConnectionId,
         schema_name: s.selectedSchema,
         table_name: s.selectedTable,
+        dataset_name: s.datasetName || s.selectedTable,
+        selected_columns: s.selectedDatasetColumns,
         row_filter_sql: s.rowFilterSql,
         custom_sql: s.customSqlMode ? s.customSqlText : '',
         sample_size: s.samplingStrategy !== 'none' ? s.sampleSize : 0,
-        target_column: s.targetColumn || 'tenure_months',
+        target_column: s.targetColumn,
         excluded_columns: s.excludedColumns,
         prep_configs: s.prepConfigs,
-        algorithms: s.selectedAlgorithms,
+        feature_engineering: s.featureEng,
+        algorithms: validAlgos,
+        training_mode: s.trainingMode,
         cv_folds: s.cvFolds,
         test_size: s.testPct / 100,
         val_size: s.valPct / 100,
         random_seed: s.randomSeed,
         shuffle_split: s.shuffleSplit,
         remove_duplicates: s.removeDuplicates,
+        optuna_enabled: s.optunaEnabled,
+        optuna_trials: s.optunaTrials,
+        optimization_metric: s.optimizationMetric,
+        timeout_sec: s.timeoutSec,
+        batch_size: s.batchEnabled ? s.batchSize : 0,
+        max_batches: s.batchEnabled ? s.maxBatches : 0,
         reg_l1_alpha: s.regL1Alpha,
         reg_l2_lambda: s.regL2Lambda,
         elastic_l1_ratio: s.elasticL1Ratio,
@@ -593,14 +676,19 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
             activeJobStatus: st.status,
             trainingLogs: st.logs,
           });
-          if (st.status === 'completed' || st.status === 'failed' || st.status === 'cancelled') {
+          if (
+            st.status === 'completed' ||
+            st.status === 'failed' ||
+            st.status === 'cancelled' ||
+            (st.status as string) === 'timed_out'
+          ) {
             if (pollTimer) {
               window.clearInterval(pollTimer);
               pollTimer = null;
             }
             set({
               isTraining: false,
-              lastTrainError: st.error,
+              lastTrainError: st.error || ((st.status as string) === 'timed_out' ? 'Training timed out.' : null),
               trainingRunComplete: st.status === 'completed',
               workflowStatus: st.status === 'completed' ? 'Evaluated' : 'Draft',
             });
@@ -690,6 +778,11 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       customSqlMode: false,
       samplingStrategy: 'none',
       sampleSize: payload.rows.length,
+      activeJobId: null,
+      activeJobStatus: 'idle',
+      trainingRunComplete: false,
+      trainingLogs: [],
+      lastTrainError: null,
       leaderboardModels: [],
       selectedModelId: '',
       championModelId: null,
@@ -790,8 +883,18 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   selectAllFeatures: () =>
     set((s) => {
       const roles = { ...s.columnRoles };
-      Object.keys(roles).forEach((k) => { if (k !== s.targetColumn && k !== 'customer_id') roles[k] = 'Feature'; });
-      return { columnRoles: roles, excludedColumns: ['customer_id'] };
+      const idCols: string[] = [];
+      Object.keys(roles).forEach((k) => {
+        if (k === s.targetColumn) return;
+        const lower = k.toLowerCase();
+        if (lower === 'id' || lower.endsWith('_id')) {
+          roles[k] = 'Identifier';
+          idCols.push(k);
+        } else {
+          roles[k] = 'Feature';
+        }
+      });
+      return { columnRoles: roles, excludedColumns: idCols };
     }),
   toggleJustifyLeakage: (col) =>
     set((s) => ({
@@ -799,11 +902,59 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
     })),
 
   setPrepMode: (prepMode) => set({ prepMode }),
+  setGlobalPrep: (patch) =>
+    set((s) => {
+      const nextGlobal = { ...s.globalPrep, ...patch };
+      const inferred = inferSchemaFromRows(s.datasetRows);
+      const kindMap = new Map(inferred.map((c) => [c.name, c.kind]));
+      const nextPrep = { ...s.prepConfigs };
+      Object.keys(nextPrep).forEach((col) => {
+        const cur = nextPrep[col];
+        const isNum = kindMap.has(col)
+          ? kindMap.get(col) === 'numeric'
+          : cur.issue.toLowerCase().includes('numeric') || cur.scaling !== 'none';
+        nextPrep[col] = {
+          ...cur,
+          imputation: isNum ? nextGlobal.numericImputation : nextGlobal.categoricalImputation,
+          encoding: isNum ? 'none' : nextGlobal.categoricalEncoding,
+          scaling: isNum ? nextGlobal.scaling : 'none',
+          outlierTreatment: isNum ? nextGlobal.outlierHandling : 'keep',
+        };
+      });
+      return { globalPrep: nextGlobal, prepConfigs: nextPrep };
+    }),
+  setFeatureEng: (patch) =>
+    set((s) => {
+      const nextFe = { ...s.featureEng, ...patch };
+      const inferred = inferSchemaFromRows(s.datasetRows);
+      const kindMap = new Map(inferred.map((c) => [c.name, c.kind]));
+      const nextPrep = { ...s.prepConfigs };
+      if ('numericalTransformsEnabled' in patch || 'numericalTransformsMethod' in patch) {
+        const tx =
+          nextFe.numericalTransformsEnabled && nextFe.numericalTransformsMethod === 'log1p'
+            ? 'log1p'
+            : 'none';
+        Object.keys(nextPrep).forEach((col) => {
+          const cur = nextPrep[col];
+          const isNum = kindMap.has(col)
+            ? kindMap.get(col) === 'numeric'
+            : cur.issue.toLowerCase().includes('numeric') || cur.scaling !== 'none';
+          if (isNum) nextPrep[col] = { ...cur, transform: tx };
+        });
+      }
+      return { featureEng: nextFe, prepConfigs: nextPrep };
+    }),
   setCorrSettings: (patch) => set(patch),
   updateColumnPrep: (col, patch) =>
     set((s) => ({ prepConfigs: { ...s.prepConfigs, [col]: { ...s.prepConfigs[col], ...patch } } })),
   applyAllPrepRecommendations: () =>
-    set((s) => ({ excludedColumns: Array.from(new Set([...s.excludedColumns, 'customer_id'])) })),
+    set((s) => {
+      const idCols = Object.keys(s.columnRoles).filter((k) => {
+        const lower = k.toLowerCase();
+        return k !== s.targetColumn && (lower === 'id' || lower.endsWith('_id'));
+      });
+      return { excludedColumns: Array.from(new Set([...s.excludedColumns, ...idCols])) };
+    }),
   resetPrepConfigs: () => set({ prepConfigs: DEFAULT_PREP_CONFIGS }),
   setRemoveDuplicates: (removeDuplicates) => set({ removeDuplicates }),
   setImbalanceMethod: (imbalanceMethod) => set({ imbalanceMethod }),

@@ -1,26 +1,73 @@
 from __future__ import annotations
 
+import socket
 from typing import Any
+from urllib.parse import urlparse
+from sqlalchemy.engine import make_url
 import mlflow
 from mlflow.tracking import MlflowClient
 from ..core.config import settings
 
 
+def _safe_uri(uri: str) -> str:
+    try:
+        if "://" in uri:
+            return make_url(uri).render_as_string(hide_password=True)
+    except Exception:
+        pass
+    return uri
+
+
+def _tracking_uri_reachable(uri: str, timeout: float = 1.0) -> tuple[bool, str | None]:
+    if not uri or uri.startswith("sqlite:") or uri.startswith("file:"):
+        return True, None
+    try:
+        parsed = urlparse(uri)
+        host = parsed.hostname
+        if not host:
+            return True, None
+        port = parsed.port
+        if port is None:
+            scheme = parsed.scheme.lower()
+            if scheme == "https":
+                port = 443
+            elif scheme == "http":
+                port = 80
+            elif "postgres" in scheme:
+                port = 5432
+            elif "mysql" in scheme:
+                port = 3306
+            else:
+                return True, None
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, None
+    except OSError as exc:
+        return False, f"MLflow backend {host}:{port} unreachable: {exc}"
+
+
 def get_mlflow_status() -> dict[str, Any]:
+    safe = _safe_uri(settings.mlflow_tracking_uri)
+    ok, reason = _tracking_uri_reachable(settings.mlflow_tracking_uri)
+    if not ok:
+        return {
+            "available": False,
+            "tracking_uri": safe,
+            "error": reason,
+        }
     try:
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
         client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
         exps = client.search_experiments()
         return {
             "available": True,
-            "tracking_uri": settings.mlflow_tracking_uri,
-            "experiment_name": settings.mlflow_experiment_name,
+            "tracking_uri": safe,
+            "experiment_prefix": settings.mlflow_experiment_prefix,
             "experiments_count": len(exps),
         }
     except Exception as exc:
         return {
             "available": False,
-            "tracking_uri": settings.mlflow_tracking_uri,
+            "tracking_uri": safe,
             "error": str(exc),
         }
 
@@ -44,6 +91,9 @@ def register_mlflow_model(run_id: str, model_name: str, alias: str = "Candidate"
 
 
 def list_registered_models() -> list[dict[str, Any]]:
+    ok, _ = _tracking_uri_reachable(settings.mlflow_tracking_uri)
+    if not ok:
+        return []
     try:
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
         client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)

@@ -28,6 +28,7 @@ const CATEGORY_ICONS: Record<MLCategory, typeof Activity> = {
   clustering: Layers,
   anomaly_detection: ShieldAlert,
   recommendation: ShoppingBag,
+  association_rules: Tag,
 };
 
 export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {

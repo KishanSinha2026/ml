@@ -10,6 +10,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { Badge, Button, Card, Drawer, InfoBanner } from '../../components/ui/primitives';
+import { TrainedModelsTableV2 } from '../model-intelligence/TrainedModelsTableV2';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import { cn, formatDuration } from '../../utils/cn';
 
@@ -24,6 +25,11 @@ const PIPELINE_STEPS = [
 export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: () => void }) {
   const {
     leaderboardModels,
+    selectedModelId,
+    championModelId,
+    mlCategory,
+    datasetRows,
+    valPct,
     trainingElapsedMs,
     trainingLogs,
     isTraining,
@@ -34,9 +40,13 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
     backendHealth,
     experimentRuns,
     lastTrainError,
+    setSelectedModelId,
+    nominateChampion,
     executeRealTraining,
     cancelActiveTraining,
   } = useAutoMLStore();
+
+  const holdoutApprox = Math.max(1, Math.round((datasetRows.length * (valPct || 15)) / 100));
 
   const [logsOpen, setLogsOpen] = useState(false);
 
@@ -160,52 +170,30 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
         </div>
       </Card>
 
-      <Card className="overflow-hidden">
-        <div className="px-3.5 py-2.5 border-b border-[#E2E8F0] flex items-center justify-between">
-          <h4 className="text-[13px] font-semibold text-[#0F172A]">Persisted Candidate Results</h4>
-          {latestRun && <Badge tone="blue">MLflow Exp: {latestRun.experimentId}</Badge>}
+      {leaderboardModels.length === 0 ? (
+        <Card className="p-8 text-center text-[13px] text-[#64748B]">
+          No models trained yet. Click <strong>Run Real Training</strong> to execute cross-validated training on the backend.
+        </Card>
+      ) : (
+        <div className="space-y-2">
+          {latestRun && (
+            <div className="flex items-center justify-end">
+              <Badge tone="blue">MLflow Exp: {latestRun.experimentId}</Badge>
+            </div>
+          )}
+          <TrainedModelsTableV2
+            models={leaderboardModels}
+            selectedModelId={selectedModelId}
+            championModelId={championModelId}
+            titleLabel={`TRAINED MODELS — ${mlCategory.replace('_', ' ').toUpperCase()}${datasetRows.length > 0 ? ` (VALIDATION ~${holdoutApprox} ROWS)` : ''}`}
+            onSelectModel={(id) => {
+              setSelectedModelId(id);
+              onViewLeaderboard();
+            }}
+            onNominateChampion={nominateChampion}
+          />
         </div>
-        {leaderboardModels.length === 0 ? (
-          <div className="p-8 text-center text-[13px] text-[#64748B]">
-            No models trained yet. Click <strong>Run Real Training</strong> to execute cross-validated training on the backend.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-[12px]">
-              <thead>
-                <tr className="bg-slate-50 border-b text-[10.5px] uppercase text-slate-500 font-semibold">
-                  <th className="px-3.5 py-2.5">Algorithm</th>
-                  <th className="px-2.5 py-2.5">Status</th>
-                  <th className="px-2.5 py-2.5 text-right">CV R²</th>
-                  <th className="px-2.5 py-2.5 text-right">RMSE</th>
-                  <th className="px-2.5 py-2.5 text-right">Gap</th>
-                  <th className="px-2.5 py-2.5 text-right">Duration</th>
-                  <th className="px-2.5 py-2.5">MLflow Run ID</th>
-                  <th className="px-3 py-2.5 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {leaderboardModels.map((m) => (
-                  <tr key={m.id} className="border-b last:border-b-0 border-slate-100 hover:bg-blue-50/20">
-                    <td className="px-3.5 py-2.5 font-semibold text-[#0F172A]">
-                      {m.name} {m.isBaseline && <Badge tone="slate" className="ml-1">Baseline</Badge>}
-                    </td>
-                    <td className="px-2.5 py-2.5"><Badge tone="green">Completed</Badge></td>
-                    <td className="px-2.5 py-2.5 text-right font-mono font-semibold tabular-nums">{m.r2.toFixed(3)}</td>
-                    <td className="px-2.5 py-2.5 text-right font-mono tabular-nums">{m.rmse.toFixed(2)}</td>
-                    <td className="px-2.5 py-2.5 text-right font-mono tabular-nums">{m.generalizationGap.toFixed(2)}</td>
-                    <td className="px-2.5 py-2.5 text-right font-mono text-slate-600 tabular-nums">{m.durationMs} ms</td>
-                    <td className="px-2.5 py-2.5 font-mono text-[11px] text-slate-500">{m.runId.slice(0, 12)}</td>
-                    <td className="px-3 py-2.5 text-right">
-                      <Button variant="ghost" size="xs" onClick={onViewLeaderboard}>Inspect</Button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
+      )}
 
       <Drawer open={logsOpen} onClose={() => setLogsOpen(false)} title="Real Backend Execution Logs" subtitle="Live worker output from FastAPI training job" width="w-[560px]">
         {trainingLogs.length === 0 ? (

@@ -1,0 +1,41 @@
+name: ProvAI AutoML CI
+
+on:
+  push:
+    branches: [main, "fix/*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check no tracked secrets or local DBs
+        run: |
+          if git ls-files | grep -E '(^\.env$|\.fernet\.key$|\.secret\.key$|\.db$|^mlruns/)'; then
+            echo "ERROR: Sensitive or local runtime file is tracked in git!"
+            exit 1
+          fi
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install numpy pandas scipy scikit-learn optuna mlflow fastapi uvicorn sqlalchemy pydantic-settings cryptography httpx pytest mcp
+      - name: Run automated enterprise test suite
+        run: pytest -v tests/test_enterprise_suite.py
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm ci
+      - run: npm run build

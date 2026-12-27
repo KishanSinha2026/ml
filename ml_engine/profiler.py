@@ -29,13 +29,70 @@ def _correlation_ratio(categories: pd.Series, values: pd.Series) -> float:
     return float(np.sqrt(max(0.0, ss_between / ss_total)))
 
 
+def _discrete_mutual_info(x: pd.Series, y: pd.Series, bins: int = 8) -> float:
+    """Normalized mutual information proxy in [0, 1] using quantile binning for numeric series."""
+    valid = pd.DataFrame({"x": x, "y": y}).dropna()
+    if len(valid) < 6:
+        return 0.0
+    xs = pd.qcut(valid["x"], q=min(bins, valid["x"].nunique()), duplicates="drop").astype(str) if pd.api.types.is_numeric_dtype(valid["x"]) and valid["x"].nunique() > bins else valid["x"].astype(str)
+    ys = pd.qcut(valid["y"], q=min(bins, valid["y"].nunique()), duplicates="drop").astype(str) if pd.api.types.is_numeric_dtype(valid["y"]) and valid["y"].nunique() > bins else valid["y"].astype(str)
+    ct = pd.crosstab(xs, ys).to_numpy(dtype=float)
+    n = ct.sum()
+    if n <= 0:
+        return 0.0
+    pxy = ct / n
+    px = pxy.sum(axis=1, keepdims=True)
+    py = pxy.sum(axis=0, keepdims=True)
+    nz = pxy > 0
+    mi = float(np.sum(pxy[nz] * np.log(pxy[nz] / (px @ py)[nz])))
+    hx = float(-np.sum(px[px > 0] * np.log(px[px > 0])))
+    hy = float(-np.sum(py[py > 0] * np.log(py[py > 0])))
+    denom = max(1e-9, min(hx, hy))
+    return float(np.clip(mi / denom, 0.0, 1.0))
+
+
+def _looks_like_identifier(col_name: str, series: pd.Series, total_rows: int) -> bool:
+    low = col_name.lower()
+    if low == "id" or low.endswith("_id") or low.endswith("uuid") or low.startswith("id_"):
+        return True
+    if not pd.api.types.is_numeric_dtype(series) and total_rows >= 20:
+        uniq_ratio = series.nunique(dropna=True) / max(1, total_rows)
+        if uniq_ratio >= 0.95:
+            return True
+    return False
+
+
 def profile_dataframe(
     df: pd.DataFrame,
-    target_column: str = "tenure_months",
+    target_column: str,
     corr_method: str = "pearson",
     excluded_columns: list[str] | None = None,
+    corr_threshold: float = 0.85,
 ) -> dict[str, Any]:
-    """Deterministic EDA, correlation matrix, VIF, leakage warnings, and transparent data quality score."""
+    """
+    Dynamic deterministic EDA, association analysis, mutual information, VIF,
+    multicollinearity, leakage detection, and transparent data quality score.
+    Zero hardcoded dataset/column names.
+    """
+    if df.empty:
+        return {
+            "rows": 0,
+            "columns": int(df.shape[1]),
+            "duplicates": 0,
+            "missing_cells": 0,
+            "total_outliers": 0,
+            "numeric_count": 0,
+            "categorical_count": 0,
+            "constant_columns": 0,
+            "near_constant_columns": 0,
+            "quality_score": {"total": 0, "completeness": 0, "uniqueness": 0, "validity": 0, "readiness": 0},
+            "column_profiles": [],
+            "target_associations": [],
+            "high_correlation_pairs": [],
+            "vif_scores": [],
+            "leakage_findings": [],
+        }
+
     excluded = set(excluded_columns or [])
     total_rows = int(len(df))
     total_cols = int(df.shape[1])
@@ -47,16 +104,22 @@ def profile_dataframe(
     categorical_cols: list[str] = []
     total_outliers = 0
     constant_cols = 0
+    near_constant_cols = 0
 
     for col in df.columns:
         s = df[col]
         is_num = pd.api.types.is_numeric_dtype(s)
         miss = int(s.isna().sum())
-        miss_pct = round((miss / total_rows) * 100.0, 2) if total_rows else 0.0
+        miss_pct = round((miss / total_rows) * 100.0, 2)
         uniq = int(s.nunique(dropna=True))
         if uniq <= 1:
             constant_cols += 1
+        elif total_rows >= 10:
+            top_freq = float(s.value_counts(normalize=True, dropna=True).iloc[0]) if s.notna().any() else 1.0
+            if top_freq >= 0.95:
+                near_constant_cols += 1
 
+        is_id = _looks_like_identifier(col, s, total_rows)
         entry: dict[str, Any] = {
             "name": col,
             "kind": "numeric" if is_num else "categorical",
@@ -64,6 +127,8 @@ def profile_dataframe(
             "missing_count": miss,
             "missing_pct": miss_pct,
             "unique_count": uniq,
+            "is_identifier_like": is_id,
+            "is_constant": uniq <= 1,
             "outlier_count": 0,
             "outlier_pct": 0.0,
         }
@@ -79,17 +144,18 @@ def profile_dataframe(
                 total_outliers += outliers
                 entry.update(
                     {
-                        "mean": round(float(vals.mean()), 3),
-                        "std": round(float(vals.std(ddof=1)), 3) if len(vals) > 1 else 0.0,
-                        "min": round(float(vals.min()), 3),
-                        "q1": round(float(q1), 3),
-                        "median": round(float(med), 3),
-                        "q3": round(float(q3), 3),
-                        "max": round(float(vals.max()), 3),
-                        "iqr": round(float(iqr), 3),
-                        "skewness": round(float(vals.skew()), 3) if len(vals) > 2 else 0.0,
+                        "mean": round(float(vals.mean()), 4),
+                        "std": round(float(vals.std(ddof=1)), 4) if len(vals) > 1 else 0.0,
+                        "min": round(float(vals.min()), 4),
+                        "q1": round(float(q1), 4),
+                        "median": round(float(med), 4),
+                        "q3": round(float(q3), 4),
+                        "max": round(float(vals.max()), 4),
+                        "iqr": round(float(iqr), 4),
+                        "skewness": round(float(vals.skew()), 4) if len(vals) > 2 else 0.0,
+                        "kurtosis": round(float(vals.kurt()), 4) if len(vals) > 3 else 0.0,
                         "outlier_count": outliers,
-                        "outlier_pct": round((outliers / total_rows) * 100.0, 2) if total_rows else 0.0,
+                        "outlier_pct": round((outliers / total_rows) * 100.0, 2),
                     }
                 )
         else:
@@ -99,114 +165,153 @@ def profile_dataframe(
 
         columns_meta.append(entry)
 
-    # Target association (type-aware: never label-encode categoricals as Pearson)
+    # Type-aware target associations
     target_associations: list[dict[str, Any]] = []
-    if target_column in df.columns:
+    if target_column and target_column in df.columns:
         t_is_num = pd.api.types.is_numeric_dtype(df[target_column])
         for col in df.columns:
             if col == target_column:
                 continue
             c_is_num = pd.api.types.is_numeric_dtype(df[col])
-            if col == "customer_id" and t_is_num:
-                # Check ordinal ID sequence vs target for identifier-order leakage
-                try:
-                    id_num = df[col].astype(str).str.extract(r"(\d+)")[0].astype(float)
-                    valid = pd.DataFrame({"x": id_num, "y": df[target_column]}).dropna()
-                    rho = float(abs(stats.spearmanr(valid["x"], valid["y"]).statistic)) if len(valid) > 5 else 0.0
-                except Exception:
-                    rho = 0.0
-                target_associations.append(
-                    {
-                        "feature": col,
-                        "score": round(rho, 3),
-                        "method": "Ordinal ID Spearman ρ (leakage check)",
-                        "risk": "High" if rho > 0.7 else "Medium" if rho > 0.35 else "Low",
-                    }
-                )
-                continue
+            mi_score = _discrete_mutual_info(df[col], df[target_column])
 
-            if c_is_num and t_is_num:
+            if _looks_like_identifier(col, df[col], total_rows) and t_is_num and not c_is_num:
+                extracted = pd.to_numeric(df[col].astype(str).str.extract(r"(\d+)")[0], errors="coerce")
+                valid = pd.DataFrame({"x": extracted, "y": df[target_column]}).dropna()
+                if len(valid) > 5 and valid["x"].nunique() > 3:
+                    val = float(stats.spearmanr(valid["x"], valid["y"]).statistic)
+                    m = "Ordinal ID Spearman ρ (leakage check)"
+                else:
+                    val, m = 0.0, "Identifier (high cardinality)"
+            elif c_is_num and t_is_num:
                 valid = df[[col, target_column]].dropna()
-                if len(valid) > 3:
+                if len(valid) > 3 and valid[col].nunique() > 1 and valid[target_column].nunique() > 1:
                     if corr_method == "spearman":
                         val = float(stats.spearmanr(valid[col], valid[target_column]).statistic)
                         m = "Spearman ρ"
                     elif corr_method == "kendall":
                         val = float(stats.kendalltau(valid[col], valid[target_column]).statistic)
                         m = "Kendall τ"
+                    elif corr_method == "mutual_info":
+                        val, m = mi_score, "Mutual Information (norm.)"
                     else:
                         val = float(stats.pearsonr(valid[col], valid[target_column]).statistic)
                         m = "Pearson r"
                 else:
-                    val, m = 0.0, "Pearson r"
+                    val, m = 0.0, "Constant/insufficient"
             elif not c_is_num and not t_is_num:
                 val, m = _cramers_v(df[col].fillna("NULL"), df[target_column].fillna("NULL")), "Cramér's V"
             else:
                 cat_c = col if not c_is_num else target_column
                 num_c = target_column if not c_is_num else col
-                val, m = _correlation_ratio(df[cat_c], df[num_c]), "Correlation ratio (η)"
+                if df[cat_c].nunique(dropna=True) == 2:
+                    codes = pd.Categorical(df[cat_c]).codes
+                    valid = pd.DataFrame({"x": codes, "y": df[num_c]}).loc[codes >= 0].dropna()
+                    val = float(stats.pearsonr(valid["x"], valid["y"]).statistic) if len(valid) > 3 and valid["x"].nunique() > 1 else 0.0
+                    m = "Point-biserial r"
+                else:
+                    val, m = _correlation_ratio(df[cat_c], df[num_c]), "Correlation ratio (η)"
 
             if not np.isfinite(val):
                 val = 0.0
-            score = round(abs(val), 3)
+            score = round(abs(val), 4)
             target_associations.append(
                 {
                     "feature": col,
                     "score": score,
-                    "signed_value": round(val, 3),
+                    "signed_value": round(val, 4),
+                    "mutual_info": round(mi_score, 4),
                     "method": m,
-                    "risk": "High" if score > 0.7 else "Medium" if score > 0.35 else "Low",
+                    "risk": "High" if score >= 0.7 else "Medium" if score >= 0.35 else "Low",
                 }
             )
     target_associations.sort(key=lambda x: x["score"], reverse=True)
 
-    # VIF on numeric non-target features
-    vif_cols = [c for c in numeric_cols if c != target_column]
-    vif_scores: list[dict[str, Any]] = []
-    if len(vif_cols) >= 2:
-        X = df[vif_cols].copy()
-        for c in vif_cols:
-            X[c] = X[c].fillna(X[c].median())
-        corr_mat = X.corr().values + np.eye(len(vif_cols)) * 1e-6
-        try:
-            inv = np.linalg.inv(corr_mat)
-            for idx, c in enumerate(vif_cols):
-                vif_val = float(np.clip(inv[idx, idx], 1.0, 99.0))
-                vif_scores.append(
+    # Feature-to-feature high correlation / redundancy pairs (numeric pairs)
+    num_feat_cols = [c for c in numeric_cols if c != target_column and c not in excluded]
+    high_corr_pairs: list[dict[str, Any]] = []
+    for i in range(len(num_feat_cols)):
+        for j in range(i + 1, len(num_feat_cols)):
+            a, b = num_feat_cols[i], num_feat_cols[j]
+            valid = df[[a, b]].dropna()
+            if len(valid) < 4 or valid[a].nunique() < 2 or valid[b].nunique() < 2:
+                continue
+            r = float(stats.spearmanr(valid[a], valid[b]).statistic if corr_method == "spearman" else stats.pearsonr(valid[a], valid[b]).statistic)
+            if np.isfinite(r) and abs(r) >= corr_threshold:
+                high_corr_pairs.append(
                     {
-                        "feature": c,
-                        "vif": round(vif_val, 3),
-                        "severity": "High" if vif_val >= 10 else "Moderate" if vif_val >= 5 else "Low",
+                        "feature_a": a,
+                        "feature_b": b,
+                        "correlation": round(r, 4),
+                        "method": "Spearman ρ" if corr_method == "spearman" else "Pearson r",
+                        "risk": "High" if abs(r) >= 0.9 else "Moderate",
                     }
                 )
-        except np.linalg.LinAlgError:
-            pass
+    high_corr_pairs.sort(key=lambda x: abs(x["correlation"]), reverse=True)
 
-    # Leakage diagnostics
+    # VIF for numeric non-target features
+    vif_scores: list[dict[str, Any]] = []
+    if len(num_feat_cols) >= 2:
+        X = df[num_feat_cols].copy()
+        for c in num_feat_cols:
+            X[c] = pd.to_numeric(X[c], errors="coerce").fillna(X[c].median())
+        # Drop zero-variance columns before matrix inversion
+        keep = [c for c in num_feat_cols if X[c].std(ddof=0) > 1e-9]
+        if len(keep) >= 2:
+            corr_mat = X[keep].corr().values + np.eye(len(keep)) * 1e-6
+            try:
+                inv = np.linalg.inv(corr_mat)
+                for idx, c in enumerate(keep):
+                    vif_val = float(np.clip(inv[idx, idx], 1.0, 99.0))
+                    vif_scores.append(
+                        {
+                            "feature": c,
+                            "vif": round(vif_val, 3),
+                            "severity": "High" if vif_val >= 10 else "Moderate" if vif_val >= 5 else "Low",
+                        }
+                    )
+            except np.linalg.LinAlgError:
+                pass
+
+    # Dynamic leakage detection (no hardcoded column names!)
     leakage_findings: list[dict[str, Any]] = []
+    col_map = {c["name"]: c for c in columns_meta}
     for item in target_associations:
-        if item["feature"] == "customer_id" and item["score"] >= 0.7 and "customer_id" not in excluded:
+        feat = item["feature"]
+        if feat in excluded:
+            continue
+        meta = col_map.get(feat, {})
+        if meta.get("is_identifier_like") and item["score"] >= 0.65:
             leakage_findings.append(
                 {
-                    "feature": "customer_id",
+                    "feature": feat,
                     "type": "Identifier-order Leakage",
                     "severity": "High",
                     "metric": item["score"],
-                    "message": "Sequential identifier strongly tracks the target ordering. Exclude unless verified available at inference time.",
+                    "message": f"Identifier-like column '{feat}' shows strong association ({item['score']:.3f}) with '{target_column}'. Review whether it encodes target or collection order.",
                 }
             )
-        elif item["feature"] == "churned" and item["score"] >= 0.35 and "churned" not in excluded:
+        elif item["score"] >= 0.92:
             leakage_findings.append(
                 {
-                    "feature": "churned",
-                    "type": "Post-outcome Timing Check",
+                    "feature": feat,
+                    "type": "Suspicious Near-Target Proxy",
+                    "severity": "High",
+                    "metric": item["score"],
+                    "message": f"Feature '{feat}' has unusually high association ({item['score']:.3f}) with '{target_column}'. Verify it is not a derived or post-outcome feature.",
+                }
+            )
+        elif item["score"] >= 0.45 and not meta.get("is_identifier_like"):
+            leakage_findings.append(
+                {
+                    "feature": feat,
+                    "type": "Strong Association Timing Review",
                     "severity": "Medium",
                     "metric": item["score"],
-                    "message": "Strongest predictor; confirm whether churn status is known before prediction time.",
+                    "message": f"Feature '{feat}' strongly associates ({item['score']:.3f}) with '{target_column}'. Confirm availability at inference time.",
                 }
             )
 
-    # Transparent Data Quality Score (0–100)
     missing_cell_pct = (missing_cells / max(1, total_rows * total_cols)) * 100.0
     dup_pct = (duplicates / max(1, total_rows)) * 100.0
     avg_outlier_pct = (total_outliers / max(1, total_rows * max(1, len(numeric_cols)))) * 100.0
@@ -214,7 +319,7 @@ def profile_dataframe(
     uniqueness = float(np.clip(100.0 - dup_pct * 5.0, 0, 100))
     validity = float(np.clip(100.0 - avg_outlier_pct * 3.5, 0, 100))
     high_leak_count = sum(1 for f in leakage_findings if f["severity"] == "High")
-    readiness = float(np.clip(100.0 - constant_cols * 15.0 - high_leak_count * 14.0, 0, 100))
+    readiness = float(np.clip(100.0 - constant_cols * 15.0 - near_constant_cols * 5.0 - high_leak_count * 14.0, 0, 100))
     total_quality = round(completeness * 0.35 + uniqueness * 0.20 + validity * 0.20 + readiness * 0.25)
 
     return {
@@ -226,6 +331,7 @@ def profile_dataframe(
         "numeric_count": len(numeric_cols),
         "categorical_count": len(categorical_cols),
         "constant_columns": constant_cols,
+        "near_constant_columns": near_constant_cols,
         "quality_score": {
             "total": int(total_quality),
             "completeness": round(completeness),
@@ -235,6 +341,7 @@ def profile_dataframe(
         },
         "column_profiles": columns_meta,
         "target_associations": target_associations,
+        "high_correlation_pairs": high_corr_pairs,
         "vif_scores": vif_scores,
         "leakage_findings": leakage_findings,
     }

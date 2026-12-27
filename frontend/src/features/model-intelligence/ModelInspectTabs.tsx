@@ -489,8 +489,7 @@ export function ExplainabilityInspectTab({ model }: { model: ModelCandidateResul
 }
 
 export function DiagnosticsInspectTab({ model }: { model: ModelCandidateResult }) {
-  const { biasVarianceIterations, setBiasVarianceIterations } = useAutoMLStore();
-  const [running, setRunning] = useState(false);
+  const { biasVarianceIterations, setBiasVarianceIterations, backendConnected, executeRealTraining, isTraining } = useAutoMLStore();
 
   const retrainSpread = (model.retrainSpread || []).map((item) => ({
     iter: item.iter,
@@ -499,8 +498,9 @@ export function DiagnosticsInspectTab({ model }: { model: ModelCandidateResult }
   }));
 
   const rerunBV = () => {
-    setRunning(true);
-    setTimeout(() => setRunning(false), 500);
+    if (backendConnected) {
+      executeRealTraining(`Bias-Variance Re-analysis (${biasVarianceIterations} retrains)`);
+    }
   };
 
   return (
@@ -520,8 +520,8 @@ export function DiagnosticsInspectTab({ model }: { model: ModelCandidateResult }
             onChange={(e) => setBiasVarianceIterations(Number(e.target.value))}
             className="w-14 px-2 py-1 border rounded-[6px] font-mono text-center"
           />
-          <Button variant="secondary" size="xs" onClick={rerunBV}>
-            <RefreshCw className={cn('w-3 h-3', running && 'animate-spin')} /> Run Analysis
+          <Button variant="secondary" size="xs" disabled={!backendConnected || isTraining} onClick={rerunBV}>
+            <RefreshCw className={cn('w-3 h-3', isTraining && 'animate-spin')} /> Run Analysis
           </Button>
         </div>
       </Card>

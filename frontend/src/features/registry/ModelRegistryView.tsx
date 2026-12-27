@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { PackageCheck, CheckCircle2, Plus, ShieldCheck } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { PackageCheck, CheckCircle2, Plus, ShieldCheck, GitBranch, UploadCloud } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
 import { api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
@@ -10,12 +10,45 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
     leaderboardModels,
     championModelId,
     experimentRuns,
+    selectedTable,
     backendConnected,
     refreshModels,
   } = useAutoMLStore();
 
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [gitInfo, setGitInfo] = useState<{ available: boolean; branch: string; commit: string; remote: string } | null>(null);
+  const [exportResult, setExportResult] = useState<{ file_path: string; pushed: boolean; message: string; command: string } | null>(null);
+
+  useEffect(() => {
+    if (!backendConnected) return;
+    api.getGitStatus().then(setGitInfo).catch(() => setGitInfo(null));
+  }, [backendConnected]);
+
+  const handleExportGithub = async (commitAndPush: boolean) => {
+    const reg = registeredModels[0];
+    const job = experimentRuns[0];
+    if (!reg && !job) {
+      setFeedback({ ok: false, msg: 'Train or register a model first before exporting to GitHub.' });
+      return;
+    }
+    setBusy(commitAndPush ? 'push' : 'export');
+    setFeedback(null);
+    setExportResult(null);
+    try {
+      const res = await api.exportToGithub({
+        registered_model_id: reg?.id,
+        training_job_id: reg ? undefined : job?.id,
+        commit_and_push: commitAndPush,
+      });
+      setExportResult(res);
+      setFeedback({ ok: true, msg: res.message });
+    } catch (err) {
+      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const champ = leaderboardModels.find((m) => m.id === championModelId) || leaderboardModels[0];
   const latestJob = experimentRuns[0];
@@ -27,11 +60,12 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
     }
     setBusy('register');
     setFeedback(null);
+    const dynamicModelName = `${(selectedTable || 'dataset').replace(/[^a-zA-Z0-9_]/g, '_')}_model`;
     try {
       const res = await api.registerModel({
         training_job_id: latestJob.id,
         run_id: champ.runId,
-        model_name: 'sales_tenure_predictor',
+        model_name: dynamicModelName,
         alias: 'Candidate',
       });
       await refreshModels();
@@ -154,6 +188,63 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+      </Card>
+
+      {/* Development: MLflow <-> GitHub Model Card & Tag Sync */}
+      <Card className="p-5 space-y-3 border-t-[3px] border-t-[#0F172A]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-[14px] font-semibold text-[#0F172A] flex items-center gap-2">
+              <GitBranch className="w-4 h-4 text-[#2563EB]" /> Development · MLflow ↔ GitHub Export
+            </h3>
+            <p className="text-[12px] text-[#64748B]">
+              MLflow records git commit/branch/repo tags on the run; this exports a secret-free model card JSON (<code>models/exported/</code>) so only reproducible metadata is pushed to GitHub — never <code>.env</code> or keys.
+            </p>
+          </div>
+          {gitInfo?.available && (
+            <Badge tone="blue">
+              {gitInfo.branch} · {gitInfo.commit}
+            </Badge>
+          )}
+        </div>
+
+        {gitInfo?.available && (
+          <div className="text-[11.5px] font-mono text-[#475569] bg-slate-50 border border-[#E2E8F0] rounded-[7px] px-3 py-1.5 truncate">
+            remote: {gitInfo.remote}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={!backendConnected || busy === 'export' || (registeredModels.length === 0 && experimentRuns.length === 0)}
+            onClick={() => handleExportGithub(false)}
+          >
+            <GitBranch className="w-3.5 h-3.5" />
+            {busy === 'export' ? 'Exporting & Tagging...' : 'Export Model Card & Tag MLflow'}
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={!backendConnected || !gitInfo?.available || busy === 'push' || (registeredModels.length === 0 && experimentRuns.length === 0)}
+            onClick={() => handleExportGithub(true)}
+          >
+            <UploadCloud className="w-3.5 h-3.5" />
+            {busy === 'push' ? 'Pushing Model Card...' : 'Export & Push Model Card to GitHub'}
+          </Button>
+        </div>
+
+        {exportResult && (
+          <div className="space-y-2">
+            <div className="text-[12px] text-[#334155]">
+              Exported file: <code className="font-mono font-semibold text-[#2563EB]">{exportResult.file_path}</code>
+            </div>
+            <pre className="p-2.5 bg-slate-950 text-emerald-300 font-mono text-[11px] rounded-[8px] overflow-x-auto">
+              {exportResult.command}
+            </pre>
           </div>
         )}
       </Card>

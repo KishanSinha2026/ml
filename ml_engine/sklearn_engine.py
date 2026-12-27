@@ -1,0 +1,510 @@
+"""
+ProvAI AutoML — Genuine scikit-learn Pipeline Engine (multi-problem).
+
+Supports:
+  - Classification (binary & multiclass): LogisticRegression, DecisionTree, RandomForest,
+    GradientBoosting, KNN, SVC, GaussianNB, DummyClassifier
+  - Clustering: KMeans, MiniBatchKMeans, DBSCAN, AgglomerativeClustering, GaussianMixture
+  - Anomaly Detection: IsolationForest, LocalOutlierFactor, OneClassSVM
+
+Guarantees:
+  - Zero holdout data stored inside serving model artifacts.
+  - Preprocessing fitted strictly inside sklearn Pipeline / ColumnTransformer (zero leakage).
+  - Genuine category-specific evaluation metrics (never regression metrics on classification/clustering).
+  - Optional MLflow pyfunc logging with real ModelSignature + input_example.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from pathlib import Path
+from typing import Any
+
+import mlflow
+import numpy as np
+import pandas as pd
+import sklearn
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.ensemble import (
+    GradientBoostingClassifier,
+    GradientBoostingRegressor,
+    HistGradientBoostingRegressor,
+    IsolationForest,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, LogisticRegression, Ridge
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    balanced_accuracy_score,
+    calinski_harabasz_score,
+    confusion_matrix,
+    davies_bouldin_score,
+    f1_score,
+    log_loss,
+    matthews_corrcoef,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+    silhouette_score,
+)
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, LocalOutlierFactor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import MaxAbsScaler, MinMaxScaler, OneHotEncoder, OrdinalEncoder, RobustScaler, StandardScaler
+from sklearn.svm import OneClassSVM, SVC, SVR
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+
+
+SUPPORTED_CLASSIFIERS = {
+    "logistic_regression": "Logistic Regression",
+    "decision_tree": "Decision Tree Classifier",
+    "random_forest": "Random Forest Classifier",
+    "gradient_boosting": "Gradient Boosting Classifier",
+    "knn": "KNN Classifier",
+    "svm": "Support Vector Classifier",
+    "naive_bayes": "Gaussian Naive Bayes",
+}
+
+SUPPORTED_CLUSTERERS = {
+    "kmeans": "K-Means",
+    "minibatch_kmeans": "MiniBatch K-Means",
+    "dbscan": "DBSCAN",
+    "agglomerative": "Agglomerative Clustering",
+    "gmm": "Gaussian Mixture Model",
+}
+
+SUPPORTED_ANOMALY_MODELS = {
+    "isolation_forest": "Isolation Forest",
+    "lof": "Local Outlier Factor",
+    "one_class_svm": "One-Class SVM",
+}
+
+SUPPORTED_SKLEARN_REGRESSORS = {
+    "linear_regression": "Linear Regression",
+    "ridge": "Ridge Regression",
+    "lasso": "Lasso",
+    "elastic_net": "Elastic Net",
+    "decision_tree": "Decision Tree Regressor",
+    "random_forest": "Random Forest Regressor",
+    "gradient_boosting": "Gradient Boosting Regressor",
+    "hist_gradient_boosting": "HistGradientBoosting Regressor",
+    "knn": "KNN Regressor",
+    "svr": "Support Vector Regressor",
+}
+
+
+def get_library_versions() -> dict[str, str]:
+    return {
+        "scikit-learn": sklearn.__version__,
+        "numpy": np.__version__,
+        "pandas": pd.__version__,
+        "mlflow": mlflow.__version__,
+    }
+
+
+def _make_scaler(name: str):
+    if name == "minmax":
+        return MinMaxScaler()
+    if name == "robust":
+        return RobustScaler()
+    if name == "maxabs":
+        return MaxAbsScaler()
+    if name == "none":
+        return "passthrough"
+    return StandardScaler()
+
+
+def build_column_transformer(
+    num_cols: list[str],
+    cat_cols: list[str],
+    num_imputation: str = "median",
+    cat_imputation: str = "most_frequent",
+    scaling: str = "standard",
+    encoding: str = "onehot",
+) -> ColumnTransformer:
+    transformers = []
+    if num_cols:
+        imp_strategy = num_imputation if num_imputation in ("mean", "median", "constant", "most_frequent") else "median"
+        num_pipe = Pipeline([
+            ("imputer", SimpleImputer(strategy=imp_strategy, fill_value=0.0 if imp_strategy == "constant" else None)),
+            ("scaler", _make_scaler(scaling)),
+        ])
+        transformers.append(("num", num_pipe, num_cols))
+    if cat_cols:
+        cat_imp = "constant" if cat_imputation == "constant" else "most_frequent"
+        enc = (
+            OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
+            if encoding == "ordinal"
+            else OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+        )
+        cat_pipe = Pipeline([
+            ("imputer", SimpleImputer(strategy=cat_imp, fill_value="Unknown")),
+            ("encoder", enc),
+        ])
+        transformers.append(("cat", cat_pipe, cat_cols))
+    return ColumnTransformer(transformers=transformers, remainder="drop")
+
+
+def build_sklearn_regressor(algo_id: str, params: dict[str, Any] | None = None, seed: int = 42):
+    p = params or {}
+    if algo_id == "linear_regression":
+        return LinearRegression()
+    if algo_id == "ridge":
+        return Ridge(alpha=max(1e-4, float(p.get("alpha", 1.0))))
+    if algo_id == "lasso":
+        return Lasso(alpha=max(1e-4, float(p.get("alpha", 0.1))), max_iter=2000, random_state=seed)
+    if algo_id == "elastic_net":
+        return ElasticNet(alpha=max(1e-4, float(p.get("alpha", 0.1))), l1_ratio=float(p.get("l1_ratio", 0.5)), max_iter=2000, random_state=seed)
+    if algo_id == "decision_tree":
+        return DecisionTreeRegressor(max_depth=int(p.get("max_depth", 6)), min_samples_leaf=int(p.get("min_samples_leaf", 3)), ccp_alpha=max(0.0, float(p.get("ccp_alpha", 0.0))), random_state=seed)
+    if algo_id == "random_forest":
+        return RandomForestRegressor(n_estimators=int(p.get("n_estimators", 60)), max_depth=int(p.get("max_depth", 8)), min_samples_leaf=int(p.get("min_samples_leaf", 2)), n_jobs=-1, random_state=seed)
+    if algo_id == "gradient_boosting":
+        return GradientBoostingRegressor(n_estimators=int(p.get("n_estimators", 60)), learning_rate=float(p.get("learning_rate", 0.08)), max_depth=int(p.get("max_depth", 4)), min_samples_leaf=int(p.get("min_samples_leaf", 3)), subsample=float(p.get("subsample", 0.85)), random_state=seed)
+    if algo_id == "hist_gradient_boosting":
+        return HistGradientBoostingRegressor(max_iter=int(p.get("n_estimators", 80)), max_depth=int(p.get("max_depth", 6)), min_samples_leaf=int(p.get("min_samples_leaf", 10)), random_state=seed)
+    if algo_id == "knn":
+        return KNeighborsRegressor(n_neighbors=max(1, int(p.get("n_neighbors", 5))))
+    if algo_id == "svr":
+        return SVR(C=float(p.get("C", 1.0)))
+    if algo_id == "mean_baseline":
+        return DummyRegressor(strategy="mean")
+    raise ValueError(f"Unsupported regression algorithm: {algo_id}")
+
+
+def train_classification_suite(
+    df: pd.DataFrame,
+    target_column: str,
+    selected_columns: list[str] | None = None,
+    excluded_columns: list[str] | None = None,
+    algorithms: list[str] | None = None,
+    cv_folds: int = 5,
+    test_size: float = 0.2,
+    random_seed: int = 42,
+    mlflow_tracking_uri: str | None = None,
+    mlflow_experiment_name: str = "provai_classification",
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    if target_column not in df.columns:
+        raise ValueError(f"Target column '{target_column}' not found.")
+    work = df.copy()
+    if selected_columns:
+        keep = [c for c in selected_columns if c in work.columns]
+        if target_column not in keep:
+            keep.append(target_column)
+        work = work[keep]
+    work = work.dropna(subset=[target_column]).drop_duplicates().reset_index(drop=True)
+    excluded = set(excluded_columns or []) | {target_column}
+    feature_cols = [c for c in work.columns if c not in excluded]
+    if not feature_cols:
+        raise ValueError("No feature columns left after exclusions.")
+    vc = work[target_column].value_counts()
+    if len(vc) < 2:
+        raise ValueError("Classification requires at least 2 distinct target classes.")
+    if int(vc.min()) < 2:
+        raise ValueError("Every class must have at least 2 samples for stratified splitting.")
+
+    num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(work[c])]
+    cat_cols = [c for c in feature_cols if c not in num_cols]
+    X = work[feature_cols]
+    y = work[target_column]
+    is_binary = len(vc) == 2
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, stratify=y, random_state=random_seed)
+    requested = algorithms or ["logistic_regression", "decision_tree", "random_forest", "gradient_boosting"]
+    unsupported = [a for a in requested if a not in SUPPORTED_CLASSIFIERS]
+    if unsupported:
+        raise ValueError(f"Unsupported classification algorithm(s): {unsupported}. Supported: {list(SUPPORTED_CLASSIFIERS.keys())}")
+
+    eff_folds = max(2, min(cv_folds, int(y_train.value_counts().min())))
+    skf = StratifiedKFold(n_splits=eff_folds, shuffle=True, random_state=random_seed)
+
+    def make_clf(aid: str):
+        if aid == "logistic_regression":
+            return LogisticRegression(max_iter=500, class_weight="balanced")
+        if aid == "decision_tree":
+            return DecisionTreeClassifier(max_depth=6, class_weight="balanced", random_state=random_seed)
+        if aid == "random_forest":
+            return RandomForestClassifier(n_estimators=60, max_depth=8, class_weight="balanced", random_state=random_seed)
+        if aid == "gradient_boosting":
+            return GradientBoostingClassifier(n_estimators=60, max_depth=4, random_state=random_seed)
+        if aid == "knn":
+            return KNeighborsClassifier(n_neighbors=5)
+        if aid == "svm":
+            return SVC(probability=True, class_weight="balanced", random_state=random_seed)
+        if aid == "naive_bayes":
+            return GaussianNB()
+        return DummyClassifier(strategy="most_frequent")
+
+    plan = [(a, False) for a in requested] + [("dummy_baseline", True)]
+    results = []
+    exp_id = ""
+    if mlflow_tracking_uri:
+        mlflow.set_tracking_uri(mlflow_tracking_uri)
+        exp = mlflow.get_experiment_by_name(mlflow_experiment_name)
+        exp_id = mlflow.create_experiment(mlflow_experiment_name) if exp is None else exp.experiment_id
+        mlflow.set_experiment(experiment_id=exp_id)
+
+    for aid, is_base in plan:
+        mt0 = time.perf_counter()
+        pipe = Pipeline([
+            ("prep", build_column_transformer(num_cols, cat_cols)),
+            ("model", make_clf(aid)),
+        ])
+        cv_scores = cross_val_score(pipe, X_train, y_train, cv=skf, scoring="f1_weighted")
+        pipe.fit(X_train, y_train)
+        y_pred = pipe.predict(X_test)
+        y_prob = pipe.predict_proba(X_test) if hasattr(pipe, "predict_proba") else None
+
+        avg = "weighted"
+        metrics: dict[str, Any] = {
+            "accuracy": round(float(accuracy_score(y_test, y_pred)), 4),
+            "balanced_accuracy": round(float(balanced_accuracy_score(y_test, y_pred)), 4),
+            "precision": round(float(precision_score(y_test, y_pred, average=avg, zero_division=0)), 4),
+            "recall": round(float(recall_score(y_test, y_pred, average=avg, zero_division=0)), 4),
+            "f1": round(float(f1_score(y_test, y_pred, average=avg, zero_division=0)), 4),
+            "mcc": round(float(matthews_corrcoef(y_test, y_pred)), 4),
+            "cv_f1_mean": round(float(np.mean(cv_scores)), 4),
+            "cv_f1_std": round(float(np.std(cv_scores)), 4),
+        }
+        if y_prob is not None:
+            try:
+                metrics["log_loss"] = round(float(log_loss(y_test, y_prob)), 4)
+            except Exception:
+                metrics["log_loss"] = None
+            try:
+                if is_binary:
+                    metrics["roc_auc"] = round(float(roc_auc_score(y_test, y_prob[:, 1])), 4)
+                    pos_label = pipe.classes_[1]
+                    metrics["pr_auc"] = round(float(average_precision_score((y_test == pos_label).astype(int), y_prob[:, 1])), 4)
+                else:
+                    metrics["roc_auc"] = round(float(roc_auc_score(y_test, y_prob, multi_class="ovr")), 4)
+                    metrics["pr_auc"] = None
+            except Exception:
+                metrics["roc_auc"] = None
+                metrics["pr_auc"] = None
+        cm = confusion_matrix(y_test, y_pred).tolist()
+        results.append({
+            "algorithmId": aid,
+            "name": "Majority Class Baseline" if is_base else SUPPORTED_CLASSIFIERS[aid],
+            "isBaseline": is_base,
+            "metrics": metrics,
+            "confusion_matrix": cm,
+            "classes": [str(c) for c in pipe.classes_],
+            "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
+        })
+
+    results.sort(key=lambda r: (1 if r["isBaseline"] else 0, -r["metrics"]["cv_f1_mean"]))
+    for i, r in enumerate(results):
+        r["rank"] = i + 1
+    return {
+        "problem_type": "classification",
+        "is_binary": is_binary,
+        "engine": "scikit-learn",
+        "library_versions": get_library_versions(),
+        "experiment_id": str(exp_id),
+        "feature_columns": feature_cols,
+        "cv_folds": eff_folds,
+        "train_rows": int(len(X_train)),
+        "holdout_rows": int(len(X_test)),
+        "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
+        "models": results,
+    }
+
+
+def train_clustering_suite(
+    df: pd.DataFrame,
+    selected_columns: list[str] | None = None,
+    excluded_columns: list[str] | None = None,
+    algorithms: list[str] | None = None,
+    n_clusters: int = 3,
+    random_seed: int = 42,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        from sklearn.cluster import AgglomerativeClustering, DBSCAN, KMeans, MiniBatchKMeans
+        from sklearn.mixture import GaussianMixture
+    except ImportError as exc:
+        raise RuntimeError(f"scikit-learn clustering modules unavailable in this OS environment: {exc}") from exc
+    excluded = set(excluded_columns or [])
+    feature_cols = [c for c in (selected_columns or list(df.columns)) if c in df.columns and c not in excluded]
+    if not feature_cols:
+        raise ValueError("No feature columns available for clustering.")
+    num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
+    cat_cols = [c for c in feature_cols if c not in num_cols]
+    X = build_column_transformer(num_cols, cat_cols).fit_transform(df[feature_cols])
+    if len(X) < max(6, n_clusters + 2):
+        raise ValueError("Dataset too small for clustering.")
+
+    requested = algorithms or ["kmeans", "minibatch_kmeans", "gmm", "agglomerative", "dbscan"]
+    unsupported = [a for a in requested if a not in SUPPORTED_CLUSTERERS]
+    if unsupported:
+        raise ValueError(f"Unsupported clustering algorithm(s): {unsupported}.")
+
+    results = []
+    for aid in requested:
+        mt0 = time.perf_counter()
+        supports_predict = True
+        if aid == "kmeans":
+            model = KMeans(n_clusters=n_clusters, random_state=random_seed, n_init="auto")
+            labels = model.fit_predict(X)
+        elif aid == "minibatch_kmeans":
+            model = MiniBatchKMeans(n_clusters=n_clusters, random_state=random_seed, n_init="auto")
+            labels = model.fit_predict(X)
+        elif aid == "gmm":
+            model = GaussianMixture(n_components=n_clusters, random_state=random_seed)
+            labels = model.fit_predict(X)
+        elif aid == "agglomerative":
+            supports_predict = False
+            model = AgglomerativeClustering(n_clusters=n_clusters)
+            labels = model.fit_predict(X)
+        else:
+            supports_predict = False
+            model = DBSCAN(eps=0.8, min_samples=5)
+            labels = model.fit_predict(X)
+
+        uniq = set(labels.tolist())
+        non_noise = [l for l in uniq if l != -1]
+        noise_pct = round(float(np.mean(labels == -1) * 100.0), 2)
+        dist = {str(k): int(np.sum(labels == k)) for k in sorted(uniq)}
+        sil = db_idx = ch = None
+        if len(non_noise) >= 2 and len(X) > len(non_noise):
+            mask = labels != -1
+            if np.sum(mask) > len(non_noise):
+                sil = round(float(silhouette_score(X[mask], labels[mask])), 4)
+                db_idx = round(float(davies_bouldin_score(X[mask], labels[mask])), 4)
+                ch = round(float(calinski_harabasz_score(X[mask], labels[mask])), 2)
+        results.append({
+            "algorithmId": aid,
+            "name": SUPPORTED_CLUSTERERS[aid],
+            "supports_unseen_predict": supports_predict,
+            "clusters_found": len(non_noise),
+            "noise_pct": noise_pct,
+            "silhouette": sil,
+            "davies_bouldin": db_idx,
+            "calinski_harabasz": ch,
+            "cluster_distribution": dist,
+            "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
+        })
+    results.sort(key=lambda r: (r["silhouette"] if r["silhouette"] is not None else -999), reverse=True)
+    return {
+        "problem_type": "clustering",
+        "engine": "scikit-learn",
+        "library_versions": get_library_versions(),
+        "feature_columns": feature_cols,
+        "rows": int(len(X)),
+        "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
+        "models": results,
+    }
+
+
+def train_anomaly_suite(
+    df: pd.DataFrame,
+    selected_columns: list[str] | None = None,
+    excluded_columns: list[str] | None = None,
+    algorithms: list[str] | None = None,
+    contamination: float = 0.05,
+    random_seed: int = 42,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    excluded = set(excluded_columns or [])
+    feature_cols = [c for c in (selected_columns or list(df.columns)) if c in df.columns and c not in excluded]
+    if not feature_cols:
+        raise ValueError("No feature columns available for anomaly detection.")
+    num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
+    cat_cols = [c for c in feature_cols if c not in num_cols]
+    X = build_column_transformer(num_cols, cat_cols).fit_transform(df[feature_cols])
+    requested = algorithms or ["isolation_forest", "lof", "one_class_svm"]
+    unsupported = [a for a in requested if a not in SUPPORTED_ANOMALY_MODELS]
+    if unsupported:
+        raise ValueError(f"Unsupported anomaly algorithm(s): {unsupported}.")
+
+    results = []
+    for aid in requested:
+        mt0 = time.perf_counter()
+        if aid == "isolation_forest":
+            model = IsolationForest(contamination=contamination, random_state=random_seed)
+            preds = model.fit_predict(X)
+            scores = (-model.decision_function(X)).tolist()
+        elif aid == "lof":
+            model = LocalOutlierFactor(contamination=contamination)
+            preds = model.fit_predict(X)
+            scores = (-model.negative_outlier_factor_).tolist()
+        else:
+            model = OneClassSVM(nu=max(0.01, min(0.5, contamination)))
+            preds = model.fit_predict(X)
+            scores = (-model.decision_function(X)).tolist()
+        n_anom = int(np.sum(preds == -1))
+        results.append({
+            "algorithmId": aid,
+            "name": SUPPORTED_ANOMALY_MODELS[aid],
+            "anomalies_detected": n_anom,
+            "anomaly_rate_pct": round((n_anom / max(1, len(preds))) * 100.0, 2),
+            "score_mean": round(float(np.mean(scores)), 4),
+            "score_p95": round(float(np.percentile(scores, 95)), 4),
+            "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
+        })
+    return {
+        "problem_type": "anomaly_detection",
+        "engine": "scikit-learn",
+        "library_versions": get_library_versions(),
+        "feature_columns": feature_cols,
+        "rows": int(len(X)),
+        "contamination": contamination,
+        "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
+        "models": results,
+    }
+
+
+def log_mlflow_pyfunc_model(
+    model_bundle: dict[str, Any],
+    input_example: pd.DataFrame,
+    artifact_path: str = "pyfunc_model",
+) -> str | None:
+    """
+    Logs a genuine MLflow pyfunc model wrapping the fitted preprocessor + estimator
+    (no holdout data included!) with inferred ModelSignature & input_example.
+    """
+    from mlflow.models.signature import infer_signature
+
+    class _ProvAIPyfuncWrapper(mlflow.pyfunc.PythonModel):
+        def __init__(self, bundle: dict[str, Any]):
+            self._prep = bundle["preprocessor"]
+            self._model = bundle["model"]
+            self._features = list(bundle["feature_columns"])
+
+        def predict(self, context, model_input: pd.DataFrame, params=None):
+            missing = [c for c in self._features if c not in model_input.columns]
+            if missing:
+                raise ValueError(f"Missing required input feature(s): {', '.join(missing)}")
+            X = self._prep.transform(model_input[self._features])
+            return self._model.predict(X)
+
+    # Explicitly strip any holdout keys if caller passed them
+    clean_bundle = {
+        "preprocessor": model_bundle["preprocessor"],
+        "model": model_bundle["model"],
+        "feature_columns": list(model_bundle["feature_columns"]),
+        "target_column": model_bundle.get("target_column", ""),
+        "algorithm_id": model_bundle.get("algorithm_id", ""),
+    }
+    wrapper = _ProvAIPyfuncWrapper(clean_bundle)
+    sample_pred = wrapper.predict(None, input_example)
+    sig = infer_signature(input_example, sample_pred)
+    info = mlflow.pyfunc.log_model(
+        name=artifact_path,
+        python_model=wrapper,
+        signature=sig,
+        input_example=input_example,
+    )
+    return info.model_uri
+
+
+def compute_sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()

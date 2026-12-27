@@ -302,4 +302,11 @@ export const CATEGORY_META: Record<
     example: 'e.g. Next best SaaS add-on',
     targetRequired: false,
   },
+  association_rules: {
+    label: 'Association Rules',
+    paradigm: 'unsupervised',
+    prompt: 'Which items or values occur together?',
+    example: 'e.g. Co-occurring contract & support patterns (Apriori)',
+    targetRequired: false,
+  },
 };

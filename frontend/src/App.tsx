@@ -4,7 +4,10 @@ import { AppLayout } from './layouts/AppLayout';
 import { AutoMLWorkspacePage } from './pages/AutoMLWorkspacePage';
 import {
   ComputePage,
+  CreateExperimentPage,
   DataAssetsPage,
+  ExploreIndustriesPage,
+  GenericModelsPage,
   OverviewPage,
   ProjectsPage,
   SettingsPage,
@@ -24,6 +27,9 @@ export default function App() {
         <AppLayout>
           <Routes>
             <Route path="/" element={<OverviewPage />} />
+            <Route path="/create" element={<CreateExperimentPage />} />
+            <Route path="/industries" element={<ExploreIndustriesPage />} />
+            <Route path="/generic-models" element={<GenericModelsPage />} />
             <Route path="/workspace" element={<AutoMLWorkspacePage />} />
             <Route path="/projects" element={<ProjectsPage />} />
             <Route path="/data-assets" element={<DataAssetsPage />} />

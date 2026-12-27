@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
 import { CONNECTOR_DEFINITIONS } from '../../services/mockCatalog';
-import { api } from '../../services/apiClient';
+import { api, API_BASE } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { ConnectorEngine } from '../../types/automl';
 import { cn } from '../../utils/cn';
@@ -199,7 +199,7 @@ export function DataConnectorStep({ onContinue }: { onContinue: () => void }) {
 
       {!backendConnected && (
         <InfoBanner tone="red">
-          <strong>Backend Unavailable:</strong> Cannot connect to <code>http://127.0.0.1:8008</code>. Start the FastAPI backend to discover and validate real database connections. No mock connections are displayed.
+          <strong>Backend Unavailable:</strong> Cannot connect to <code>{API_BASE}</code>. Start the FastAPI backend to discover and validate real database connections. No mock connections are displayed.
         </InfoBanner>
       )}
 
@@ -250,8 +250,8 @@ export function DataConnectorStep({ onContinue }: { onContinue: () => void }) {
       </div>
 
       {mode === 'csv' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <Card className="lg:col-span-8 p-5 space-y-4 border-t-[3px] border-t-[#2563EB]">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          <Card className="lg:col-span-8 min-w-0 p-5 space-y-4 border-t-[3px] border-t-[#2563EB]">
             <div>
               <h3 className="text-[14.5px] font-semibold text-[#0F172A] flex items-center gap-2">
                 <FileSpreadsheet className="w-4 h-4 text-[#2563EB]" /> Upload CSV Dataset
@@ -350,14 +350,14 @@ export function DataConnectorStep({ onContinue }: { onContinue: () => void }) {
             </div>
           </Card>
 
-          <Card className="lg:col-span-4 p-4 space-y-2.5 h-fit">
+          <Card className="lg:col-span-4 min-w-0 p-4 space-y-2.5 h-fit break-words">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">What happens on upload</div>
-            <ul className="space-y-2 text-[12px] text-[#64748B]">
-              <li>1. Validates non-empty <code>.csv</code> (&ge; 2 columns) and sanitizes headers.</li>
-              <li>2. Writes rows directly to a real database table inside ProvAI.</li>
-              <li>3. Registers a versioned <strong>Data Asset Snapshot</strong> and audit log entry.</li>
-              <li>4. Auto-detects numeric vs categorical columns &amp; suggests a target column.</li>
-              <li>5. Immediately ready for live EDA, correlations, preprocessing, training, MLflow &amp; REST serving.</li>
+            <ul className="space-y-2 text-[12px] text-[#64748B] list-none">
+              <li className="leading-snug">1. Validates non-empty <code>.csv</code> (&ge; 2 columns) and sanitizes headers.</li>
+              <li className="leading-snug">2. Writes rows directly to a real database table inside ProvAI.</li>
+              <li className="leading-snug">3. Registers a versioned <strong>Data Asset Snapshot</strong> and audit log entry.</li>
+              <li className="leading-snug">4. Auto-detects numeric vs categorical columns &amp; suggests a target column.</li>
+              <li className="leading-snug">5. Immediately ready for live EDA, correlations, preprocessing, training, MLflow &amp; REST serving.</li>
             </ul>
             <Button variant="outline" size="sm" className="w-full mt-2" onClick={onContinue}>
               Go to Schema &amp; Table <ArrowRight className="w-3.5 h-3.5" />

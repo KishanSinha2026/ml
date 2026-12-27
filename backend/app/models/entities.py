@@ -7,6 +7,9 @@ class DataConnection(Base):
     __tablename__ = "data_connections"
 
     id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), index=True, default="org-default")
+    project_id = Column(String(64), index=True, default="proj-default")
+    owner_id = Column(String(64), default="dev-local")
     name = Column(String(120), nullable=False)
     engine = Column(String(40), nullable=False)
     category = Column(String(40), nullable=False)
@@ -31,6 +34,9 @@ class DatasetSnapshot(Base):
     __tablename__ = "dataset_versions"
 
     id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), index=True, default="org-default")
+    project_id = Column(String(64), index=True, default="proj-default")
+    owner_id = Column(String(64), default="dev-local")
     name = Column(String(160), nullable=False)
     description = Column(Text, default="")
     connection_id = Column(String(64), nullable=False)
@@ -45,11 +51,12 @@ class DatasetSnapshot(Base):
     custom_sql = Column(Text, default="")
     sampling_strategy = Column(String(32), default="none")
     sample_size = Column(Integer, default=0)
+    fingerprint_sha256 = Column(String(64), default="")
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class SalesCustomerRow(Base):
-    """Explicit testing-environment table seeded only inside ProvAI's local SQLite testing database."""
+    """Optional testing-environment fixture table; only seeded when ENABLE_TESTING_SEED=true."""
     __tablename__ = "sales_customers"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
@@ -67,17 +74,31 @@ class TrainingRunRecord(Base):
     __tablename__ = "training_jobs"
 
     id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), index=True, default="org-default")
+    project_id = Column(String(64), index=True, default="proj-default")
+    created_by = Column(String(64), default="dev-local")
     label = Column(String(200), nullable=False)
-    status = Column(String(32), default="completed")
+    status = Column(String(32), default="queued")
+    status_reason = Column(Text, default="")
+    problem_type = Column(String(32), default="regression")
+    target_column = Column(String(120), default="")
+    optimization_metric = Column(String(40), default="r2")
+    training_mode = Column(String(32), default="comparison")
+    optuna_enabled = Column(Integer, default=0)
+    optuna_trials_json = Column(Text, default="[]")
+    timeout_sec = Column(Integer, default=300)
     experiment_id = Column(String(64), nullable=False)
     parent_run_id = Column(String(64), nullable=False)
     connection_id = Column(String(64), default="")
-    table_name = Column(String(120), default="sales_customers")
+    dataset_snapshot_id = Column(String(64), default="")
+    schema_name = Column(String(120), default="main")
+    table_name = Column(String(120), default="")
     dataset_version = Column(String(32), default="v1.0")
     feature_count = Column(Integer, default=0)
     excluded_columns_json = Column(Text, default="[]")
     duration_ms = Column(Integer, default=0)
     best_model = Column(String(80), nullable=False)
+    best_metric_name = Column(String(32), default="r2")
     best_r2 = Column(Float, nullable=False)
     best_rmse = Column(Float, nullable=False)
     best_mae = Column(Float, nullable=False)
@@ -96,13 +117,16 @@ class ChampionSelection(Base):
     __tablename__ = "champion_selections"
 
     id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), index=True, default="org-default")
+    project_id = Column(String(64), index=True, default="proj-default")
     training_job_id = Column(String(64), nullable=False)
     model_run_id = Column(String(64), nullable=False)
     model_name = Column(String(100), nullable=False)
     priority = Column(String(40), default="balanced")
-    approved_by = Column(String(120), default="Prateek Sharma")
+    approved_by = Column(String(120), nullable=False)
     status = Column(String(32), default="Champion")
     holdout_evaluated = Column(Integer, default=0)
+    holdout_metrics_json = Column(Text, default="{}")
     holdout_r2 = Column(Float, nullable=True)
     holdout_rmse = Column(Float, nullable=True)
     holdout_mae = Column(Float, nullable=True)
@@ -114,20 +138,27 @@ class RegisteredModelEntry(Base):
     __tablename__ = "registered_model_references"
 
     id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), index=True, default="org-default")
+    project_id = Column(String(64), index=True, default="proj-default")
     name = Column(String(160), nullable=False)
     version = Column(String(32), nullable=False)
+    problem_type = Column(String(32), default="regression")
+    target_column = Column(String(120), default="")
     experiment_id = Column(String(64), nullable=False)
+    training_job_id = Column(String(64), default="")
     run_id = Column(String(64), nullable=False)
     dataset_version = Column(String(32), default="v1.0")
     algorithm = Column(String(80), nullable=False)
     alias = Column(String(32), default="Candidate")
     approval_status = Column(String(32), default="Pending Approval")
     approved_by = Column(String(120), default="")
-    owner = Column(String(120), default="local_user")
+    owner = Column(String(120), nullable=False)
     r2 = Column(Float, nullable=False)
     rmse = Column(Float, nullable=False)
     mae = Column(Float, nullable=False)
+    metrics_json = Column(Text, default="{}")
     artifact_path = Column(Text, nullable=False)
+    artifact_sha256 = Column(String(64), default="")
     limitations = Column(Text, default="")
     tags_json = Column(Text, default="[]")
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -137,6 +168,8 @@ class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
 
     id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), default="org-default")
+    project_id = Column(String(64), default="proj-default")
     entity_type = Column(String(40), nullable=False)
     entity_id = Column(String(64), nullable=False)
     requested_action = Column(String(64), nullable=False)
@@ -150,19 +183,25 @@ class DeploymentEntry(Base):
     __tablename__ = "deployments"
 
     id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), index=True, default="org-default")
+    project_id = Column(String(64), index=True, default="proj-default")
+    created_by = Column(String(120), default="dev-local")
     name = Column(String(160), nullable=False)
     registered_model_id = Column(String(64), nullable=False)
     model_name = Column(String(160), nullable=False)
     model_version = Column(String(32), nullable=False)
+    problem_type = Column(String(32), default="regression")
     environment = Column(String(32), default="Staging")
     deployment_type = Column(String(32), default="REST API")
+    serving_mode = Column(String(48), default="shared_fastapi_process")
     status = Column(String(32), default="Stopped")
     compute_profile = Column(String(32), default="small")
     endpoint_url = Column(Text, nullable=False)
     artifact_path = Column(Text, nullable=False)
+    artifact_sha256 = Column(String(64), default="")
     input_schema_json = Column(Text, default="[]")
     replicas = Column(Integer, default=1)
-    rate_limit_rpm = Column(Integer, default=300)
+    rate_limit_rpm = Column(Integer, default=60)
     timeout_sec = Column(Integer, default=30)
     auth_mode = Column(String(48), default="Bearer Token")
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -173,8 +212,10 @@ class InferenceRequestLog(Base):
 
     id = Column(String(64), primary_key=True)
     deployment_id = Column(String(64), index=True, nullable=False)
+    actor = Column(String(120), default="")
     input_json = Column(Text, nullable=False)
     prediction_value = Column(Float, nullable=True)
+    prediction_json = Column(Text, default="{}")
     latency_ms = Column(Float, nullable=False)
     success = Column(Integer, default=1)
     error_message = Column(Text, default="")
@@ -185,7 +226,11 @@ class MonitoringConfigEntry(Base):
     __tablename__ = "monitoring_configurations"
 
     id = Column(String(64), primary_key=True)
-    deployment_id = Column(String(64), default="")
+    deployment_id = Column(String(64), index=True, default="")
+    connection_id = Column(String(64), default="")
+    schema_name = Column(String(120), default="main")
+    table_name = Column(String(120), default="")
+    target_column = Column(String(120), default="")
     psi_threshold = Column(Float, default=0.2)
     ks_alpha = Column(Float, default=0.05)
     frequency = Column(String(24), default="Daily")
@@ -196,12 +241,13 @@ class MonitoringAlertEntry(Base):
     __tablename__ = "monitoring_alerts"
 
     id = Column(String(64), primary_key=True)
-    deployment_id = Column(String(64), default="")
+    deployment_id = Column(String(64), index=True, default="")
     severity = Column(String(24), nullable=False)
     metric = Column(String(48), nullable=False)
     feature = Column(String(80), default="")
     value = Column(Float, default=0.0)
     threshold = Column(Float, default=0.0)
+    dedup_key = Column(String(160), index=True, default="")
     message = Column(Text, nullable=False)
     status = Column(String(24), default="Open")
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -211,12 +257,17 @@ class McpExecutionLog(Base):
     __tablename__ = "mcp_tool_executions"
 
     id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), default="org-default")
+    project_id = Column(String(64), default="proj-default")
+    actor = Column(String(120), default="dev-local")
     tool_name = Column(String(100), nullable=False)
     module = Column(String(80), nullable=False)
-    execution_mode = Column(String(40), default="direct_backend_service")
+    execution_mode = Column(String(40), default="mcp_protocol")
     status = Column(String(24), default="completed")
     latency_ms = Column(Integer, default=0)
     arguments_json = Column(Text, default="{}")
+    result_json = Column(Text, default="{}")
+    error_message = Column(Text, default="")
     summary = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -225,7 +276,9 @@ class AuditLogEntry(Base):
     __tablename__ = "audit_logs"
 
     id = Column(String(64), primary_key=True)
-    actor = Column(String(120), default="local_user")
+    org_id = Column(String(64), default="org-default")
+    project_id = Column(String(64), default="proj-default")
+    actor = Column(String(120), default="dev-local")
     action = Column(String(80), nullable=False)
     entity_type = Column(String(64), nullable=False)
     entity_id = Column(String(64), default="")

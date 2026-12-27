@@ -10,7 +10,13 @@ import type {
   SchemaGroup,
 } from '../types/automl';
 
-const API_BASE = 'http://127.0.0.1:8008/api/v1';
+export const API_BASE =
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ||
+  'http://127.0.0.1:8008/api/v1';
+
+export const MLFLOW_UI_BASE =
+  (import.meta.env.VITE_MLFLOW_UI_URL as string | undefined)?.replace(/\/$/, '') ||
+  'http://127.0.0.1:5000';
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
@@ -42,6 +48,7 @@ export interface BackendHealth {
   llm_provider: string;
   supported_algorithms: string[];
   sklearn_available: boolean;
+  optuna_available: boolean;
   mlflow: {
     available: boolean;
     tracking_uri: string;
@@ -85,9 +92,31 @@ export interface MonitoringResponse {
     p95_latency_ms: number | null;
     max_psi: number | null;
   };
+  mlflow?: {
+    connected: boolean;
+    experiment_id: string;
+    run_id: string;
+    model_name: string;
+    model_version: string;
+    run_url: string;
+    training_metrics: Record<string, number>;
+    artifacts: string[];
+    execution_logs: string[];
+  };
+  recent_requests?: Array<{
+    id: string;
+    deployment_id: string;
+    input: Record<string, unknown>;
+    prediction: number | null;
+    latency_ms: number;
+    success: boolean;
+    error: string;
+    created_at: string;
+  }>;
   drift: {
     status: string;
     message?: string;
+    sample_warning?: string | null;
     reference_rows: number;
     current_rows: number;
     features: Array<{
@@ -103,6 +132,7 @@ export interface MonitoringResponse {
       status: string;
     }>;
     distribution_preview: Array<{ feature: string; bucket: string; ref: number; current: number }>;
+    distributions_by_feature?: Record<string, Array<{ feature: string; bucket: string; ref: number; current: number }>>;
   };
   alerts: MonitoringAlert[];
 }
@@ -289,11 +319,63 @@ export const api = {
     }),
   ackAlert: (id: string) => apiFetch<{ id: string; status: string }>(`/monitoring/alerts/${id}/ack`, { method: 'POST' }),
 
-  // MCP Traces
+  // MCP Tools, Traces & Live LLM Copilot
+  listMcpTools: () =>
+    apiFetch<{
+      llm: { configured: boolean; provider: string; model: string; base_url: string };
+      tools: Array<{ name: string; module: string; mode: string; requires_job: boolean; description: string }>;
+    }>('/mcp/tools'),
   listMcpTraces: () => apiFetch<{ traces: McpToolTrace[] }>('/mcp/traces'),
   invokeTool: (toolName: string, args: Record<string, unknown> = {}) =>
-    apiFetch<{ execution_id: string; execution_mode: string; result: unknown }>('/mcp/invoke', {
+    apiFetch<{ summary: string; execution_id: string; execution_mode: string; tool_name: string; latency_ms: number; result: unknown }>('/mcp/invoke', {
       method: 'POST',
       body: JSON.stringify({ tool_name: toolName, arguments: args }),
+    }),
+  askLlm: (payload: {
+    connection_id: string;
+    schema_name: string;
+    table_name: string;
+    target_column: string;
+    training_job_id?: string;
+    question: string;
+  }) =>
+    apiFetch<{ model: string; latency_ms: number; answer: string }>('/llm/ask', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Association Rules & MLflow <-> GitHub Export
+  runAssociationRules: (payload: {
+    connection_id: string;
+    schema_name: string;
+    table_name: string;
+    selected_columns: string[];
+    excluded_columns: string[];
+    min_support: number;
+    min_confidence: number;
+    min_lift: number;
+  }) =>
+    apiFetch<{
+      algorithm: string;
+      transactions: number;
+      frequent_1_itemsets: number;
+      rules_count: number;
+      duration_ms: number;
+      mlflow_logged: boolean;
+      experiment_id: string;
+      run_id: string;
+      rules: Array<{ antecedent: string[]; consequent: string[]; support: number; confidence: number; lift: number; count: number }>;
+    }>('/automl/association-rules', { method: 'POST', body: JSON.stringify(payload) }),
+  getGitStatus: () =>
+    apiFetch<{ available: boolean; branch: string; commit: string; remote: string; error?: string }>('/registry/git-status'),
+  exportToGithub: (payload: {
+    registered_model_id?: string;
+    training_job_id?: string;
+    commit_and_push?: boolean;
+    commit_message?: string;
+  }) =>
+    apiFetch<{ file_path: string; pushed: boolean; message: string; command: string }>('/registry/export-github', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };
