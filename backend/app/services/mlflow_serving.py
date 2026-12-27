@@ -54,13 +54,8 @@ class MlflowServingManager:
         return self._operations[hash(deployment_id) % len(self._operations)]
 
 
-    def start_server(
-        self,
-        deployment_id: str,
-        model_uri: str,
-        tracking_uri: str,
-        ready_timeout_sec: float = 45.0,
-    ) -> dict[str, Any]:
+    def validate_model_uri(self, model_uri: str, tracking_uri: str) -> dict[str, Any]:
+        """Pre-flight validation ensuring a registered MLflow model is a ready, servable PyFunc bundle."""
         mlflow.set_tracking_uri(tracking_uri)
         if not model_uri.startswith("models:/"):
             raise ValueError("Expected registered model version URI")
@@ -69,6 +64,15 @@ class MlflowServingManager:
         if registered.status != "READY":
             raise RuntimeError(f"MLflow version not ready: {registered.status}")
         folder = mlflow.artifacts.download_artifacts(artifact_uri=model_uri, tracking_uri=tracking_uri)
+        mlmodel_path = Path(folder) / "MLmodel"
+        if not mlmodel_path.is_file():
+            found = sorted(p.name for p in Path(folder).iterdir()) if Path(folder).is_dir() else []
+            found_label = ", ".join(found) if found else "none"
+            raise ValueError(
+                f"Registered model '{name}' v{version} is missing MLflow's 'MLmodel' descriptor "
+                f"(artifacts found: {found_label}). Legacy raw-pickle models cannot be served via "
+                f"mlflow models serve; re-train and register a new MLflow PyFunc version."
+            )
         metadata = mlflow.models.Model.load(folder)
         if "python_function" not in metadata.flavors:
             raise ValueError("Registered model has no MLflow PyFunc flavor")
@@ -93,6 +97,18 @@ class MlflowServingManager:
         sample_payload = json.loads(example[columns].head(1).to_json(orient="records"))[0]
         if not sample_payload:
             raise ValueError("Empty MLflow example")
+        return {"columns": columns, "sample_payload": sample_payload, "folder": folder}
+
+    def start_server(
+        self,
+        deployment_id: str,
+        model_uri: str,
+        tracking_uri: str,
+        ready_timeout_sec: float = 45.0,
+    ) -> dict[str, Any]:
+        validated = self.validate_model_uri(model_uri, tracking_uri)
+        columns = validated["columns"]
+        sample_payload = validated["sample_payload"]
         logs = DATA_DIR / "serving_logs"
         logs.mkdir(exist_ok=True)
         log_path = logs / f"{deployment_id}.log"

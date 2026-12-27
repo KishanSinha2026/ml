@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Rocket, Play, Square, Send, Plus, RotateCcw } from 'lucide-react';
+import { Rocket, Play, Square, Send, Plus, RotateCcw, Trash2, X } from 'lucide-react';
 import { Badge, Button, Card, Drawer, InfoBanner } from '../../components/ui/primitives';
 import { api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
@@ -58,7 +58,8 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
       await refreshDeployments();
       setFeedback({ ok: true, msg: `Deployed real MLflow REST inference endpoint: ${res.endpoint_url}` });
     } catch (err) {
-      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      setFeedback({ ok: false, msg: `${model.name} ${model.version}: ${msg}` });
     } finally {
       setBusy(false);
     }
@@ -72,19 +73,37 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
       await refreshDeployments();
       setFeedback({ ok: true, msg: `Rolled back ${dep.name}: ${res.previous} → ${res.current}` });
     } catch (err) {
-      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      setFeedback({ ok: false, msg: `${dep.name} rollback: ${msg}` });
     } finally {
       setBusy(false);
     }
   };
 
-  const handleStatusToggle = async (id: string, status: 'Running' | 'Stopped') => {
+  const handleStatusToggle = async (dep: DeploymentRecord, status: 'Running' | 'Stopped') => {
     setFeedback(null);
     try {
-      await api.updateDeploymentStatus(id, status);
+      await api.updateDeploymentStatus(dep.id, status);
       await refreshDeployments();
     } catch (err) {
-      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      setFeedback({ ok: false, msg: `${dep.name}: ${msg}` });
+      await refreshDeployments();
+    }
+  };
+
+  const handleDelete = async (dep: DeploymentRecord) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await api.deleteDeployment(dep.id);
+      await refreshDeployments();
+      setFeedback({ ok: true, msg: `Removed deployment ${dep.name}.` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setFeedback({ ok: false, msg: `${dep.name}: ${msg}` });
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -147,7 +166,21 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
       </div>
 
       {!backendConnected && <InfoBanner tone="red">Backend unavailable. No fake deployments shown.</InfoBanner>}
-      {feedback && <InfoBanner tone={feedback.ok ? 'green' : 'red'}>{feedback.msg}</InfoBanner>}
+      {feedback && (
+        <InfoBanner tone={feedback.ok ? 'green' : 'red'}>
+          <div className="flex items-start justify-between gap-3">
+            <span>{feedback.msg}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="shrink-0 opacity-70 hover:opacity-100"
+              aria-label="Dismiss message"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </InfoBanner>
+      )}
 
       {deployments.length === 0 ? (
         <Card className="p-8 text-center text-[13px] text-[#64748B]">
@@ -159,6 +192,8 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
             const altVersions = registeredModels.filter(
               (m) => m.name === dep.modelName && m.version !== dep.modelVersion
             );
+            const depExtra = dep as DeploymentRecord & { lastError?: string; servingMode?: string; requestsCount?: number };
+            const isLegacyServing = Boolean(depExtra.servingMode && depExtra.servingMode !== 'mlflow_models_serve');
             return (
               <Card key={dep.id} className="p-4 space-y-3">
                 <div className="flex items-start justify-between gap-2">
@@ -173,13 +208,19 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
                   </div>
                   <div className="flex items-center gap-1.5">
                     <Badge tone={dep.environment === 'Production' ? 'red' : 'blue'}>{dep.environment}</Badge>
-                    <Badge tone={dep.status === 'Running' ? 'green' : 'slate'}>{dep.status}</Badge>
+                    <Badge tone={dep.status === 'Running' ? 'green' : String(dep.status) === 'Failed' ? 'red' : 'slate'}>{dep.status}</Badge>
                   </div>
                 </div>
 
                 <div className="bg-slate-50 border border-slate-200 rounded-[7px] px-2.5 py-1.5 font-mono text-[11px] text-slate-700 truncate">
                   {dep.endpointUrl}
                 </div>
+
+                {depExtra.lastError && dep.status !== 'Running' && (
+                  <div className={`rounded-[7px] border px-2.5 py-1.5 text-[11.5px] ${String(dep.status) === 'Failed' ? 'bg-red-50 border-red-200 text-red-700' : 'bg-amber-50 border-amber-200 text-amber-800'}`}>
+                    {depExtra.lastError}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-4 gap-2 text-[11.5px]">
                   <div>
@@ -204,6 +245,8 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
                   <Button
                     variant="secondary"
                     size="xs"
+                    disabled={dep.status !== 'Running'}
+                    title={dep.status !== 'Running' ? 'Start a healthy MLflow deployment to test live inference.' : undefined}
                     onClick={() => {
                       setTestDep(dep);
                       setBatchMode(false);
@@ -214,7 +257,7 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
                   >
                     <Send className="w-3 h-3" /> Test Live Endpoint
                   </Button>
-                  {altVersions.length > 0 && (
+                  {altVersions.length > 0 && !isLegacyServing && (
                     <Button
                       variant="outline"
                       size="xs"
@@ -226,11 +269,28 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
                     </Button>
                   )}
                   {dep.status !== 'Running' ? (
-                    <Button variant="primary" size="xs" onClick={() => handleStatusToggle(dep.id, 'Running')}>
-                      <Play className="w-3 h-3" /> Start
-                    </Button>
+                    <>
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        disabled={isLegacyServing}
+                        title={isLegacyServing ? 'Legacy shared-process deployment cannot be restarted; deploy a new MLflow PyFunc model.' : undefined}
+                        onClick={() => handleStatusToggle(dep, 'Running')}
+                      >
+                        <Play className="w-3 h-3" /> {isLegacyServing ? 'Legacy' : 'Start'}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={busy}
+                        onClick={() => handleDelete(dep)}
+                        title="Remove this failed or legacy deployment card"
+                      >
+                        <Trash2 className="w-3 h-3" /> Remove
+                      </Button>
+                    </>
                   ) : (
-                    <Button variant="ghost" size="xs" onClick={() => handleStatusToggle(dep.id, 'Stopped')}>
+                    <Button variant="ghost" size="xs" onClick={() => handleStatusToggle(dep, 'Stopped')}>
                       <Square className="w-3 h-3" /> Stop
                     </Button>
                   )}

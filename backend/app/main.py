@@ -2218,6 +2218,12 @@ def _activate_model(db, dep, rm):
     uri = f"models:/{rm.name}/{rm.version.lstrip('v')}"
     try:
         srv = serving_manager.start_server(dep.id, uri, settings.mlflow_tracking_uri)
+    except ValueError as exc:
+        dep.last_error = str(exc)[:1000]
+        if not serving_manager.check_health(dep.id)["running"]:
+            dep.status = "Failed"
+        db.commit()
+        raise HTTPException(400, f"MLflow activation failed: {exc}") from exc
     except Exception as exc:
         dep.last_error = str(exc)[:1000]
         if not serving_manager.check_health(dep.id)["running"]:
@@ -2250,9 +2256,15 @@ def create_deployment(req: CreateDeploymentRequest, db: Session = Depends(get_db
                 status_code=409,
                 detail="Production deployment requires a model version promoted to the 'Production' alias.",
             )
+    model_uri = f"models:/{rm.name}/{rm.version.lstrip('v')}"
+    # Validate MLflow PyFunc bundle before persisting a DeploymentEntry so invalid/legacy
+    # models never leave behind stuck Failed cards.
+    try:
+        serving_manager.validate_model_uri(model_uri, settings.mlflow_tracking_uri)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot deploy model: {exc}") from exc
     dep_id = f"dep_{uuid.uuid4().hex[:8]}"
     endpoint = f"{settings.public_base_url}{settings.api_prefix}/deployments/{dep_id}/predict"
-    model_uri = f"models:/{rm.name}/{rm.version.lstrip('v')}"
     dep = DeploymentEntry(
         id=dep_id,
         name=req.name,
@@ -2336,6 +2348,21 @@ def update_deployment_status(dep_id: str, status: str, db: Session = Depends(get
                 raise HTTPException(409, f"Production restart blocked: {'; '.join(elig['reasons'])}")
         _activate_model(db, dep, rm)
         return {"id": dep_id, "status": dep.status, "serving_uri": dep.serving_uri, "serving_port": dep.serving_port}
+
+
+@app.delete(f"{settings.api_prefix}/deployments/{{dep_id}}")
+def delete_deployment(dep_id: str, db: Session = Depends(get_db)):
+    with serving_manager.operation(dep_id):
+        dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
+        if not dep:
+            raise HTTPException(status_code=404, detail="Deployment not found.")
+        serving_manager.stop_server(dep_id)
+        db.query(MonitoringConfigEntry).filter(MonitoringConfigEntry.deployment_id == dep_id).delete(synchronize_session=False)
+        dep_name = f"{dep.name} ({dep.model_name}:{dep.model_version})"
+        db.delete(dep)
+        _audit(db, "deployment_deleted", "deployment", dep_id, dep_name)
+        db.commit()
+        return {"deleted": dep_id, "name": dep.name}
 
 
 @app.post(f"{settings.api_prefix}/deployments/{{dep_id}}/rollback")

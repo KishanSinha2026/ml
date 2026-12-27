@@ -409,6 +409,8 @@ export const api = {
     }),
   updateDeploymentStatus: (depId: string, status: 'Running' | 'Stopped') =>
     apiFetch<{ id: string; status: string }>(`/deployments/${depId}/status?status=${status}`, { method: 'POST' }),
+  deleteDeployment: (depId: string) =>
+    apiFetch<{ deleted: string; name: string }>(`/deployments/${depId}`, { method: 'DELETE' }),
   rollbackDeployment: (depId: string, registered_model_id: string) =>
     apiFetch<{ id: string; previous: string; current: string; status: string; model_uri: string }>(
       `/deployments/${depId}/rollback`,
