@@ -23,9 +23,9 @@ jobs:
       - name: Install Python dependencies
         run: |
           pip install --upgrade pip
-          pip install numpy pandas scipy scikit-learn optuna mlflow fastapi uvicorn sqlalchemy pydantic-settings cryptography httpx pytest mcp
-      - name: Run automated enterprise test suite
-        run: pytest -v tests/test_enterprise_suite.py
+          pip install numpy pandas scipy scikit-learn optuna mlflow shap fastapi uvicorn sqlalchemy alembic pydantic-settings cryptography httpx pytest mcp
+      - name: Run automated enterprise, explainability, and Phase 2 test suites
+        run: pytest -v tests/test_explainability.py tests/test_phase2_evaluation.py tests/test_enterprise_suite.py
 
   frontend-build:
     runs-on: ubuntu-latest

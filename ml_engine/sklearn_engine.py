@@ -228,12 +228,17 @@ def train_classification_suite(
     y = work[target_column]
     is_binary = len(vc) == 2
 
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, stratify=y, random_state=random_seed)
-    # Dedicated validation slice for explainability ONLY (final X_test holdout is NEVER accessed for explainability!)
-    if len(X_train) >= 20 and int(y_train.value_counts().min()) >= 2:
-        X_exp_bg, X_exp_val, _, y_exp_val = train_test_split(X_train, y_train, test_size=0.25, stratify=y_train, random_state=random_seed + 17)
+    # Strict 3-way stratified split:
+    #   - X_train: model fitting & CV
+    #   - X_val: candidate comparison, diagnostics, confusion matrix & explainability
+    #   - X_holdout: LOCKED final holdout — NEVER accessed during candidate evaluation!
+    X_dev, X_holdout, y_dev, y_holdout = train_test_split(X, y, test_size=test_size, stratify=y, random_state=random_seed)
+    val_ratio = min(0.35, max(0.15, 0.2 / max(0.2, 1.0 - test_size)))
+    if len(X_dev) >= 20 and int(y_dev.value_counts().min()) >= 2:
+        X_train, X_val, y_train, y_val = train_test_split(X_dev, y_dev, test_size=val_ratio, stratify=y_dev, random_state=random_seed + 17)
     else:
-        X_exp_bg, X_exp_val, y_exp_val = X_train, X_train, y_train
+        X_train, X_val, y_train, y_val = X_dev, X_dev, y_dev, y_dev
+    X_exp_bg, X_exp_val, y_exp_val = X_train, X_val, y_val
     requested = algorithms or ["logistic_regression", "decision_tree", "random_forest", "gradient_boosting"]
     unsupported = [a for a in requested if a not in SUPPORTED_CLASSIFIERS]
     if unsupported:
@@ -284,37 +289,39 @@ def train_classification_suite(
         ])
         cv_scores = cross_val_score(pipe, X_train, y_train, cv=skf, scoring="f1_weighted", error_score="raise")
         pipe.fit(X_train, y_train)
-        y_pred = pipe.predict(X_test)
-        y_prob = pipe.predict_proba(X_test) if hasattr(pipe, "predict_proba") else None
+        # STRICT: evaluate candidates ONLY on X_val (X_holdout remains LOCKED!)
+        y_pred = pipe.predict(X_val)
+        y_prob = pipe.predict_proba(X_val) if hasattr(pipe, "predict_proba") else None
 
         avg = "weighted"
         metrics: dict[str, Any] = {
-            "accuracy": round(float(accuracy_score(y_test, y_pred)), 4),
-            "balanced_accuracy": round(float(balanced_accuracy_score(y_test, y_pred)), 4),
-            "precision": round(float(precision_score(y_test, y_pred, average=avg, zero_division=0)), 4),
-            "recall": round(float(recall_score(y_test, y_pred, average=avg, zero_division=0)), 4),
-            "f1": round(float(f1_score(y_test, y_pred, average=avg, zero_division=0)), 4),
-            "mcc": round(float(matthews_corrcoef(y_test, y_pred)), 4),
+            "accuracy": round(float(accuracy_score(y_val, y_pred)), 4),
+            "balanced_accuracy": round(float(balanced_accuracy_score(y_val, y_pred)), 4),
+            "precision": round(float(precision_score(y_val, y_pred, average=avg, zero_division=0)), 4),
+            "recall": round(float(recall_score(y_val, y_pred, average=avg, zero_division=0)), 4),
+            "f1": round(float(f1_score(y_val, y_pred, average=avg, zero_division=0)), 4),
+            "mcc": round(float(matthews_corrcoef(y_val, y_pred)), 4),
             "cv_f1_mean": round(float(np.mean(cv_scores)), 4),
             "cv_f1_std": round(float(np.std(cv_scores)), 4),
+            "evaluation_partition": "validation",
         }
         if y_prob is not None:
             try:
-                metrics["log_loss"] = round(float(log_loss(y_test, y_prob)), 4)
+                metrics["log_loss"] = round(float(log_loss(y_val, y_prob)), 4)
             except Exception:
                 metrics["log_loss"] = None
             try:
                 if is_binary:
-                    metrics["roc_auc"] = round(float(roc_auc_score(y_test, y_prob[:, 1])), 4)
+                    metrics["roc_auc"] = round(float(roc_auc_score(y_val, y_prob[:, 1])), 4)
                     pos_label = pipe.classes_[1]
-                    metrics["pr_auc"] = round(float(average_precision_score((y_test == pos_label).astype(int), y_prob[:, 1])), 4)
+                    metrics["pr_auc"] = round(float(average_precision_score((y_val == pos_label).astype(int), y_prob[:, 1])), 4)
                 else:
-                    metrics["roc_auc"] = round(float(roc_auc_score(y_test, y_prob, multi_class="ovr")), 4)
+                    metrics["roc_auc"] = round(float(roc_auc_score(y_val, y_prob, multi_class="ovr")), 4)
                     metrics["pr_auc"] = None
             except Exception:
                 metrics["roc_auc"] = None
                 metrics["pr_auc"] = None
-        cm = confusion_matrix(y_test, y_pred).tolist()
+        cm = confusion_matrix(y_val, y_pred).tolist()
         # Genuine explainability computed strictly on validation slice X_exp_val (NEVER X_test!)
         explain_report = None
         if not is_base:
@@ -376,7 +383,10 @@ def train_classification_suite(
         "feature_columns": feature_cols,
         "cv_folds": eff_folds,
         "train_rows": int(len(X_train)),
-        "holdout_rows": int(len(X_test)),
+        "val_rows": int(len(X_val)),
+        "holdout_rows": int(len(X_holdout)),
+        "evaluation_partition": "validation",
+        "holdout_locked": True,
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
         "models": results,
     }

@@ -275,13 +275,66 @@ export const api = {
         models: ModelCandidateResult[] | ClassificationCandidate[];
       }>;
     }>('/experiments'),
+  getChampionState: (trainingJobId: string) =>
+    apiFetch<{
+      champion: {
+        id: string;
+        training_job_id: string;
+        model_run_id: string;
+        model_name: string;
+        priority: string;
+        status: string;
+        approved_by: string;
+      } | null;
+      finalized: boolean;
+      finalized_at?: string | null;
+      holdout_status: 'locked' | 'evaluating' | 'completed' | 'failed';
+      holdout_evaluated: boolean;
+      holdout_consumed: boolean;
+      holdout_error: string;
+      holdout_fingerprint: string;
+      holdout_evaluated_at?: string | null;
+      holdout_metrics: {
+        r2: number;
+        rmse: number;
+        mae: number;
+        n_rows?: number;
+        note: string;
+        holdout_fingerprint?: string;
+        mlflow_logged?: boolean;
+        idempotent_replay?: boolean;
+      } | null;
+    }>(`/automl/champion/${encodeURIComponent(trainingJobId)}`),
   selectChampion: (payload: { training_job_id: string; model_run_id: string; model_name: string; priority: string }) =>
-    apiFetch<{ id: string; status: string }>('/automl/champion/select', {
+    apiFetch<{ id: string; status: string; finalized: boolean; holdout_status: string }>('/automl/champion/select', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  finalizeChampion: (payload: { training_job_id: string; model_run_id: string }) =>
+    apiFetch<{
+      champion: { id: string; model_run_id: string; model_name: string; status: string } | null;
+      finalized: boolean;
+      holdout_status: 'locked' | 'evaluating' | 'completed' | 'failed';
+      holdout_consumed: boolean;
+      idempotent_replay?: boolean;
+    }>('/automl/champion/finalize', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   evaluateHoldout: (trainingJobId: string, modelRunId: string) =>
-    apiFetch<{ r2: number; rmse: number; mae: number; n_rows: number; note: string }>(
+    apiFetch<{
+      r2: number;
+      rmse: number;
+      mae: number;
+      n_rows: number;
+      note: string;
+      holdout_status?: 'locked' | 'evaluating' | 'completed' | 'failed';
+      holdout_consumed?: boolean;
+      holdout_fingerprint?: string;
+      holdout_evaluated_at?: string;
+      mlflow_logged?: boolean;
+      idempotent_replay?: boolean;
+    }>(
       `/automl/champion/evaluate-holdout?training_job_id=${encodeURIComponent(trainingJobId)}&model_run_id=${encodeURIComponent(modelRunId)}`,
       { method: 'POST' }
     ),

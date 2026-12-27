@@ -39,6 +39,11 @@ export function ModelIntelligenceStep({
     rankingMetric,
     championPriority,
     championModelId,
+    championFinalized,
+    holdoutStatus,
+    holdoutError,
+    holdoutFingerprint,
+    holdoutConsumed,
     finalTestEvaluated,
     finalTestMetrics,
     modelInspectTab,
@@ -54,6 +59,7 @@ export function ModelIntelligenceStep({
     setChampionPriority,
     setModelInspectTab,
     nominateChampion,
+    finalizeChampion,
     rejectCandidate,
     runFinalTestEvaluation,
     backendConnected,
@@ -212,7 +218,7 @@ export function ModelIntelligenceStep({
           championModelId={championModelId}
           titleLabel={`TRAINED MODELS — ${mlCategory.replace('_', ' ').toUpperCase()}${datasetRows.length > 0 ? ` (VALIDATION ~${holdoutApprox} ROWS)` : ''}`}
           onSelectModel={setSelectedModelId}
-          onNominateChampion={nominateChampion}
+          onNominateChampion={championFinalized || holdoutConsumed ? undefined : nominateChampion}
         />
       </div>
 
@@ -231,8 +237,13 @@ export function ModelIntelligenceStep({
             <div className="flex items-center gap-1.5">
               {!selectedModel.isBaseline && (
                 <>
-                  <Button variant="primary" size="xs" onClick={() => nominateChampion(selectedModel.id)}>
-                    <Trophy className="w-3 h-3" /> {championModelId === selectedModel.id ? 'Champion Selected' : 'Nominate Champion'}
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    disabled={championFinalized || holdoutConsumed}
+                    onClick={() => nominateChampion(selectedModel.id)}
+                  >
+                    <Trophy className="w-3 h-3" /> {championModelId === selectedModel.id ? (championFinalized ? 'Champion Finalized' : 'Champion Selected') : 'Nominate Champion'}
                   </Button>
                   <Button variant="ghost" size="xs" onClick={() => rejectCandidate(selectedModel.id)}>
                     Reject
@@ -305,12 +316,23 @@ export function ModelIntelligenceStep({
             </div>
           </div>
           <div>
-            <div className="text-[10.5px] uppercase font-semibold text-slate-400">Approval Status</div>
-            <div className="mt-1">
-              {championModelId ? (
-                <Badge tone="green"><CheckCircle2 className="w-3 h-3" /> Champion Approved</Badge>
+            <div className="text-[10.5px] uppercase font-semibold text-slate-400">Lifecycle &amp; Holdout Status</div>
+            <div className="mt-1 flex flex-wrap gap-1.5">
+              {championFinalized ? (
+                <Badge tone="green"><CheckCircle2 className="w-3 h-3" /> Champion Finalized</Badge>
+              ) : championModelId ? (
+                <Badge tone="blue"><CheckCircle2 className="w-3 h-3" /> Champion Selected</Badge>
               ) : (
-                <Badge tone="amber">Awaiting Human Approval</Badge>
+                <Badge tone="amber">Awaiting Selection</Badge>
+              )}
+              {holdoutStatus === 'completed' || holdoutConsumed ? (
+                <Badge tone="green"><Lock className="w-3 h-3" /> Holdout Consumed</Badge>
+              ) : holdoutStatus === 'evaluating' ? (
+                <Badge tone="blue">Evaluating...</Badge>
+              ) : holdoutStatus === 'failed' ? (
+                <Badge tone="red">Evaluation Failed</Badge>
+              ) : (
+                <Badge tone="slate"><Lock className="w-3 h-3" /> Holdout Locked</Badge>
               )}
             </div>
           </div>
@@ -318,24 +340,44 @@ export function ModelIntelligenceStep({
             <Button
               variant="secondary"
               size="sm"
+              disabled={!bestCandidate || championFinalized || holdoutConsumed}
               onClick={() => bestCandidate && nominateChampion(bestCandidate.id)}
             >
-              Approve Champion
+              1. Select Champion
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!championModelId || championFinalized || holdoutConsumed}
+              onClick={finalizeChampion}
+            >
+              2. Finalize Champion
             </Button>
             <Button
               variant="primary"
               size="sm"
-              disabled={!championModelId}
+              disabled={!championFinalized || holdoutStatus === 'evaluating'}
               onClick={runFinalTestEvaluation}
             >
-              <Lock className="w-3.5 h-3.5" /> Evaluate Locked Test Set
+              <Lock className="w-3.5 h-3.5" /> {holdoutConsumed ? 'View Consumed Holdout Result' : '3. Evaluate Locked Holdout'}
             </Button>
           </div>
         </div>
 
+        {holdoutStatus === 'failed' && holdoutError && (
+          <InfoBanner tone="red">
+            <strong>Holdout Evaluation Failed:</strong> {holdoutError}
+          </InfoBanner>
+        )}
+
         {finalTestEvaluated && finalTestMetrics && (
           <InfoBanner tone="green">
-            <strong>Locked Holdout Test Results (One-time Demo Gate):</strong> R² = <strong>{finalTestMetrics.r2.toFixed(3)}</strong> · RMSE = <strong>{finalTestMetrics.rmse.toFixed(2)}</strong> · MAE = <strong>{finalTestMetrics.mae.toFixed(2)}</strong> — {finalTestMetrics.note}
+            <strong>Final Holdout Results{finalTestMetrics.idempotent_replay ? ' (Persisted Replay)' : ''}:</strong>{' '}
+            R² = <strong>{finalTestMetrics.r2.toFixed(3)}</strong> · RMSE = <strong>{finalTestMetrics.rmse.toFixed(2)}</strong> · MAE = <strong>{finalTestMetrics.mae.toFixed(2)}</strong>
+            {holdoutFingerprint && <> · SHA-256 <code>{holdoutFingerprint.slice(0, 12)}</code></>}
+            {finalTestMetrics.mlflow_logged === false && <> · <em>MLflow offline (persisted in DB only)</em></>}
+            {finalTestMetrics.mlflow_logged === true && <> · <em>Logged to MLflow holdout_* namespace</em></>}
+            {' — '}{finalTestMetrics.note}
           </InfoBanner>
         )}
       </Card>

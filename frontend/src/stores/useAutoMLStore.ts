@@ -165,8 +165,22 @@ export interface AutoMLStore {
   biasVarianceIterations: number;
   decisionThreshold: number;
   championModelId: string | null;
+  championFinalized: boolean;
+  holdoutStatus: 'locked' | 'evaluating' | 'completed' | 'failed';
+  holdoutError: string;
+  holdoutFingerprint: string;
+  holdoutConsumed: boolean;
   finalTestEvaluated: boolean;
-  finalTestMetrics: { r2: number; rmse: number; mae: number; n_rows?: number; note: string } | null;
+  finalTestMetrics: {
+    r2: number;
+    rmse: number;
+    mae: number;
+    n_rows?: number;
+    note: string;
+    holdout_fingerprint?: string;
+    mlflow_logged?: boolean;
+    idempotent_replay?: boolean;
+  } | null;
 
   recommendations: AIRecommendation[];
   mcpTraces: McpToolTrace[];
@@ -259,6 +273,8 @@ export interface AutoMLStore {
   setBiasVarianceIterations: (n: number) => void;
   setDecisionThreshold: (t: number) => void;
   nominateChampion: (id: string) => Promise<void>;
+  finalizeChampion: () => Promise<void>;
+  refreshChampionState: (jobId?: string) => Promise<void>;
   rejectCandidate: (id: string) => void;
   runFinalTestEvaluation: () => Promise<void>;
 }
@@ -412,6 +428,11 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   biasVarianceIterations: 8,
   decisionThreshold: 0.5,
   championModelId: null,
+  championFinalized: false,
+  holdoutStatus: 'locked',
+  holdoutError: '',
+  holdoutFingerprint: '',
+  holdoutConsumed: false,
   finalTestEvaluated: false,
   finalTestMetrics: null,
 
@@ -512,6 +533,9 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         trainingRunComplete: completed,
         workflowStatus: completed ? 'Evaluated' : 'Draft',
       }));
+      if (latest?.id) {
+        await get().refreshChampionState(latest.id);
+      }
     } catch (err) {
       set({ apiError: err instanceof Error ? err.message : String(err) });
     }
@@ -789,6 +813,11 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       leaderboardModels: [],
       selectedModelId: '',
       championModelId: null,
+      championFinalized: false,
+      holdoutStatus: 'locked',
+      holdoutError: '',
+      holdoutFingerprint: '',
+      holdoutConsumed: false,
       finalTestEvaluated: false,
       finalTestMetrics: null,
       workflowStatus: 'Configuring',
@@ -1015,6 +1044,35 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   setBiasVarianceIterations: (biasVarianceIterations) => set({ biasVarianceIterations }),
   setDecisionThreshold: (decisionThreshold) => set({ decisionThreshold }),
 
+  refreshChampionState: async (jobId) => {
+    const s = get();
+    const targetJobId = jobId || s.experimentRuns[0]?.id;
+    if (!targetJobId) return;
+    try {
+      const st = await api.getChampionState(targetJobId);
+      const matched = st.champion
+        ? s.leaderboardModels.find((m) => m.runId === st.champion?.model_run_id)
+        : undefined;
+      set({
+        championModelId: matched?.id ?? null,
+        championFinalized: st.finalized,
+        holdoutStatus: st.holdout_status,
+        holdoutError: st.holdout_error || '',
+        holdoutFingerprint: st.holdout_fingerprint || '',
+        holdoutConsumed: st.holdout_consumed,
+        finalTestEvaluated: st.holdout_evaluated,
+        finalTestMetrics: st.holdout_metrics,
+        leaderboardModels: s.leaderboardModels.map((m) => ({
+          ...m,
+          isChampion: matched ? m.id === matched.id : false,
+          approvalStatus: matched && m.id === matched.id ? 'Champion' : m.approvalStatus === 'Champion' ? 'Candidate' : m.approvalStatus,
+        })),
+      });
+    } catch {
+      // keep honest current state if backend unavailable
+    }
+  },
+
   nominateChampion: async (id) => {
     const s = get();
     const model = s.leaderboardModels.find((m) => m.id === id);
@@ -1029,12 +1087,38 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       });
       set({
         championModelId: id,
+        championFinalized: false,
+        holdoutStatus: 'locked',
+        holdoutError: '',
+        apiError: null,
         workflowStatus: 'Champion Selected',
         leaderboardModels: s.leaderboardModels.map((m) => ({
           ...m,
           isChampion: m.id === id,
           approvalStatus: m.id === id ? 'Champion' : m.approvalStatus === 'Champion' ? 'Candidate' : m.approvalStatus,
         })),
+      });
+    } catch (err) {
+      set({ apiError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  finalizeChampion: async () => {
+    const s = get();
+    const model = s.leaderboardModels.find((m) => m.id === s.championModelId);
+    const job = s.experimentRuns[0];
+    if (!model || !job) return;
+    try {
+      const res = await api.finalizeChampion({
+        training_job_id: job.id,
+        model_run_id: model.runId,
+      });
+      set({
+        championFinalized: res.finalized,
+        holdoutStatus: res.holdout_status,
+        holdoutConsumed: res.holdout_consumed,
+        holdoutError: '',
+        apiError: null,
       });
     } catch (err) {
       set({ apiError: err instanceof Error ? err.message : String(err) });
@@ -1048,14 +1132,24 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
 
   runFinalTestEvaluation: async () => {
     const s = get();
-    const model = s.leaderboardModels.find((m) => m.id === (s.championModelId || s.selectedModelId));
+    const model = s.leaderboardModels.find((m) => m.id === s.championModelId);
     const job = s.experimentRuns[0];
     if (!model || !job) return;
+    set({ holdoutStatus: 'evaluating', holdoutError: '', apiError: null });
     try {
       const res = await api.evaluateHoldout(job.id, model.runId);
-      set({ finalTestEvaluated: true, finalTestMetrics: res, apiError: null });
+      set({
+        finalTestEvaluated: true,
+        holdoutConsumed: true,
+        holdoutStatus: 'completed',
+        holdoutFingerprint: res.holdout_fingerprint || '',
+        holdoutError: '',
+        finalTestMetrics: res,
+        apiError: null,
+      });
     } catch (err) {
-      set({ apiError: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      set({ holdoutStatus: 'failed', holdoutError: msg, apiError: msg });
     }
   },
 }));

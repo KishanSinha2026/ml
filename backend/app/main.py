@@ -252,6 +252,14 @@ def _ensure_schema_columns() -> None:
             ("last_status", "VARCHAR(32) DEFAULT 'never_run'"),
             ("last_error", "TEXT DEFAULT ''"),
         ],
+        "champion_selections": [
+            ("finalized", "INTEGER DEFAULT 0"),
+            ("finalized_at", "TIMESTAMP"),
+            ("holdout_status", "VARCHAR(32) DEFAULT 'locked'"),
+            ("holdout_error", "TEXT DEFAULT ''"),
+            ("holdout_fingerprint", "VARCHAR(64) DEFAULT ''"),
+            ("holdout_evaluated_at", "TIMESTAMP"),
+        ],
     }
     with engine.begin() as conn:
         if conn.dialect.name == "postgresql":
@@ -261,33 +269,44 @@ def _ensure_schema_columns() -> None:
         conn.execute(text("CREATE TABLE IF NOT EXISTS automl_schema_versions "
                           "(revision VARCHAR(64) PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"))
         revision = "001_mlflow_runtime_lineage"
-        if conn.execute(text("SELECT revision FROM automl_schema_versions WHERE revision=:rev"),
-                        {"rev": revision}).first():
-            return
+        rev_002 = "002_phase2_champion_lifecycle"
+        applied = {
+            r[0] for r in conn.execute(text("SELECT revision FROM automl_schema_versions")).fetchall()
+        }
         insp = inspect(conn)
         existing_tables = set(insp.get_table_names())
-        for tbl, cols in additions.items():
-            if tbl not in existing_tables:
-                continue
-            present = {c["name"] for c in insp.get_columns(tbl)}
-            for cname, ctype in cols:
-                if cname not in present:
-                    conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {cname} {ctype}"))
+        if revision not in applied:
+            for tbl, cols in additions.items():
+                if tbl not in existing_tables:
+                    continue
+                present = {c["name"] for c in insp.get_columns(tbl)}
+                for cname, ctype in cols:
+                    if cname not in present:
+                        conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {cname} {ctype}"))
 
-        # Classification has no regression metrics. Preserve old rows and indexes.
-        from alembic.migration import MigrationContext
-        from alembic.operations import Operations
-        operations = Operations(MigrationContext.configure(conn))
-        for table, prefix in (("training_jobs", "best_"), ("registered_model_references", "")):
-            fields = {prefix + metric for metric in ("r2", "rmse", "mae")}
-            required = [col for col in inspect(conn).get_columns(table)
-                        if col["name"] in fields and not col["nullable"]]
-            if required:
-                with operations.batch_alter_table(table) as batch:
-                    for col in required:
-                        batch.alter_column(col["name"], existing_type=col["type"], nullable=True)
-        conn.execute(text("INSERT INTO automl_schema_versions (revision, applied_at) VALUES (:rev, :at)"),
-                     {"rev": revision, "at": datetime.utcnow()})
+            # Classification has no regression metrics. Preserve old rows and indexes.
+            from alembic.migration import MigrationContext
+            from alembic.operations import Operations
+            operations = Operations(MigrationContext.configure(conn))
+            for table, prefix in (("training_jobs", "best_"), ("registered_model_references", "")):
+                fields = {prefix + metric for metric in ("r2", "rmse", "mae")}
+                required = [col for col in inspect(conn).get_columns(table)
+                            if col["name"] in fields and not col["nullable"]]
+                if required:
+                    with operations.batch_alter_table(table) as batch:
+                        for col in required:
+                            batch.alter_column(col["name"], existing_type=col["type"], nullable=True)
+            conn.execute(text("INSERT INTO automl_schema_versions (revision, applied_at) VALUES (:rev, :at)"),
+                         {"rev": revision, "at": datetime.utcnow()})
+
+        if rev_002 not in applied:
+            if "champion_selections" in existing_tables:
+                present = {c["name"] for c in insp.get_columns("champion_selections")}
+                for cname, ctype in additions["champion_selections"]:
+                    if cname not in present:
+                        conn.execute(text(f"ALTER TABLE champion_selections ADD COLUMN {cname} {ctype}"))
+            conn.execute(text("INSERT INTO automl_schema_versions (revision, applied_at) VALUES (:rev, :at)"),
+                         {"rev": rev_002, "at": datetime.utcnow()})
 
 
 def _create_immutable_snapshot(
@@ -500,6 +519,11 @@ class ChampionSelectRequest(BaseModel):
     model_run_id: str
     model_name: str
     priority: str = "balanced"
+
+
+class ChampionFinalizeRequest(BaseModel):
+    training_job_id: str
+    model_run_id: str
 
 
 class RegisterModelRequest(BaseModel):
@@ -1371,30 +1395,303 @@ def list_experiments(table_name: str = "", db: Session = Depends(get_db)):
     return {"runs": out}
 
 
+_HOLDOUT_LOCKS: dict[str, threading.Lock] = {}
+_HOLDOUT_LOCKS_GUARD = threading.Lock()
+
+
+def _get_holdout_lock(training_job_id: str) -> threading.Lock:
+    with _HOLDOUT_LOCKS_GUARD:
+        lock = _HOLDOUT_LOCKS.get(training_job_id)
+        if lock is None:
+            lock = threading.Lock()
+            _HOLDOUT_LOCKS[training_job_id] = lock
+        return lock
+
+
+def _find_job_candidate(job: TrainingRunRecord, model_run_id: str) -> dict[str, Any] | None:
+    payload = json.loads(job.payload_json or "{}")
+    return next((x for x in payload.get("models", []) if x.get("runId") == model_run_id), None)
+
+
+def _champion_state_payload(row: ChampionSelection | None) -> dict[str, Any]:
+    if not row:
+        return {
+            "champion": None,
+            "finalized": False,
+            "holdout_status": "locked",
+            "holdout_evaluated": False,
+            "holdout_consumed": False,
+            "holdout_error": "",
+            "holdout_fingerprint": "",
+            "holdout_evaluated_at": None,
+            "holdout_metrics": None,
+        }
+    metrics = None
+    if row.holdout_evaluated and row.holdout_metrics_json:
+        try:
+            parsed = json.loads(row.holdout_metrics_json)
+            if parsed:
+                metrics = parsed
+        except Exception:
+            metrics = None
+    return {
+        "champion": {
+            "id": row.id,
+            "training_job_id": row.training_job_id,
+            "model_run_id": row.model_run_id,
+            "model_name": row.model_name,
+            "priority": row.priority,
+            "status": row.status,
+            "approved_by": row.approved_by,
+        },
+        "finalized": bool(row.finalized),
+        "finalized_at": row.finalized_at.isoformat() if row.finalized_at else None,
+        "holdout_status": row.holdout_status or ("completed" if row.holdout_evaluated else "locked"),
+        "holdout_evaluated": bool(row.holdout_evaluated),
+        "holdout_consumed": bool(row.holdout_evaluated),
+        "holdout_error": row.holdout_error or "",
+        "holdout_fingerprint": row.holdout_fingerprint or "",
+        "holdout_evaluated_at": row.holdout_evaluated_at.isoformat() if row.holdout_evaluated_at else None,
+        "holdout_metrics": metrics,
+    }
+
+
+def _log_holdout_metrics_to_mlflow(
+    run_id: str,
+    metrics: dict[str, Any],
+    holdout_fingerprint: str,
+    snapshot_id: str,
+) -> bool:
+    """Logs final holdout results under a separate holdout_* namespace without overwriting validation metrics."""
+    if not settings.mlflow_tracking_uri or not run_id:
+        return False
+    try:
+        client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
+        # Validate run exists before writing
+        client.get_run(run_id)
+        for key in ("r2", "adjusted_r2", "mse", "rmse", "mae", "accuracy", "f1", "roc_auc", "pr_auc", "log_loss"):
+            val = metrics.get(key)
+            if isinstance(val, (int, float)) and not np.isnan(float(val)) and not np.isinf(float(val)):
+                client.log_metric(run_id, f"holdout_{key}", float(val))
+        if isinstance(metrics.get("n_rows"), int):
+            client.log_metric(run_id, "holdout_n_rows", float(metrics["n_rows"]))
+        client.set_tag(run_id, "holdout.evaluated", "true")
+        if holdout_fingerprint:
+            client.set_tag(run_id, "holdout.fingerprint_sha256", holdout_fingerprint)
+        if snapshot_id:
+            client.set_tag(run_id, "holdout.dataset_snapshot_id", snapshot_id)
+        client.set_tag(run_id, "holdout.evaluated_at", datetime.utcnow().isoformat())
+        return True
+    except Exception:
+        return False
+
+
+@app.get(f"{settings.api_prefix}/automl/champion/{{training_job_id}}")
+def get_champion_state(training_job_id: str, db: Session = Depends(get_db)):
+    job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == training_job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Training job not found.")
+    champ = (
+        db.query(ChampionSelection)
+        .filter(ChampionSelection.training_job_id == training_job_id)
+        .order_by(ChampionSelection.created_at.desc())
+        .first()
+    )
+    return _champion_state_payload(champ)
+
+
 @app.post(f"{settings.api_prefix}/automl/champion/select")
 def select_champion(req: ChampionSelectRequest, db: Session = Depends(get_db)):
     job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Training job not found.")
-    cid = f"chp_{uuid.uuid4().hex[:8]}"
-    db.add(ChampionSelection(id=cid, training_job_id=req.training_job_id, model_run_id=req.model_run_id, model_name=req.model_name, priority=req.priority, approved_by="workspace_operator", status="Champion"))
+    if str(job.status or "").lower() != "completed":
+        raise HTTPException(status_code=409, detail=f"Cannot select champion while training job status is '{job.status}'.")
+    cand = _find_job_candidate(job, req.model_run_id)
+    if not cand:
+        raise HTTPException(status_code=400, detail=f"Candidate model_run_id '{req.model_run_id}' does not belong to training job '{req.training_job_id}'.")
+    artifact_path = cand.get("artifactPath", "")
+    if not artifact_path or not Path(artifact_path).exists():
+        raise HTTPException(status_code=400, detail="Persisted model artifact not found for the selected candidate.")
+
+    existing = (
+        db.query(ChampionSelection)
+        .filter(ChampionSelection.training_job_id == req.training_job_id)
+        .order_by(ChampionSelection.created_at.desc())
+        .first()
+    )
+    if existing:
+        if existing.holdout_evaluated:
+            raise HTTPException(
+                status_code=409,
+                detail="Final holdout has already been consumed for this training job. Retrain with an independently reserved evaluation dataset to select a new champion.",
+            )
+        if existing.finalized:
+            raise HTTPException(
+                status_code=409,
+                detail="Champion is already finalized for this training job and cannot be changed.",
+            )
+        existing.model_run_id = req.model_run_id
+        existing.model_name = req.model_name or cand.get("name", req.model_run_id)
+        existing.priority = req.priority
+        existing.status = "Champion"
+        cid = existing.id
+    else:
+        cid = f"chp_{uuid.uuid4().hex[:8]}"
+        db.add(ChampionSelection(
+            id=cid,
+            training_job_id=req.training_job_id,
+            model_run_id=req.model_run_id,
+            model_name=req.model_name or cand.get("name", req.model_run_id),
+            priority=req.priority,
+            approved_by="workspace_operator",
+            status="Champion",
+            finalized=0,
+            holdout_status="locked",
+            holdout_evaluated=0,
+        ))
     _audit(db, "champion_selected", "champion", cid, f"{req.model_name} ({req.model_run_id})")
     db.commit()
-    return {"id": cid, "status": "Champion", "model_name": req.model_name, "model_run_id": req.model_run_id}
+    return {
+        "id": cid,
+        "status": "Champion",
+        "model_name": req.model_name or cand.get("name", req.model_run_id),
+        "model_run_id": req.model_run_id,
+        "finalized": False,
+        "holdout_status": "locked",
+    }
+
+
+@app.post(f"{settings.api_prefix}/automl/champion/finalize")
+def finalize_champion(req: ChampionFinalizeRequest, db: Session = Depends(get_db)):
+    with _get_holdout_lock(req.training_job_id):
+        db.expire_all()
+        job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
+        if not job:
+            raise HTTPException(status_code=404, detail="Training job not found.")
+        if str(job.status or "").lower() != "completed":
+            raise HTTPException(status_code=409, detail=f"Cannot finalize champion while training job status is '{job.status}'.")
+        cand = _find_job_candidate(job, req.model_run_id)
+        if not cand:
+            raise HTTPException(status_code=400, detail=f"Candidate model_run_id '{req.model_run_id}' does not belong to training job '{req.training_job_id}'.")
+        artifact_path = cand.get("artifactPath", "")
+        if not artifact_path or not Path(artifact_path).exists():
+            raise HTTPException(status_code=400, detail="Persisted model artifact not found for the selected candidate.")
+
+        champ = (
+            db.query(ChampionSelection)
+            .filter(ChampionSelection.training_job_id == req.training_job_id)
+            .order_by(ChampionSelection.created_at.desc())
+            .first()
+        )
+        if not champ:
+            raise HTTPException(status_code=409, detail="Select a champion candidate before finalizing.")
+        if champ.model_run_id != req.model_run_id:
+            raise HTTPException(status_code=409, detail="Only the currently selected champion candidate can be finalized.")
+        if champ.finalized:
+            return {**_champion_state_payload(champ), "idempotent_replay": True}
+
+        champ.finalized = 1
+        champ.finalized_at = datetime.utcnow()
+        champ.status = "Finalized"
+        if not champ.holdout_evaluated:
+            champ.holdout_status = "locked"
+        _audit(db, "champion_finalized", "champion", champ.id, f"{champ.model_name} ({champ.model_run_id})")
+        db.commit()
+        db.refresh(champ)
+        return {**_champion_state_payload(champ), "idempotent_replay": False}
 
 
 @app.post(f"{settings.api_prefix}/automl/champion/evaluate-holdout")
 def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Session = Depends(get_db)):
-    job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == training_job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Training job not found.")
-    m = next((x for x in json.loads(job.payload_json).get("models", []) if x.get("runId") == model_run_id), None)
-    if not m or not m.get("artifactPath"):
-        raise HTTPException(status_code=400, detail="Persisted model artifact not found.")
-    res = evaluate_artifact_on_holdout(m["artifactPath"])
-    _audit(db, "holdout_evaluated", "model_run", model_run_id, f"R²={res['r2']}, RMSE={res['rmse']}, n={res['n_rows']}")
-    db.commit()
-    return res
+    with _get_holdout_lock(training_job_id):
+        db.expire_all()
+        job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == training_job_id).first()
+        if not job:
+            raise HTTPException(status_code=404, detail="Training job not found.")
+
+        champ = (
+            db.query(ChampionSelection)
+            .filter(ChampionSelection.training_job_id == training_job_id)
+            .order_by(ChampionSelection.created_at.desc())
+            .first()
+        )
+        if not champ or champ.model_run_id != model_run_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the selected champion model may evaluate the locked holdout split.",
+            )
+        if not champ.finalized:
+            raise HTTPException(
+                status_code=409,
+                detail="Champion must be finalized before evaluating the locked holdout split.",
+            )
+        if champ.holdout_evaluated and champ.holdout_status == "completed":
+            persisted = json.loads(champ.holdout_metrics_json or "{}")
+            return {
+                **persisted,
+                "holdout_status": "completed",
+                "holdout_consumed": True,
+                "holdout_fingerprint": champ.holdout_fingerprint or "",
+                "holdout_evaluated_at": champ.holdout_evaluated_at.isoformat() if champ.holdout_evaluated_at else None,
+                "idempotent_replay": True,
+            }
+
+        m = _find_job_candidate(job, model_run_id)
+        if not m or not m.get("artifactPath"):
+            champ.holdout_status = "failed"
+            champ.holdout_error = "Persisted model artifact not found."
+            db.commit()
+            raise HTTPException(status_code=400, detail="Persisted model artifact not found.")
+
+        champ.holdout_status = "evaluating"
+        champ.holdout_error = ""
+        db.commit()
+
+        try:
+            eval_path = Path(m["artifactPath"]).parent / "eval" / "holdout.pkl"
+            holdout_fp = compute_file_sha256(eval_path) if eval_path.exists() else compute_file_sha256(Path(m["artifactPath"]))
+            res = evaluate_artifact_on_holdout(m["artifactPath"])
+            now = datetime.utcnow()
+            mlflow_logged = _log_holdout_metrics_to_mlflow(
+                run_id=model_run_id,
+                metrics=res,
+                holdout_fingerprint=holdout_fp,
+                snapshot_id=job.dataset_snapshot_id or "",
+            )
+            res_payload = {
+                **res,
+                "holdout_fingerprint": holdout_fp,
+                "holdout_evaluated_at": now.isoformat(),
+                "dataset_snapshot_id": job.dataset_snapshot_id or "",
+                "mlflow_logged": mlflow_logged,
+                "idempotent_replay": False,
+            }
+            champ.holdout_evaluated = 1
+            champ.holdout_status = "completed"
+            champ.holdout_error = ""
+            champ.holdout_fingerprint = holdout_fp
+            champ.holdout_evaluated_at = now
+            champ.holdout_metrics_json = json.dumps(res_payload)
+            champ.holdout_r2 = res.get("r2")
+            champ.holdout_rmse = res.get("rmse")
+            champ.holdout_mae = res.get("mae")
+            champ.holdout_n = res.get("n_rows")
+            _audit(
+                db,
+                "holdout_evaluated",
+                "model_run",
+                model_run_id,
+                f"R²={res.get('r2')}, RMSE={res.get('rmse')}, n={res.get('n_rows')}, fp={holdout_fp[:12]}",
+            )
+            db.commit()
+            return {**res_payload, "holdout_status": "completed", "holdout_consumed": True}
+        except Exception as exc:
+            champ.holdout_status = "failed"
+            champ.holdout_error = str(exc)
+            _audit(db, "holdout_evaluation_failed", "model_run", model_run_id, str(exc)[:240])
+            db.commit()
+            raise HTTPException(status_code=400, detail=f"Holdout evaluation failed: {exc}")
 
 
 @app.get(f"{settings.api_prefix}/models")
