@@ -40,6 +40,23 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+export interface BackendCapabilities {
+  libraries: Record<string, { available: boolean; version: string | null; error: string }>;
+  categories: Record<string, { available: boolean; serving_supported: boolean; optuna_supported?: boolean; optimization_metrics?: string[]; reason: string }>;
+  algorithms: Array<{
+    id: string;
+    name: string;
+    problem_types: string[];
+    available: boolean;
+    unavailability_reason: string;
+    supports_incremental_training: boolean;
+    supports_model_serving: boolean;
+    supported_validation_strategies: string[];
+  }>;
+  serving_scope: string;
+  unsupported_controls: string[];
+}
+
 export interface BackendHealth {
   status: string;
   database_url: string;
@@ -272,23 +289,7 @@ export const api = {
     apiFetch<{ job_id: string; status: string }>(`/automl/train/${jobId}/cancel`, { method: 'POST' }),
   retryTraining: (jobId: string) =>
     apiFetch<{ job_id: string; status: string; snapshot_id: string }>(`/automl/train/${jobId}/retry`, { method: 'POST' }),
-  getCapabilities: () =>
-    apiFetch<{
-      libraries: Record<string, { available: boolean; version: string | null; error: string }>;
-      categories: Record<string, { available: boolean; serving_supported: boolean; reason: string }>;
-      algorithms: Array<{
-        id: string;
-        name: string;
-        problem_types: string[];
-        available: boolean;
-        unavailability_reason: string;
-        supports_incremental_training: boolean;
-        supports_model_serving: boolean;
-        supported_validation_strategies: string[];
-      }>;
-      serving_scope: string;
-      unsupported_controls: string[];
-    }>('/capabilities'),
+  getCapabilities: () => apiFetch<BackendCapabilities>('/capabilities'),
 
   // Experiments & Champion
   listExperiments: () =>
@@ -327,6 +328,7 @@ export const api = {
         itemColumn?: string;
         holdoutStatus?: string;
         models: Array<ModelCandidateResult | ClassificationCandidate | Record<string, unknown>>;
+        rawPayload?: Record<string, unknown>;
       }>;
     }>('/experiments'),
   getChampionState: (trainingJobId: string) =>

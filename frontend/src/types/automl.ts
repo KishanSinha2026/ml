@@ -172,6 +172,21 @@ export interface DatasetRow {
   [key: string]: string | number | boolean | null;
 }
 
+export type OptimizationMetricId =
+  | 'r2'
+  | 'rmse'
+  | 'mae'
+  | 'neg_mse'
+  | 'f1_weighted'
+  | 'cv_f1_mean'
+  | 'silhouette'
+  | 'f1'
+  | 'pr_auc'
+  | 'unsupervised_score_margin'
+  | 'smape'
+  | 'ndcg_at_k'
+  | 'recall_at_k';
+
 export type AlgorithmId =
   | 'linear_regression'
   | 'ridge'
@@ -180,6 +195,7 @@ export type AlgorithmId =
   | 'decision_tree'
   | 'random_forest'
   | 'gradient_boosting'
+  | 'sgd_regressor'
   | 'xgboost'
   | 'lightgbm'
   | 'catboost'
@@ -188,10 +204,15 @@ export type AlgorithmId =
   | 'knn'
   | 'naive_bayes'
   | 'kmeans'
+  | 'minibatch_kmeans'
   | 'dbscan'
   | 'agglomerative'
   | 'gmm'
   | 'birch'
+  | 'naive_last'
+  | 'ridge_lag'
+  | 'random_forest_lag'
+  | 'gradient_boosting_lag'
   | 'arima'
   | 'sarima'
   | 'exp_smoothing'
@@ -203,6 +224,9 @@ export type AlgorithmId =
   | 'lof'
   | 'one_class_svm'
   | 'stat_anomaly'
+  | 'popularity_baseline'
+  | 'item_knn_cosine'
+  | 'svd_matrix_factorization'
   | 'user_knn'
   | 'item_knn'
   | 'collab_filter'

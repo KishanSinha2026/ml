@@ -494,9 +494,12 @@ def on_startup():
                 and dep.serving_pid
                 and dep.model_uri
             ):
-                # Reattach ONLY when process identity, command line, exact model_uri, and /ping are verified.
+                # Reattach ONLY when process identity, creation time, exact model_uri, port ownership, and /ping are verified.
+                hist = json.loads(getattr(dep, "deployment_history_json", "[]") or "[]")
+                expected_ct = hist[-1].get("pid_created_at") if hist else None
                 reattached = serving_manager.reattach_server(
-                    dep.id, dep.model_uri, int(dep.serving_port), int(dep.serving_pid)
+                    dep.id, dep.model_uri, int(dep.serving_port), int(dep.serving_pid),
+                    expected_create_time=float(expected_ct) if expected_ct is not None else None,
                 )
                 if reattached:
                     dep.last_health_check_at = datetime.utcnow()
@@ -515,6 +518,19 @@ def on_startup():
         for j in db.query(TrainingRunRecord).filter(TrainingRunRecord.status.in_(("queued", "running"))).all():
             j.status = "interrupted"
             j.status_reason = "Backend restarted before training finished. Use POST /automl/train/{job_id}/retry to re-run from the saved snapshot and configuration."
+        # Recover interrupted holdout evaluation states safely (never release consumed observations)
+        for ch_stuck in db.query(ChampionSelection).filter(
+            ChampionSelection.holdout_status == "evaluating",
+            ChampionSelection.holdout_evaluated == 0,
+        ).all():
+            ch_stuck.holdout_status = "failed"
+            ch_stuck.holdout_error = "Holdout evaluation was interrupted by backend restart before completion."
+        for hr_stuck in db.query(HoldoutReservation).filter(
+            HoldoutReservation.status == "evaluating",
+            HoldoutReservation.consumed == 0,
+        ).all():
+            hr_stuck.status = "failed"
+            hr_stuck.error_message = "Holdout reservation interrupted by backend restart before evaluation completed."
         db.commit()
 
 
@@ -1065,7 +1081,27 @@ def preview_dataset(conn_id: str, table: str, schema: str = "main", limit: int =
 @app.post(f"{settings.api_prefix}/datasets/snapshots")
 def create_snapshot(req: DatasetSnapshotRequest, db: Session = Depends(get_db)):
     try:
-        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name, req.selected_columns or None, req.row_filter_sql or None, req.custom_sql or None, req.sample_size or None)
+        strategy = str(req.sampling_strategy or "none").lower()
+        sample_size = int(req.sample_size or 0)
+        if strategy not in ("none", "head", "random", "stratified"):
+            raise ValueError(f"Unsupported sampling_strategy '{req.sampling_strategy}'. Choose one of: none, head, random, stratified.")
+        sql_limit = sample_size if (strategy == "head" and sample_size > 0) else None
+        df = _load_df_from_connection(
+            db, req.connection_id, req.schema_name, req.table_name,
+            req.selected_columns or None, req.row_filter_sql or None, req.custom_sql or None, sql_limit,
+        )
+        if strategy != "none" and sample_size > 0:
+            df = _apply_sampling(
+                df, strategy, sample_size,
+                seed=int(getattr(req, "random_seed", 42) or 42),
+                target_col=str(getattr(req, "target_column", "") or ""),
+            )
+        elif strategy == "none" and sample_size > 0:
+            df = _apply_sampling(
+                df, "head", sample_size,
+                seed=int(getattr(req, "random_seed", 42) or 42),
+                target_col=str(getattr(req, "target_column", "") or ""),
+            )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     ver = f"v1.{db.query(DatasetSnapshot).filter(DatasetSnapshot.name == req.name).count()}"
@@ -1077,7 +1113,8 @@ def create_snapshot(req: DatasetSnapshotRequest, db: Session = Depends(get_db)):
             schema_name=req.schema_name, table_name=req.table_name, version=ver, row_count=len(df),
             column_count=len(df.columns), selected_columns_json=json.dumps(list(df.columns)),
             joins_json=json.dumps(req.joins), row_filter_sql=req.row_filter_sql, custom_sql=req.custom_sql,
-            sampling_strategy=req.sampling_strategy, sample_size=req.sample_size or len(df),
+            sampling_strategy=strategy if sample_size > 0 else "none",
+            sample_size=sample_size if sample_size > 0 else len(df),
             fingerprint_sha256=snap_sha256,
         )
     )
@@ -1279,6 +1316,10 @@ def resolve_training_dataset(db: Session, req: Any) -> tuple[pd.DataFrame, str, 
     if selected_cols:
         load_cols = list(dict.fromkeys([*selected_cols, *required_cols]))
 
+    problem_type = "classification" if getattr(req, "classification", False) else str(getattr(req, "problem_type", "regression") or "regression")
+    if problem_type == "forecasting" and sampling_strategy == "random":
+        raise ValueError("Forecasting requires chronological order; random sampling is not supported. Use 'none' or 'head'.")
+
     if snap_id_req:
         df = _load_df_from_snapshot(db, snap_id_req)
         snap_rec = db.get(DatasetSnapshot, snap_id_req)
@@ -1290,6 +1331,22 @@ def resolve_training_dataset(db: Session, req: Any) -> tuple[pd.DataFrame, str, 
                 raise ValueError("Snapshot does not belong to the selected data source (connection/schema/table mismatch).")
             if snap_rec.schema_name not in ("", "main", schema_name):
                 raise ValueError("Snapshot schema does not match the selected schema.")
+        # Validate snapshot configuration against requested SQL, filter, columns, and sampling
+        if (snap_rec.row_filter_sql or "").strip() != row_filter_sql.strip():
+            raise ValueError("Snapshot row_filter_sql does not match the requested filter. Recreate the snapshot.")
+        if (snap_rec.custom_sql or "").strip() != custom_sql.strip():
+            raise ValueError("Snapshot custom_sql does not match the requested query. Recreate the snapshot.")
+        snap_strat = str(snap_rec.sampling_strategy or "none").lower()
+        req_strat = sampling_strategy.lower()
+        if snap_strat != req_strat:
+            raise ValueError(f"Snapshot sampling_strategy ('{snap_strat}') does not match requested '{req_strat}'. Recreate the snapshot.")
+        if req_strat != "none" and sample_size > 0 and int(snap_rec.sample_size or 0) != sample_size:
+            raise ValueError(f"Snapshot sample_size ({snap_rec.sample_size}) does not match requested {sample_size}. Recreate the snapshot.")
+        if selected_cols:
+            snap_cols = set(json.loads(snap_rec.selected_columns_json or "[]")) or set(df.columns)
+            missing_from_snap = [c for c in [*selected_cols, *required_cols] if c and c not in snap_cols]
+            if missing_from_snap:
+                raise ValueError(f"Snapshot is incompatible with requested columns (missing: {sorted(set(missing_from_snap))}). Recreate the snapshot.")
         snap_id = snap_id_req
         snap_sha = snap_rec.fingerprint_sha256
     else:
@@ -1889,6 +1946,7 @@ def list_experiments(table_name: str = "", db: Session = Depends(get_db)):
             "preprocessingSummary": p.get("preprocessing_summary"),
             "optunaEnabled": p.get("optuna_enabled", False),
             "optunaTrialsTotal": p.get("optuna_trials_total", 0),
+            "rawPayload": p,
         })
     return {"runs": out}
 
@@ -1974,15 +2032,21 @@ def _log_holdout_metrics_to_mlflow(
     """Logs final holdout results under a separate holdout_* namespace without overwriting validation metrics."""
     if not settings.mlflow_tracking_uri or not run_id:
         return False, "MLflow tracking URI or run_id unavailable."
+    if not isinstance(metrics, dict):
+        return False, "Invalid holdout metrics payload."
     try:
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
         client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
         client.get_run(run_id)
+        logged_count = 0
         for key, value in metrics.items():
             if key not in _ALLOWED_HOLDOUT_METRIC_KEYS:
                 continue
             if isinstance(value, (int, float)) and not isinstance(value, bool) and np.isfinite(float(value)):
                 client.log_metric(run_id, f"holdout_{key}", float(value))
+                logged_count += 1
+        if logged_count == 0:
+            return False, "No finite allowed holdout metrics were available to log to MLflow."
         client.set_tag(run_id, "holdout.evaluated", "true")
         if holdout_fingerprint:
             client.set_tag(run_id, "holdout.fingerprint_sha256", holdout_fingerprint)
@@ -2285,7 +2349,14 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
             if obs_keys:
                 for ok_key in dict.fromkeys(obs_keys):
                     existing_obs = db.get(HoldoutObservation, ok_key)
-                    if existing_obs is None:
+                    if existing_obs is not None:
+                        if existing_obs.training_job_id != training_job_id:
+                            db.rollback()
+                            raise HTTPException(
+                                status_code=409,
+                                detail=f"Holdout observation already reserved by job '{existing_obs.training_job_id}'.",
+                            )
+                    else:
                         db.add(HoldoutObservation(
                             observation_key=ok_key,
                             dataset_source_key=source_key,
@@ -2297,39 +2368,32 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
                     db.commit()
                 except IntegrityError as ie:
                     db.rollback()
-                    raise ValueError("Concurrent observation-level holdout reservation conflict.") from ie
+                    raise HTTPException(status_code=409, detail="Holdout observation already reserved.") from ie
 
             res = evaluate_artifact_on_holdout(m["artifactPath"])
             now = datetime.utcnow()
-            mlflow_logged, mlflow_err = _log_holdout_metrics_to_mlflow(
-                run_id=model_run_id,
-                metrics=res,
-                holdout_fingerprint=holdout_fp,
-                snapshot_id=job.dataset_snapshot_id or "",
-            )
-            holdout_status = "completed" if mlflow_logged else "completed_pending_mlflow_sync"
+            # 1. Persist completed evaluation results and consumed state BEFORE attempting MLflow logging
             res_payload = {
                 **res,
                 "holdout_fingerprint": holdout_fp,
                 "reservation_id": reservation.id,
                 "holdout_evaluated_at": now.isoformat(),
                 "dataset_snapshot_id": job.dataset_snapshot_id or "",
-                "mlflow_logged": mlflow_logged,
-                "mlflow_sync_status": "synced" if mlflow_logged else "failed",
-                "mlflow_sync_error": mlflow_err,
+                "mlflow_logged": False,
+                "mlflow_sync_status": "pending",
+                "mlflow_sync_error": "",
                 "idempotent_replay": False,
             }
-            # Mark holdout permanently consumed immediately after evaluation result exists
             reservation.status = "consumed"
             reservation.consumed = 1
             reservation.evaluated_at = now
             reservation.evaluation_result_json = json.dumps(res_payload)
 
             champ.holdout_evaluated = 1
-            champ.holdout_status = holdout_status
+            champ.holdout_status = "completed_pending_mlflow_sync"
             champ.holdout_error = ""
-            champ.mlflow_sync_status = "synced" if mlflow_logged else "failed"
-            champ.mlflow_sync_error = mlflow_err
+            champ.mlflow_sync_status = "pending"
+            champ.mlflow_sync_error = ""
             champ.holdout_fingerprint = holdout_fp
             champ.holdout_evaluated_at = now
             champ.holdout_metrics_json = json.dumps(res_payload)
@@ -2338,7 +2402,6 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
             champ.holdout_mae = res.get("mae")
             champ.holdout_n = res.get("n_rows")
 
-            # Update any matching registered model evaluation metadata
             for rm_row in db.query(RegisteredModelEntry).filter_by(training_job_id=training_job_id, run_id=model_run_id).all():
                 try:
                     existing_rm_m = json.loads(rm_row.metrics_json or "{}")
@@ -2357,10 +2420,37 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
                 "holdout_evaluated",
                 "model_run",
                 model_run_id,
-                f"res={reservation.id}, n={res.get('n_rows')}, fp={holdout_fp[:12]}, mlflow_sync={champ.mlflow_sync_status}",
+                f"res={reservation.id}, n={res.get('n_rows')}, fp={holdout_fp[:12]}, mlflow_sync=pending",
+            )
+            db.commit()
+
+            # 2. Synchronize persisted evaluation metrics to MLflow (retryable without recomputing)
+            mlflow_logged, mlflow_err = _log_holdout_metrics_to_mlflow(
+                run_id=model_run_id,
+                metrics=res,
+                holdout_fingerprint=holdout_fp,
+                snapshot_id=job.dataset_snapshot_id or "",
+            )
+            holdout_status = "completed" if mlflow_logged else "completed_pending_mlflow_sync"
+            res_payload["mlflow_logged"] = mlflow_logged
+            res_payload["mlflow_sync_status"] = "synced" if mlflow_logged else "failed"
+            res_payload["mlflow_sync_error"] = mlflow_err
+            champ.holdout_status = holdout_status
+            champ.mlflow_sync_status = "synced" if mlflow_logged else "failed"
+            champ.mlflow_sync_error = mlflow_err
+            champ.holdout_metrics_json = json.dumps(res_payload)
+            reservation.evaluation_result_json = json.dumps(res_payload)
+            _audit(
+                db,
+                "holdout_mlflow_sync",
+                "model_run",
+                model_run_id,
+                f"res={reservation.id}, mlflow_sync={champ.mlflow_sync_status}" + (f", err={mlflow_err[:120]}" if mlflow_err else ""),
             )
             db.commit()
             return {**res_payload, "holdout_status": holdout_status, "holdout_consumed": True}
+        except HTTPException:
+            raise
         except Exception as exc:
             db.rollback()
             # Never release consumed observations; only reset unconsumed pre-eval reservation failures
@@ -2887,8 +2977,19 @@ def _activate_model(db, dep, rm, *, stop_previous: bool = True, update_history: 
             "model_name": rm.name,
             "model_version": rm.version,
             "activated_at": datetime.utcnow().isoformat(),
+            "pid_created_at": srv.get("pid_created_at"),
         })
-        dep.deployment_history_json = json.dumps(history[-20:])
+    elif history:
+        history[-1]["pid_created_at"] = srv.get("pid_created_at")
+    else:
+        history.append({
+            "registered_model_id": rm.id,
+            "model_name": rm.name,
+            "model_version": rm.version,
+            "activated_at": datetime.utcnow().isoformat(),
+            "pid_created_at": srv.get("pid_created_at"),
+        })
+    dep.deployment_history_json = json.dumps(history[-20:])
     dep.registered_model_id, dep.model_name, dep.model_version = rm.id, rm.name, rm.version
     dep.problem_type = rm.problem_type
     dep.model_uri = uri
@@ -3056,32 +3157,75 @@ def rollback_deployment(dep_id: str, req: RollbackDeploymentRequest, db: Session
         # Keep handle to previous running server so we only stop it AFTER full rollback transition succeeds
         with serving_manager._lock:
             old_srv = serving_manager._servers.get(dep_id)
-        prev_alias_ver = prev_rm.version.lstrip("v") if prev_rm else None
+
+        # Capture the ACTUAL live Production alias before attempting rollback (never assume previous version)
+        prev_alias_ver: str | None = None
+        if is_prod:
+            try:
+                live_aliases = get_live_model_aliases(target_rm.name, settings.mlflow_tracking_uri)
+                prev_alias_ver = live_aliases.get("Production")
+            except Exception:
+                prev_alias_ver = None
 
         target_uri = f"models:/{target_rm.name}/{target_rm.version.lstrip('v')}"
+        replacement_started = False
+        alias_changed = False
         try:
             # 1. Validate target PyFunc artifact
             serving_manager.validate_model_uri(target_uri, settings.mlflow_tracking_uri)
             # 2. Start target serving process + readiness & smoke check (without killing old server yet!)
             srv = serving_manager.start_server(dep.id, target_uri, settings.mlflow_tracking_uri, stop_previous=False)
+            replacement_started = True
             # 3. Update Production alias in MLflow to verified target version
             if is_prod:
                 mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
                 MlflowClient(tracking_uri=settings.mlflow_tracking_uri).set_registered_model_alias(
                     name=target_rm.name, alias="Production", version=target_rm.version.lstrip("v")
                 )
+                alias_changed = True
                 _, sync_err = _reconcile_model_aliases(db, target_rm.name)
                 if sync_err:
                     raise RuntimeError(sync_err)
+
+            # 4. Persist deployment metadata & history INSIDE rollback error handling!
+            history = json.loads(getattr(dep, "deployment_history_json", "[]") or "[]")
+            history.append({
+                "registered_model_id": target_rm.id,
+                "model_name": target_rm.name,
+                "model_version": target_rm.version,
+                "activated_at": datetime.utcnow().isoformat(),
+                "action": "rollback",
+                "pid_created_at": srv.get("pid_created_at"),
+            })
+            dep.previous_registered_model_id = prev_rm.id if prev_rm else ""
+            dep.deployment_history_json = json.dumps(history[-20:])
+            dep.registered_model_id = target_rm.id
+            dep.model_name = target_rm.name
+            dep.model_version = target_rm.version
+            dep.problem_type = target_rm.problem_type
+            dep.model_uri = target_uri
+            dep.input_schema_json = json.dumps(srv["columns"])
+            dep.input_schema_meta_json = json.dumps(srv.get("input_schema", []))
+            dep.input_example_json = json.dumps(srv.get("sample_payload", None))
+            dep.serving_port, dep.serving_pid, dep.serving_uri = srv["port"], srv["pid"], srv["serving_uri"]
+            dep.last_health_check_at = datetime.utcnow()
+            dep.status, dep.last_error = "Running", ""
+            _audit(db, "deployment_rolled_back", "deployment", dep_id, f"{prev_version} -> {target_rm.name}:{target_rm.version}")
+            db.commit()
         except Exception as exc:
-            # Restore previous server reference & Production alias if rollback failed
+            db.rollback()
+            # Never terminate old_srv on failed rollback! Only tear down a newly started replacement server.
+            failed_srv = None
             with serving_manager._lock:
-                failed_srv = serving_manager._servers.pop(dep_id, None)
+                if replacement_started:
+                    current_srv = serving_manager._servers.get(dep_id)
+                    if current_srv is not None and current_srv is not old_srv:
+                        failed_srv = serving_manager._servers.pop(dep_id, None)
                 if old_srv is not None:
                     serving_manager._servers[dep_id] = old_srv
-            if failed_srv is not None:
+            if failed_srv is not None and failed_srv is not old_srv:
                 serving_manager._terminate_server(failed_srv)
-            if is_prod and prev_alias_ver:
+            if is_prod and alias_changed and prev_alias_ver:
                 try:
                     MlflowClient(tracking_uri=settings.mlflow_tracking_uri).set_registered_model_alias(
                         name=target_rm.name, alias="Production", version=prev_alias_ver
@@ -3089,36 +3233,13 @@ def rollback_deployment(dep_id: str, req: RollbackDeploymentRequest, db: Session
                     _reconcile_model_aliases(db, target_rm.name)
                 except Exception:
                     pass
-            dep.last_error = f"Rollback failed and previous version preserved: {exc}"[:1000]
-            db.commit()
-            raise HTTPException(502, dep.last_error) from exc
+            dep_err = db.get(DeploymentEntry, dep_id)
+            if dep_err is not None:
+                dep_err.last_error = f"Rollback failed and previous version preserved: {exc}"[:1000]
+                db.commit()
+            raise HTTPException(502, f"Rollback failed and previous version preserved: {exc}"[:1000]) from exc
 
-        # 4. Update deployment metadata & history
-        history = json.loads(getattr(dep, "deployment_history_json", "[]") or "[]")
-        history.append({
-            "registered_model_id": target_rm.id,
-            "model_name": target_rm.name,
-            "model_version": target_rm.version,
-            "activated_at": datetime.utcnow().isoformat(),
-            "action": "rollback",
-        })
-        dep.previous_registered_model_id = prev_rm.id if prev_rm else ""
-        dep.deployment_history_json = json.dumps(history[-20:])
-        dep.registered_model_id = target_rm.id
-        dep.model_name = target_rm.name
-        dep.model_version = target_rm.version
-        dep.problem_type = target_rm.problem_type
-        dep.model_uri = target_uri
-        dep.input_schema_json = json.dumps(srv["columns"])
-        dep.input_schema_meta_json = json.dumps(srv.get("input_schema", []))
-        dep.input_example_json = json.dumps(srv.get("sample_payload", None))
-        dep.serving_port, dep.serving_pid, dep.serving_uri = srv["port"], srv["pid"], srv["serving_uri"]
-        dep.last_health_check_at = datetime.utcnow()
-        dep.status, dep.last_error = "Running", ""
-        _audit(db, "deployment_rolled_back", "deployment", dep_id, f"{prev_version} -> {target_rm.name}:{target_rm.version}")
-        db.commit()
-
-        # 5. Stop previous serving process ONLY after successful transition
+        # 5. Stop previous serving process ONLY after successful readiness, alias sync, and committed DB metadata
         if old_srv is not None:
             serving_manager._terminate_server(old_srv)
 
@@ -3983,7 +4104,7 @@ def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
             excl_cols = args.get("excluded_columns") or []
             if not conn_id or not tbl:
                 raise HTTPException(status_code=400, detail="connection_id and table_name are required.")
-            if req.tool_name in ("analyze_dataset_metadata", "detect_data_leakage") and not target and args.get("ml_category") not in ("clustering", "anomaly_detection", "recommendation"):
+            if req.tool_name in ("analyze_dataset_metadata", "detect_data_leakage") and not target and args.get("ml_category") not in ("clustering", "anomaly_detection", "recommendation", "association_rules"):
                 raise HTTPException(status_code=400, detail="target_column is required.")
             if snap_id:
                 df = _load_df_from_snapshot(db, snap_id)
@@ -4089,18 +4210,43 @@ def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
                 module = "model_improvement"
                 summary = f"Recommended regularization plan for {result.get('based_on_model')} ({ptype})"
         elif req.tool_name == "llm_explain_and_advise":
-            conn_id, tbl, target = args.get("connection_id"), args.get("table_name"), args.get("target_column")
-            if not conn_id or not tbl or not target:
-                raise HTTPException(status_code=400, detail="connection_id, table_name, and target_column are required.")
-            df = _load_df_from_connection(db, conn_id, args.get("schema_name", "main"), tbl)
-            report = profile_dataframe(df, target_column=target)
+            conn_id, tbl = args.get("connection_id"), args.get("table_name")
+            target = args.get("target_column") or ""
+            ml_cat = args.get("ml_category") or ""
+            snap_id = args.get("snapshot_id") or None
+            sel_cols = args.get("selected_columns") or None
+            if not conn_id or not tbl:
+                raise HTTPException(status_code=400, detail="connection_id and table_name are required.")
+            if not target and ml_cat not in ("clustering", "anomaly_detection", "recommendation", "association_rules"):
+                raise HTTPException(status_code=400, detail="target_column is required for supervised categories.")
+            if snap_id:
+                df = _load_df_from_snapshot(db, snap_id)
+                if sel_cols:
+                    keep = [c for c in sel_cols if c in df.columns]
+                    if keep:
+                        df = df[keep]
+            else:
+                df = _load_df_from_connection(db, conn_id, args.get("schema_name", "main"), tbl, sel_cols)
+            report = profile_dataframe(df, target_column=target, excluded_columns=args.get("excluded_columns") or [])
             models = []
             if args.get("training_job_id"):
                 j = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == args["training_job_id"]).first()
                 if j:
-                    models = [{"name": m["name"], "cv_r2": m["r2"], "rmse": m["rmse"], "gap": m["generalizationGap"], "health": m["health"]} for m in json.loads(j.payload_json).get("models", [])[:5]]
+                    raw_models = json.loads(j.payload_json).get("models", [])[:5]
+                    models = [
+                        {
+                            "name": m.get("name"),
+                            "problem_type": j.problem_type or ml_cat or "regression",
+                            "metrics": m.get("metrics") or {
+                                k: m.get(k) for k in ("r2", "rmse", "mae", "generalizationGap", "silhouette", "anomalies_detected", "anomaly_rate_pct")
+                                if m.get(k) is not None
+                            },
+                            "health": m.get("health"),
+                        }
+                        for m in raw_models
+                    ]
             q = args.get("question") or "Summarize dataset quality, leakage risks, and next steps to improve model performance."
-            llm_out = ask_llm_with_context(q, {"table": tbl, "target": target, "rows": report["rows"], "quality_score": report["quality_score"], "leakage_findings": report["leakage_findings"], "models": models})
+            llm_out = ask_llm_with_context(q, {"table": tbl, "target": target, "ml_category": ml_cat, "rows": report["rows"], "quality_score": report["quality_score"], "leakage_findings": report["leakage_findings"], "models": models})
             exec_mode = llm_out["model"]
             result = llm_out
             module = "ai_copilot"

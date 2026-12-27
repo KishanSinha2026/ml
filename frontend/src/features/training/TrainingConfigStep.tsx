@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { Lock, Play, Cpu, Sparkles, Check, Shield, Loader2 } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
-import { ALGORITHM_CATALOG } from '../../services/capabilityCatalog';
+import {
+  ALGORITHM_CATALOG,
+  OPTIMIZATION_METRICS_BY_CATEGORY,
+  getSupportedMetricOrDefault,
+} from '../../services/capabilityCatalog';
 import { api } from '../../services/apiClient';
-import { useAutoMLStore } from '../../stores/useAutoMLStore';
-import type { SplitStrategy } from '../../types/automl';
+import { getSupportedAlgorithmsForCategory, useAutoMLStore } from '../../stores/useAutoMLStore';
+import type { OptimizationMetricId, SplitStrategy } from '../../types/automl';
 import { cn } from '../../utils/cn';
 
 export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () => void }) {
@@ -23,6 +27,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
     itemColumn,
     backendConnected,
     backendHealth,
+    backendCapabilities,
     lastTrainError,
     trainingMode,
     selectedAlgorithms,
@@ -102,23 +107,28 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
 
   const algorithms = ALGORITHM_CATALOG.filter((a) => a.category === mlCategory);
   const classification = mlCategory === 'classification';
-  const supportedList = (classification ? backendHealth?.supported_classifiers : mlCategory === 'regression' ? backendHealth?.supported_algorithms : []) ?? [];
+  const supportedList = getSupportedAlgorithmsForCategory(mlCategory, backendCapabilities, backendHealth);
   const activeSupportedSelected = selectedAlgorithms.filter((id) => supportedList.includes(id));
+  const metricOptions = OPTIMIZATION_METRICS_BY_CATEGORY[mlCategory] || [];
+  const hasLabelColumn = Boolean(targetColumn && !excludedColumns.includes(targetColumn));
+  const effectiveMetric = getSupportedMetricOrDefault(mlCategory, optimizationMetric, hasLabelColumn);
   const totalRows = datasetRows.length;
   const trainRows = Math.round((totalRows * trainPct) / 100);
   const valRows = Math.round((totalRows * valPct) / 100);
   const testRows = Math.max(0, totalRows - trainRows - valRows);
   const usesCv = splitStrategy.includes('cv') || splitStrategy.includes('kfold');
-  const totalRuns = (selectedAlgorithms.length + 1) * (usesCv ? cvFolds : 1);
-  const totalOptunaFits = optunaEnabled ? selectedAlgorithms.length * optunaTrials : 0;
+  const totalRuns = (activeSupportedSelected.length + 1) * (usesCv ? cvFolds : 1);
+  const totalOptunaFits = optunaEnabled ? activeSupportedSelected.length * optunaTrials : 0;
   const baselineLabel =
     mlCategory === 'classification'
       ? 'Majority Class'
       : mlCategory === 'forecasting'
         ? 'Naive Forecast'
-        : mlCategory === 'clustering' || mlCategory === 'anomaly_detection'
-          ? 'No target baseline'
-          : 'Mean Regressor';
+        : mlCategory === 'recommendation'
+          ? 'Popularity Baseline'
+          : mlCategory === 'clustering' || mlCategory === 'anomaly_detection'
+            ? 'No target baseline'
+            : 'Mean Regressor';
 
   const activeSnapshotId =
     uploadedSnapshot &&
@@ -227,7 +237,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         optunaEnabled: p.optuna_enabled,
         optunaTrials: p.optuna_trials,
         timeoutSec: p.timeout_sec,
-        optimizationMetric: p.optimization_metric as typeof optimizationMetric,
+        optimizationMetric: getSupportedMetricOrDefault(mlCategory, p.optimization_metric as OptimizationMetricId, hasLabelColumn),
       });
       setRegularization({
         regPreset: 'custom',
@@ -409,14 +419,25 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
             <div>
               <label className="block text-[11.5px] font-medium text-slate-700 mb-1">Optimization Objective</label>
               <select
-                value={optimizationMetric}
-                onChange={(e) => setTrainingSettings({ optimizationMetric: e.target.value as typeof optimizationMetric })}
-                className="w-full px-2.5 py-1.5 border rounded-[7px] text-[12.5px] bg-white"
+                value={effectiveMetric}
+                onChange={(e) => setTrainingSettings({ optimizationMetric: e.target.value as OptimizationMetricId })}
+                disabled={metricOptions.length === 0}
+                className="w-full px-2.5 py-1.5 border rounded-[7px] text-[12.5px] bg-white disabled:bg-slate-50"
               >
-                <option value="r2">Maximize Validation R²</option>
-                <option value="rmse">Minimize RMSE</option>
-                <option value="mae">Minimize MAE</option>
+                {metricOptions.map((opt) => {
+                  const needsLabel = Boolean(opt.requiresLabelColumn && !hasLabelColumn);
+                  return (
+                    <option key={opt.id} value={opt.id} disabled={needsLabel}>
+                      {opt.label}{needsLabel ? ' — set label column in Step 4' : ''}
+                    </option>
+                  );
+                })}
               </select>
+              {mlCategory === 'anomaly_detection' && !hasLabelColumn && (
+                <div className="text-[10.5px] text-[#64748B] mt-1">
+                  Assign a binary label column (Y) in Step 4 to unlock F1 / PR-AUC optimization.
+                </div>
+              )}
             </div>
             <div>
               <label className="block text-[11.5px] font-medium text-slate-700 mb-1">Training Budget (Timeout)</label>
@@ -433,7 +454,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
             <div>
               <label className="block text-[11.5px] font-medium text-slate-700 mb-1">Candidate Set</label>
               <div className="text-[12px] text-slate-700 bg-slate-50 border rounded-[7px] px-2.5 py-1.5">
-                {selectedAlgorithms.length} algorithms + automatic Mean Baseline
+                {activeSupportedSelected.length} {activeSupportedSelected.length === 1 ? 'algorithm' : 'algorithms'} + {baselineLabel}
               </div>
             </div>
           </div>
@@ -554,7 +575,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
               <Button
                 variant="outline"
                 size="xs"
-                disabled={!backendConnected || mcpSplitLoading || !targetColumn}
+                disabled={!backendConnected || mcpSplitLoading || !selectedTable || (!targetColumn && !['clustering', 'anomaly_detection', 'recommendation'].includes(mlCategory))}
                 onClick={handleRecommendSplit}
               >
                 {mcpSplitLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}

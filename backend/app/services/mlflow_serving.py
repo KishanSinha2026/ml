@@ -41,6 +41,7 @@ class ManagedServer:
     port: int
     process: subprocess.Popen | None
     pid: int | None = None
+    pid_created_at: float | None = None
     started_at: float = field(default_factory=time.time)
     rate_limit_hits: deque[float] = field(default_factory=deque)
 
@@ -120,25 +121,55 @@ class MlflowServingManager:
         model_uri: str,
         port: int,
         pid: int | None,
+        expected_create_time: float | None = None,
     ) -> bool:
         """
-        Reattaches an existing serving process ONLY when PID liveness, process command line
-        ownership (exact mlflow serve + model_uri), and /ping readiness are all verified.
+        Reattaches an existing serving process ONLY when ALL of the following are verified:
+          1. Exact PID existence, running state, and creation time (if supplied).
+          2. Exact mlflow models serve command line containing model_uri as an argument token.
+          3. Actual TCP listener port ownership by the process or one of its descendants.
+          4. Genuine MLflow /ping HTTP 200 readiness.
         """
-        if not port or not pid:
+        if not port or not pid or not model_uri or expected_create_time is None:
             return False
+        target_port = int(port)
         try:
             import psutil
             if not psutil.pid_exists(int(pid)):
                 return False
             proc = psutil.Process(int(pid))
-            if not proc.is_running():
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
                 return False
-            cmdline = " ".join(proc.cmdline() or [])
-            if "mlflow" not in cmdline or "serve" not in cmdline or model_uri not in cmdline:
+            actual_create_time = float(proc.create_time())
+            if expected_create_time is not None and abs(actual_create_time - float(expected_create_time)) > 2.0:
+                return False
+            cmdline_args = list(proc.cmdline() or [])
+            cmdline_joined = " ".join(cmdline_args)
+            if "mlflow" not in cmdline_joined or "serve" not in cmdline_joined or model_uri not in cmdline_args:
+                return False
+            # Verify actual port ownership by the serving process or one of its descendants
+            family = [proc]
+            try:
+                family.extend(proc.children(recursive=True))
+            except Exception:
+                pass
+            owns_port = False
+            for member in family:
+                try:
+                    conns = member.net_connections(kind="inet") if hasattr(member, "net_connections") else member.connections(kind="inet")
+                    for c in conns:
+                        laddr = getattr(c, "laddr", None)
+                        if laddr and int(getattr(laddr, "port", -1)) == target_port and getattr(c, "status", "") == psutil.CONN_LISTEN:
+                            owns_port = True
+                            break
+                except Exception:
+                    continue
+                if owns_port:
+                    break
+            if not owns_port:
                 return False
             with httpx.Client(timeout=1.5) as client:
-                r = client.get(f"http://127.0.0.1:{int(port)}/ping")
+                r = client.get(f"http://127.0.0.1:{target_port}/ping")
                 if r.status_code != 200:
                     return False
         except Exception:
@@ -147,9 +178,10 @@ class MlflowServingManager:
             self._servers[deployment_id] = ManagedServer(
                 deployment_id=deployment_id,
                 model_uri=model_uri,
-                port=int(port),
+                port=target_port,
                 process=None,
                 pid=int(pid),
+                pid_created_at=actual_create_time,
             )
         return True
 
@@ -251,6 +283,13 @@ class MlflowServingManager:
             self._terminate(proc)
             raise RuntimeError(f"MLflow serving smoke test failed: {exc}") from exc
 
+        pid_created_at: float | None = None
+        try:
+            import psutil
+            pid_created_at = float(psutil.Process(proc.pid).create_time())
+        except Exception:
+            pid_created_at = None
+
         with self._lock:
             old = self._servers.get(deployment_id)
             self._servers[deployment_id] = ManagedServer(
@@ -259,6 +298,7 @@ class MlflowServingManager:
                 port=port,
                 process=proc,
                 pid=proc.pid,
+                pid_created_at=pid_created_at,
             )
 
         if old and stop_previous:
@@ -269,6 +309,7 @@ class MlflowServingManager:
             "sample_payload": sample_payload,
             "port": port,
             "pid": proc.pid,
+            "pid_created_at": pid_created_at,
             "serving_uri": base_url,
             "invocations_url": inv_url,
             "smoke_result": smoke_result,

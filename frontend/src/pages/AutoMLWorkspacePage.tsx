@@ -5,6 +5,8 @@ import { useNavigate } from 'react-router-dom';
 import { Check, AlertTriangle, Terminal } from 'lucide-react';
 import { Badge, Button, Drawer, TabsBar } from '../components/ui/primitives';
 import { useAutoMLStore, buildFeatureConfig } from '../stores/useAutoMLStore';
+import { METRIC_LABELS } from '../services/capabilityCatalog';
+import { StepAiSuggestion } from '../components/StepAiSuggestion';
 import type { WorkflowStageId, WorkspaceId } from '../types/automl';
 import { DetailsStepV2 } from '../features/wizard/DetailsStepV2';
 import { UploadCsvSourceStepV2 } from '../features/wizard/UploadCsvSourceStepV2';
@@ -30,13 +32,6 @@ const STAGES: Array<{ id: WorkflowStageId; label: string; workspace: WorkspaceId
   { id: 8, label: 'Governance', workspace: 'model-lifecycle' },
   { id: 9, label: 'Review', workspace: 'model-lifecycle' },
 ];
-
-const METRIC_LABELS: Record<string, string> = {
-  r2: 'R²',
-  rmse: 'RMSE',
-  mae: 'MAE',
-  neg_mse: 'Neg MSE',
-};
 
 const formatMetric = (value: unknown) =>
   typeof value === 'number' && Number.isFinite(value)
@@ -390,7 +385,8 @@ export function AutoMLWorkspacePage() {
 
       {/* Main Content + Right EXPERIMENT SUMMARY Card */}
       <div className="flex-1 px-6 pb-20 max-w-[1520px] mx-auto w-full grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        <div inert={busy} className="xl:col-span-9 min-w-0">
+        <div inert={busy} className="xl:col-span-9 min-w-0 space-y-3">
+          <StepAiSuggestion stage={activeStage} />
           {activeStage === 1 && <DetailsStepV2 />}
           {activeStage === 2 && <UploadCsvSourceStepV2 />}
           {activeStage === 3 && <ValidationStepV2 />}

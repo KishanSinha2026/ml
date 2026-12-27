@@ -219,13 +219,20 @@ def train_classification_suite(
     t0 = time.perf_counter()
     if target_column not in df.columns:
         raise ValueError(f"Target column '{target_column}' not found.")
+    # Compute stable observation identities BEFORE column projection, dropna, deduplication, or sorting!
+    from .trainer import compute_observation_keys
+    raw_obs_keys_full = compute_observation_keys(df, source_prefix=f"{mlflow_experiment_name}:{target_column}")
+
     work = df.copy()
+    work.index = pd.RangeIndex(len(work))
     if selected_columns:
         keep = [c for c in selected_columns if c in work.columns]
         if target_column not in keep:
             keep.append(target_column)
         work = work[keep]
-    work = work.dropna(subset=[target_column]).drop_duplicates().reset_index(drop=True)
+    work = work.dropna(subset=[target_column]).drop_duplicates()
+    obs_keys_all = [raw_obs_keys_full[int(i)] for i in work.index]
+    work = work.reset_index(drop=True)
     excluded = set(excluded_columns or []) | {target_column}
     feature_cols = [c for c in work.columns if c not in excluded]
     if not feature_cols:
@@ -250,7 +257,9 @@ def train_classification_suite(
         parsed_t = pd.to_datetime(work[time_column], errors="coerce")
         if parsed_t.isna().any():
             raise ValueError(f"time_column '{time_column}' contains unparseable datetime values.")
-        work = work.assign(__provai_sort_t__=parsed_t).sort_values("__provai_sort_t__", kind="mergesort").drop(columns=["__provai_sort_t__"]).reset_index(drop=True)
+        order_idx = parsed_t.argsort(kind="mergesort").to_numpy()
+        work = work.iloc[order_idx].reset_index(drop=True)
+        obs_keys_all = [obs_keys_all[int(i)] for i in order_idx]
         shuffle_split = False
 
     # Keep group/time columns out of model features if not explicitly needed
@@ -325,13 +334,11 @@ def train_classification_suite(
     train_ref_path = ""
     if artifact_dir is not None:
         import pickle
-        from .trainer import compute_observation_keys
         art_dir = Path(artifact_dir)
         eval_dir = art_dir / "eval"
         ref_dir = art_dir / "reference"
         eval_dir.mkdir(parents=True, exist_ok=True)
         ref_dir.mkdir(parents=True, exist_ok=True)
-        obs_keys_all = compute_observation_keys(work)
         if strategy == "timeseries_split":
             holdout_obs_keys = obs_keys_all[val_end:]
         elif strategy == "group_kfold":

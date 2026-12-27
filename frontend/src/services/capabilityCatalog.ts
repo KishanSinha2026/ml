@@ -8,10 +8,102 @@ import type {
   McpToolTrace,
   ModelCandidateResult,
   MonitoringAlert,
+  OptimizationMetricId,
   RegisteredModelRecord,
   SchemaGroup,
   TrainingRunSnapshot,
 } from '../types/automl';
+
+export interface OptimizationMetricOption {
+  id: OptimizationMetricId;
+  label: string;
+  shortLabel: string;
+  direction: 'maximize' | 'minimize';
+  requiresLabelColumn?: boolean;
+}
+
+export const OPTIMIZATION_METRICS_BY_CATEGORY: Record<MLCategory, OptimizationMetricOption[]> = {
+  regression: [
+    { id: 'r2', label: 'Maximize Validation R²', shortLabel: 'R²', direction: 'maximize' },
+    { id: 'rmse', label: 'Minimize RMSE', shortLabel: 'RMSE', direction: 'minimize' },
+    { id: 'mae', label: 'Minimize MAE', shortLabel: 'MAE', direction: 'minimize' },
+    { id: 'neg_mse', label: 'Minimize MSE', shortLabel: 'MSE', direction: 'minimize' },
+  ],
+  classification: [
+    { id: 'f1_weighted', label: 'Maximize CV Weighted F1', shortLabel: 'CV F1 (Weighted)', direction: 'maximize' },
+  ],
+  clustering: [
+    { id: 'silhouette', label: 'Maximize Silhouette Score', shortLabel: 'Silhouette', direction: 'maximize' },
+  ],
+  anomaly_detection: [
+    { id: 'unsupervised_score_margin', label: 'Maximize Outlier Separation Margin', shortLabel: 'Score Margin', direction: 'maximize' },
+    { id: 'f1', label: 'Maximize F1 (requires binary label)', shortLabel: 'F1', direction: 'maximize', requiresLabelColumn: true },
+    { id: 'pr_auc', label: 'Maximize PR-AUC (requires binary label)', shortLabel: 'PR-AUC', direction: 'maximize', requiresLabelColumn: true },
+  ],
+  forecasting: [
+    { id: 'rmse', label: 'Minimize CV RMSE', shortLabel: 'CV RMSE', direction: 'minimize' },
+    { id: 'mae', label: 'Minimize CV MAE', shortLabel: 'CV MAE', direction: 'minimize' },
+    { id: 'smape', label: 'Minimize CV SMAPE (%)', shortLabel: 'CV SMAPE', direction: 'minimize' },
+  ],
+  recommendation: [
+    { id: 'ndcg_at_k', label: 'Maximize Validation NDCG@K', shortLabel: 'NDCG@K', direction: 'maximize' },
+    { id: 'recall_at_k', label: 'Maximize Validation Recall@K', shortLabel: 'Recall@K', direction: 'maximize' },
+  ],
+  association_rules: [],
+};
+
+export const DEFAULT_OPTIMIZATION_METRIC: Record<MLCategory, OptimizationMetricId> = {
+  regression: 'r2',
+  classification: 'f1_weighted',
+  clustering: 'silhouette',
+  anomaly_detection: 'unsupervised_score_margin',
+  forecasting: 'rmse',
+  recommendation: 'ndcg_at_k',
+  association_rules: 'r2',
+};
+
+export const METRIC_LABELS: Record<string, string> = {
+  r2: 'R²',
+  rmse: 'RMSE',
+  mae: 'MAE',
+  neg_mse: 'MSE',
+  f1_weighted: 'CV F1 (Weighted)',
+  cv_f1_mean: 'CV F1 (Weighted)',
+  silhouette: 'Silhouette',
+  unsupervised_score_margin: 'Score Margin',
+  f1: 'F1',
+  pr_auc: 'PR-AUC',
+  smape: 'SMAPE (%)',
+  ndcg_at_k: 'NDCG@K',
+  recall_at_k: 'Recall@K',
+};
+
+export function getDefaultMetricForCategory(category: MLCategory, hasTargetLabel = false): OptimizationMetricId {
+  if (category === 'anomaly_detection' && hasTargetLabel) return 'f1';
+  return DEFAULT_OPTIMIZATION_METRIC[category] || 'r2';
+}
+
+export function getSupportedMetricOrDefault(
+  category: MLCategory,
+  current: OptimizationMetricId,
+  hasTargetLabel = false
+): OptimizationMetricId {
+  const options = OPTIMIZATION_METRICS_BY_CATEGORY[category] || [];
+  if (!options.length) return current;
+  const match = options.find((o) => o.id === current);
+  if (match && (!match.requiresLabelColumn || hasTargetLabel)) return match.id;
+  return getDefaultMetricForCategory(category, hasTargetLabel);
+}
+
+export const DEFAULT_ALGORITHMS_BY_CATEGORY: Record<MLCategory, string[]> = {
+  regression: ['linear_regression', 'ridge', 'decision_tree', 'random_forest', 'gradient_boosting'],
+  classification: ['logistic_regression', 'decision_tree', 'random_forest', 'gradient_boosting'],
+  clustering: ['kmeans', 'minibatch_kmeans', 'gmm'],
+  anomaly_detection: ['isolation_forest', 'one_class_svm'],
+  forecasting: ['naive_last', 'ridge_lag', 'random_forest_lag', 'gradient_boosting_lag'],
+  recommendation: ['popularity_baseline', 'item_knn_cosine', 'svd_matrix_factorization'],
+  association_rules: [],
+};
 
 export const SUPPORTED_REAL_ALGORITHMS = new Set([
   'gradient_boosting',
@@ -226,34 +318,28 @@ export const ALGORITHM_CATALOG: AlgorithmCatalogItem[] = [
   { id: 'knn', name: 'KNN', category: 'classification', description: 'Instance-based nearest neighbor classifier.', useCases: 'Local similarity baselines', strengths: ['Non-parametric'], limitations: ['Curse of dimensionality'], complexity: 'Low', explainability: 'Medium', recommended: false, recommendationReason: 'Baseline similarity check.', defaultParams: { n_neighbors: 7 }, needsScaling: true },
   { id: 'naive_bayes', name: 'Naive Bayes', category: 'classification', description: 'Probabilistic Gaussian/Bernoulli classifier.', useCases: 'Ultra-fast baseline screening', strengths: ['Tiny footprint, instant fit'], limitations: ['Conditional independence assumption'], complexity: 'Low', explainability: 'High', recommended: false, recommendationReason: 'Fast lower-bound check.', defaultParams: { var_smoothing: 1e-9 }, needsScaling: false },
 
-  // Clustering
-  { id: 'kmeans', name: 'K-Means', category: 'clustering', description: 'Centroid-based partitioning minimizing inertia.', useCases: 'Customer segmentation', strengths: ['Fast, scalable'], limitations: ['Assumes spherical clusters'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Default segmentation baseline.', defaultParams: { n_clusters: 4 }, needsScaling: true },
-  { id: 'dbscan', name: 'DBSCAN', category: 'clustering', description: 'Density-based clustering with noise detection.', useCases: 'Arbitrary shapes & outlier groups', strengths: ['Auto-detects cluster count'], limitations: ['Sensitive to eps'], complexity: 'Medium', explainability: 'Medium', recommended: true, recommendationReason: 'Flags irregular noise clusters.', defaultParams: { eps: 0.5, min_samples: 5 }, needsScaling: true },
-  { id: 'agglomerative', name: 'Agglomerative Clustering', category: 'clustering', description: 'Hierarchical bottom-up linkage clustering.', useCases: 'Taxonomy & segment trees', strengths: ['Produces dendrogram'], limitations: ['O(nÂ²) memory'], complexity: 'Medium', explainability: 'High', recommended: false, recommendationReason: 'Great for small cohorts.', defaultParams: { n_clusters: 4, linkage: 'ward' }, needsScaling: true },
-  { id: 'gmm', name: 'Gaussian Mixture Model', category: 'clustering', description: 'Soft probabilistic clustering with elliptical covariances.', useCases: 'Overlapping customer personas', strengths: ['Membership probabilities'], limitations: ['Sensitive to initialization'], complexity: 'Medium', explainability: 'Medium', recommended: false, recommendationReason: 'Provides soft cluster scores.', defaultParams: { n_components: 4 }, needsScaling: true },
-  { id: 'birch', name: 'BIRCH', category: 'clustering', description: 'Incremental tree-based clustering for large tables.', useCases: 'Memory-bounded clustering', strengths: ['Single-pass scan'], limitations: ['Numeric features only'], complexity: 'Low', explainability: 'Medium', recommended: false, recommendationReason: 'Efficient alternative.', defaultParams: { threshold: 0.5, n_clusters: 4 }, needsScaling: true },
+  // Clustering (aligned with ml_engine/capabilities.py)
+  { id: 'kmeans', name: 'K-Means', category: 'clustering', description: 'Centroid-based partitioning minimizing inertia.', useCases: 'Customer segmentation', strengths: ['Fast, scalable'], limitations: ['Assumes spherical clusters'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Default inductive segmentation baseline (servable).', defaultParams: { n_clusters: 4 }, needsScaling: true },
+  { id: 'minibatch_kmeans', name: 'MiniBatch K-Means', category: 'clustering', description: 'Incremental mini-batch centroid clustering for larger tables.', useCases: 'Large-scale segmentation', strengths: ['Fast low-memory updates'], limitations: ['Slightly noisier centroids'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Fast inductive option for large datasets (servable).', defaultParams: { n_clusters: 4, batch_size: 256 }, needsScaling: true },
+  { id: 'dbscan', name: 'DBSCAN', category: 'clustering', description: 'Density-based clustering with noise detection (transductive).', useCases: 'Arbitrary shapes & outlier groups', strengths: ['Auto-detects cluster count'], limitations: ['Sensitive to eps; transductive (no REST serving)'], complexity: 'Medium', explainability: 'Medium', recommended: false, recommendationReason: 'Flags irregular noise clusters (analysis only).', defaultParams: { eps: 0.5, min_samples: 5 }, needsScaling: true },
+  { id: 'agglomerative', name: 'Agglomerative Clustering', category: 'clustering', description: 'Hierarchical bottom-up linkage clustering (transductive).', useCases: 'Taxonomy & segment trees', strengths: ['Produces dendrogram'], limitations: ['O(n²) memory; transductive (no REST serving)'], complexity: 'Medium', explainability: 'High', recommended: false, recommendationReason: 'Great for small cohorts (analysis only).', defaultParams: { n_clusters: 4, linkage: 'ward' }, needsScaling: true },
+  { id: 'gmm', name: 'Gaussian Mixture Model', category: 'clustering', description: 'Soft probabilistic clustering with elliptical covariances.', useCases: 'Overlapping customer personas', strengths: ['Membership probabilities'], limitations: ['Sensitive to initialization'], complexity: 'Medium', explainability: 'Medium', recommended: true, recommendationReason: 'Provides soft cluster scores (servable).', defaultParams: { n_components: 4 }, needsScaling: true },
 
-  // Forecasting
-  { id: 'arima', name: 'ARIMA', category: 'forecasting', description: 'Classical autoregressive integrated moving average.', useCases: 'Univariate stationary series', strengths: ['Statistically grounded'], limitations: ['Weak with multiple seasonalities'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Standard baseline.', defaultParams: { p: 1, d: 1, q: 1 }, needsScaling: false },
-  { id: 'sarima', name: 'SARIMA', category: 'forecasting', description: 'Seasonal ARIMA with periodic differencing.', useCases: 'Monthly/weekly seasonal revenue', strengths: ['Explicit seasonal intervals'], limitations: ['Slow grid search'], complexity: 'Medium', explainability: 'High', recommended: true, recommendationReason: 'Captures seasonality.', defaultParams: { s: 12 }, needsScaling: false },
-  { id: 'exp_smoothing', name: 'Exponential Smoothing', category: 'forecasting', description: 'Holt-Winters trend & seasonality smoothing.', useCases: 'Smooth business KPIs', strengths: ['Fast, resilient'], limitations: ['No exogenous regressors'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Reliable baseline.', defaultParams: { seasonal: 'add' }, needsScaling: false },
-  { id: 'prophet', name: 'Prophet', category: 'forecasting', description: 'Additive trend, seasonality & holiday decomposition.', useCases: 'Executive revenue & demand forecasting', strengths: ['Handles missing days & holidays'], limitations: ['Can over-extrapolate trends'], complexity: 'Medium', explainability: 'High', recommended: true, recommendationReason: 'Strong business interpretability.', defaultParams: { seasonality_mode: 'additive' }, needsScaling: false },
-  { id: 'rf_lag', name: 'Random Forest (Lag Features)', category: 'forecasting', description: 'Lag-engineered Random Forest regressor.', useCases: 'Exogenous multi-feature forecasting', strengths: ['Non-linear interactions'], limitations: ['No trend extrapolation'], complexity: 'Medium', explainability: 'Medium', recommended: false, recommendationReason: 'Useful with rich drivers.', defaultParams: { lags: 7 }, needsScaling: false },
-  { id: 'xgb_lag', name: 'XGBoost (Lag Features)', category: 'forecasting', description: 'Gradient boosted lag-feature forecaster.', useCases: 'Multi-driver demand forecasting', strengths: ['High accuracy'], limitations: ['Requires careful CV'], complexity: 'High', explainability: 'Medium', recommended: true, recommendationReason: 'Top ML forecaster.', defaultParams: { lags: 14 }, needsScaling: false },
-  { id: 'lgbm_lag', name: 'LightGBM (Lag Features)', category: 'forecasting', description: 'Fast histogram boosted lag forecaster.', useCases: 'Many concurrent series', strengths: ['Fast training'], limitations: ['Needs tuning'], complexity: 'Medium', explainability: 'Medium', recommended: false, recommendationReason: 'Scalable alternative.', defaultParams: { lags: 14 }, needsScaling: false },
+  // Forecasting (aligned with ml_engine/capabilities.py — chronological recursive lag ML)
+  { id: 'naive_last', name: 'Naive Last-Value Baseline', category: 'forecasting', description: 'Repeats the last observed target value across the forecast horizon.', useCases: 'Required benchmark baseline', strengths: ['Fast, zero hyperparameters'], limitations: ['Ignores trend and seasonality'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Benchmark baseline included for honest comparison.', defaultParams: {}, needsScaling: false },
+  { id: 'ridge_lag', name: 'Ridge (Lag Features)', category: 'forecasting', description: 'L2-regularized linear forecaster using lag features and recursive rollout.', useCases: 'Short-to-medium numeric time series', strengths: ['Fast, stable, extrapolates linear trend'], limitations: ['Linear lag relationships only'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Strong regularized baseline forecaster.', defaultParams: { alpha: 1.0 }, needsScaling: true },
+  { id: 'random_forest_lag', name: 'Random Forest (Lag Features)', category: 'forecasting', description: 'Bagged tree forecaster trained on autoregressive lag windows.', useCases: 'Non-linear time series with sufficient history', strengths: ['Captures non-linear lag interactions'], limitations: ['Limited extrapolation beyond training range'], complexity: 'Medium', explainability: 'Medium', recommended: true, recommendationReason: 'Robust non-linear recursive forecaster.', defaultParams: { n_estimators: 120, max_depth: 8 }, needsScaling: false },
+  { id: 'gradient_boosting_lag', name: 'Gradient Boosting (Lag Features)', category: 'forecasting', description: 'Boosted tree forecaster over autoregressive lags.', useCases: 'Structured recurring demand and KPI series', strengths: ['High accuracy on complex lag patterns'], limitations: ['Can drift on long recursive horizons'], complexity: 'Medium', explainability: 'Medium', recommended: true, recommendationReason: 'Top ML recursive forecaster.', defaultParams: { n_estimators: 100, learning_rate: 0.08, max_depth: 4 }, needsScaling: false },
 
-  // Anomaly Detection
-  { id: 'isolation_forest', name: 'Isolation Forest', category: 'anomaly_detection', description: 'Tree-based isolation scoring for outliers.', useCases: 'Fraud, billing & telemetry anomalies', strengths: ['Scales linearly', 'No labels needed'], limitations: ['Contamination hyperparameter sensitive'], complexity: 'Low', explainability: 'Medium', recommended: true, recommendationReason: 'Best general-purpose detector.', defaultParams: { contamination: 0.03 }, needsScaling: false },
-  { id: 'lof', name: 'Local Outlier Factor', category: 'anomaly_detection', description: 'Local density deviation scoring.', useCases: 'Clustered anomaly detection', strengths: ['Finds local context anomalies'], limitations: ['Slow on large N'], complexity: 'Medium', explainability: 'Medium', recommended: true, recommendationReason: 'Strong complement to IF.', defaultParams: { n_neighbors: 20 }, needsScaling: true },
-  { id: 'one_class_svm', name: 'One-Class SVM', category: 'anomaly_detection', description: 'Boundary-based novelty detector.', useCases: 'Clean reference-only anomaly checks', strengths: ['Sharp non-linear frontier'], limitations: ['Sensitive to scaling'], complexity: 'High', explainability: 'Low', recommended: false, recommendationReason: 'Optional strict boundary check.', defaultParams: { nu: 0.03 }, needsScaling: true },
-  { id: 'stat_anomaly', name: 'Statistical Anomaly Detection', category: 'anomaly_detection', description: 'Robust MAD / Z-score univariate scoring.', useCases: 'KPI & billing guardrails', strengths: ['Instant, transparent thresholds'], limitations: ['Ignores feature interactions'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Explainable baseline.', defaultParams: { z_threshold: 3.5 }, needsScaling: false },
+  // Anomaly Detection (aligned with ml_engine/capabilities.py)
+  { id: 'isolation_forest', name: 'Isolation Forest', category: 'anomaly_detection', description: 'Tree-based isolation scoring for outliers (inductive & servable).', useCases: 'Fraud, billing & telemetry anomalies', strengths: ['Scales linearly', 'No labels needed', 'Supports PyFunc serving'], limitations: ['Contamination hyperparameter sensitive'], complexity: 'Low', explainability: 'Medium', recommended: true, recommendationReason: 'Best general-purpose servable detector.', defaultParams: { contamination: 0.05 }, needsScaling: false },
+  { id: 'lof', name: 'Local Outlier Factor', category: 'anomaly_detection', description: 'Local density deviation scoring (transductive).', useCases: 'Clustered anomaly detection', strengths: ['Finds local context anomalies'], limitations: ['Transductive (no REST serving)'], complexity: 'Medium', explainability: 'Medium', recommended: false, recommendationReason: 'Strong complement to Isolation Forest (analysis only).', defaultParams: { n_neighbors: 20 }, needsScaling: true },
+  { id: 'one_class_svm', name: 'One-Class SVM', category: 'anomaly_detection', description: 'Boundary-based novelty detector (inductive & servable).', useCases: 'Clean reference-only anomaly checks', strengths: ['Sharp non-linear frontier', 'Supports PyFunc serving'], limitations: ['Sensitive to scaling and large N'], complexity: 'High', explainability: 'Low', recommended: true, recommendationReason: 'Optional strict boundary check (servable).', defaultParams: { nu: 0.05 }, needsScaling: true },
 
-  // Recommendation
-  { id: 'user_knn', name: 'User-based KNN', category: 'recommendation', description: 'Collaborative recommendations from similar users.', useCases: 'Small-to-medium user catalogs', strengths: ['Intuitive neighborhood rationale'], limitations: ['Cold-start sensitivity'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Interpretable collaborative baseline.', defaultParams: { k: 25 }, needsScaling: false },
-  { id: 'item_knn', name: 'Item-based KNN', category: 'recommendation', description: 'Item-to-item similarity recommendations.', useCases: 'Cross-sell & product affinity', strengths: ['Stable item neighborhoods'], limitations: ['Popularity bias'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Strong stability for SaaS add-ons.', defaultParams: { k: 20 }, needsScaling: false },
-  { id: 'collab_filter', name: 'Collaborative Filtering', category: 'recommendation', description: 'Matrix interaction baseline model.', useCases: 'Implicit interaction ranking', strengths: ['Balanced precision@K'], limitations: ['Needs interaction density'], complexity: 'Medium', explainability: 'Medium', recommended: true, recommendationReason: 'Core recommender candidate.', defaultParams: { factors: 32 }, needsScaling: false },
-  { id: 'svd', name: 'SVD', category: 'recommendation', description: 'Truncated singular value decomposition factorization.', useCases: 'Explicit ratings & affinity prediction', strengths: ['Compact latent factors'], limitations: ['Cold-start needs fallback'], complexity: 'Medium', explainability: 'Low', recommended: true, recommendationReason: 'Accurate latent factorization.', defaultParams: { n_factors: 32 }, needsScaling: false },
-  { id: 'als', name: 'ALS', category: 'recommendation', description: 'Alternating Least Squares for implicit feedback.', useCases: 'Large sparse click/order logs', strengths: ['Parallelizable CPU updates'], limitations: ['Tuning regularization'], complexity: 'High', explainability: 'Low', recommended: false, recommendationReason: 'Preferred for large sparse sets.', defaultParams: { factors: 48, reg: 0.05 }, needsScaling: false },
+  // Recommendation (aligned with ml_engine/capabilities.py)
+  { id: 'popularity_baseline', name: 'Popularity Baseline', category: 'recommendation', description: 'Ranks items by interaction frequency with cold-start support.', useCases: 'Benchmark baseline & cold-start fallback', strengths: ['Instant, robust cold-start'], limitations: ['Not personalized'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Required benchmark baseline for ranking comparison.', defaultParams: {}, needsScaling: false },
+  { id: 'item_knn_cosine', name: 'Item-Based Cosine CF', category: 'recommendation', description: 'Item-to-item cosine similarity collaborative filtering.', useCases: 'Cross-sell & product affinity', strengths: ['Stable item neighborhoods', 'Interpretable'], limitations: ['Popularity bias on sparse catalogs'], complexity: 'Low', explainability: 'High', recommended: true, recommendationReason: 'Strong personalized collaborative baseline.', defaultParams: {}, needsScaling: false },
+  { id: 'svd_matrix_factorization', name: 'SVD Matrix Factorization', category: 'recommendation', description: 'Truncated SVD latent factor collaborative filtering.', useCases: 'Explicit ratings & implicit interaction ranking', strengths: ['Compact latent factors', 'Handles indirect similarity'], limitations: ['Needs cold-start fallback for new users'], complexity: 'Medium', explainability: 'Low', recommended: true, recommendationReason: 'Accurate latent factorization recommender.', defaultParams: { n_factors: 20 }, needsScaling: false },
 ];
 
 export const CATEGORY_META: Record<

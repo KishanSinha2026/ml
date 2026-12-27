@@ -69,14 +69,14 @@ def _load_mcp_df(
 def analyze_dataset_metadata(
     connection_id: str,
     table_name: str,
-    target_column: str,
+    target_column: str = "",
     schema_name: str = "main",
     selected_columns: list[str] | None = None,
     snapshot_id: str | None = None,
 ) -> dict[str, Any]:
     """Inspect metadata, missingness, duplicates, skewness/kurtosis, and transparent quality score for the specified dataset or immutable snapshot."""
     df = _load_mcp_df(connection_id, schema_name, table_name, snapshot_id=snapshot_id, selected_columns=selected_columns)
-    report = profile_dataframe(df, target_column=target_column)
+    report = profile_dataframe(df, target_column=target_column or None)
     return enrich_tool_result_with_llm("analyze_dataset_metadata", {
         "context": {"connection_id": connection_id, "schema_name": schema_name, "table_name": table_name, "target_column": target_column, "snapshot_id": snapshot_id or ""},
         "rows": report["rows"],
@@ -87,7 +87,11 @@ def analyze_dataset_metadata(
         "constant_columns": report["constant_columns"],
         "near_constant_columns": report["near_constant_columns"],
         "quality_score": report["quality_score"],
-        "recommended_problem_type": "regression" if target_column in df.columns and df[target_column].dtype.kind in "if" else "classification",
+        "recommended_problem_type": (
+            "unsupervised" if not target_column
+            else "regression" if target_column in df.columns and df[target_column].dtype.kind in "if"
+            else "classification"
+        ),
     })
 
 
@@ -95,7 +99,7 @@ def analyze_dataset_metadata(
 def analyze_correlation_and_leakage(
     connection_id: str,
     table_name: str,
-    target_column: str,
+    target_column: str = "",
     schema_name: str = "main",
     corr_method: str = "pearson",
     corr_threshold: float = 0.85,
@@ -104,7 +108,7 @@ def analyze_correlation_and_leakage(
 ) -> dict[str, Any]:
     """Compute associations (Pearson/Spearman/Kendall/Cramér's V/Mutual Info), VIF, high-correlation pairs, and leakage findings on the exact snapshot or table."""
     df = _load_mcp_df(connection_id, schema_name, table_name, snapshot_id=snapshot_id)
-    report = profile_dataframe(df, target_column=target_column, corr_method=corr_method, excluded_columns=excluded_columns or [], corr_threshold=corr_threshold)
+    report = profile_dataframe(df, target_column=target_column or None, corr_method=corr_method, excluded_columns=excluded_columns or [], corr_threshold=corr_threshold)
     return enrich_tool_result_with_llm("analyze_correlation_and_leakage", {
         "context": {"connection_id": connection_id, "schema_name": schema_name, "table_name": table_name, "target_column": target_column, "snapshot_id": snapshot_id or ""},
         "target_associations": report["target_associations"],
@@ -145,7 +149,7 @@ def recommend_preprocessing_and_algorithms(
 def recommend_validation_strategy(
     connection_id: str,
     table_name: str,
-    target_column: str,
+    target_column: str = "",
     schema_name: str = "main",
     snapshot_id: str | None = None,
     time_column: str | None = None,
@@ -220,28 +224,38 @@ def recommend_regularization_plan(training_job_id: str) -> dict[str, Any]:
 def llm_explain_and_advise(
     connection_id: str,
     table_name: str,
-    target_column: str,
     question: str,
+    target_column: str = "",
     schema_name: str = "main",
     training_job_id: str | None = None,
+    snapshot_id: str | None = None,
+    ml_category: str = "",
 ) -> dict[str, Any]:
     """Send ONLY aggregated metadata and measured model metrics (never raw rows or secrets) to the configured Groq/Grok LLM."""
     llm_st = get_llm_status()
     if not llm_st["configured"]:
         raise ValueError("No API_KEY configured in .env for LLM analysis.")
-    with SessionLocal() as db:
-        df = _load_df_from_connection(db, connection_id, schema_name, table_name)
-    report = profile_dataframe(df, target_column=target_column)
+    df = _load_mcp_df(connection_id, schema_name, table_name, snapshot_id=snapshot_id)
+    report = profile_dataframe(df, target_column=target_column or None)
     models: list[dict[str, Any]] = []
     if training_job_id:
-        _, raw_models = _load_job_models(training_job_id)
+        ptype, raw_models = _load_job_models(training_job_id)
         models = [
-            {"name": m["name"], "cv_r2": m["r2"], "rmse": m["rmse"], "train_r2": m["trainR2"], "gap": m["generalizationGap"], "health": m["health"]}
+            {
+                "name": m.get("name"),
+                "problem_type": ptype or ml_category or "regression",
+                "metrics": m.get("metrics") or {
+                    k: m.get(k) for k in ("r2", "rmse", "mae", "generalizationGap", "silhouette", "anomalies_detected", "anomaly_rate_pct")
+                    if m.get(k) is not None
+                },
+                "health": m.get("health"),
+            }
             for m in raw_models[:6]
         ]
     ctx = {
         "table": table_name,
         "target": target_column,
+        "ml_category": ml_category,
         "rows": report["rows"],
         "columns": report["columns"],
         "quality_score": report["quality_score"],

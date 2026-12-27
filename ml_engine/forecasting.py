@@ -271,7 +271,8 @@ def train_forecasting_suite(
             est = None
             if is_base:
                 cv_stats = _cv_eval(aid, None, is_base=True)
-                history = list(values[-eff_lags:])
+                development_values = values[:raw_hold_start]
+                history = list(development_values[-eff_lags:])
                 future_preds = [round(float(history[-1]), 4) for _ in range(max(1, int(horizon)))]
             else:
                 if optuna_enabled and int(optuna_trials) >= 2:
@@ -303,11 +304,15 @@ def train_forecasting_suite(
                 cv_stats = _cv_eval(aid, best_params, is_base=False)
                 est = _build_model(aid, best_params)
                 est.fit(X_train, y_train)
-                # Recursive multi-step future forecast using ONLY past + own predicted values
+                # Candidate recursive multi-step forecast uses ONLY development history (locked holdout stays restricted).
+                development_values = values[:raw_hold_start]
                 future_preds = [
                     round(float(v), 4)
-                    for v in _recursive_rollout(values, len(values), max(1, int(horizon)), eff_lags, max(1, int(horizon)), est, False)
+                    for v in _recursive_rollout(development_values, len(development_values), max(1, int(horizon)), eff_lags, max(1, int(horizon)), est, False)
                 ]
+
+            development_values = values[:raw_hold_start]
+            dev_tail_history = [float(v) for v in development_values[-eff_lags:]]
 
             # Candidate training metrics contain strictly CV results; final holdout is evaluated ONLY after champion finalization.
             if expose_holdout:
@@ -330,7 +335,8 @@ def train_forecasting_suite(
                     "horizon": int(horizon),
                     "time_column": time_column,
                     "target_column": target_column,
-                    "values_tail": [float(v) for v in values[-eff_lags:]],
+                    "values_tail": dev_tail_history,
+                    "history_scope": "development_only",
                 }, _cf)
 
             run_id = ""
@@ -346,8 +352,8 @@ def train_forecasting_suite(
                         mlflow.log_dict(optuna_history, "diagnostics/optuna_trials.json")
                     mlflow.log_dict({"horizon": int(horizon), "forecast": future_preds}, "evaluation/forecast.json")
                     mlflow.log_artifact(train_ref_path, artifact_path="reference")
-                    # Log genuine MLflow PyFunc preserving lag history & recursive forecasting state
-                    tail_hist = [float(v) for v in values[-eff_lags:]]
+                    # Log genuine MLflow PyFunc preserving development-only lag history & recursive forecasting state
+                    tail_hist = list(dev_tail_history)
 
                     class _ForecastPyfunc(mlflow.pyfunc.PythonModel):
                         def __init__(self, model_obj, n_l, history, baseline_flag):

@@ -327,6 +327,9 @@ def recommend_validation_strategy_logic(
     if is_ordered_time:
         strategy = "timeseries_split"
         reason = f"Explicit monotonic datetime column '{time_column}' detected; chronological timeseries_split prevents future leakage."
+    elif not target_column or target_column not in df.columns:
+        strategy = "kfold"
+        reason = "No supervised target column assigned; use unsupervised train/holdout partitioning or kfold for exploratory checks."
     elif target_is_cat:
         strategy = "stratified_kfold"
         reason = "Target has discrete classes; stratified_kfold preserves class balance."

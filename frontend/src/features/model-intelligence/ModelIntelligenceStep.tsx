@@ -98,7 +98,16 @@ export function ModelIntelligenceStep({
       return b.r2 - a.r2;
     })[0];
 
-  const meetsCriteria = Boolean(bestCandidate && !bestCandidate.isBaseline && typeof bestCandidate.r2 === 'number' && Number.isFinite(bestCandidate.r2) && bestCandidate.r2 > 0);
+  // Eligibility is governed by backend baseline/quality checks rather than a hardcoded R² > 0 literal.
+  const meetsCriteria = Boolean(
+    bestCandidate &&
+    !bestCandidate.isBaseline &&
+    bestCandidate.health !== 'Below Baseline' &&
+    bestCandidate.health !== 'Insufficient Evidence' &&
+    (baseline && typeof baseline.rmse === 'number' && typeof bestCandidate.rmse === 'number'
+      ? bestCandidate.rmse < baseline.rmse
+      : typeof bestCandidate.r2 === 'number' && Number.isFinite(bestCandidate.r2))
+  );
   const [registration, setRegistration] = useState('');
   const [selectedClsRunId, setSelectedClsRunId] = useState<string>('');
   const [clsBusy, setClsBusy] = useState(false);
@@ -184,12 +193,17 @@ export function ModelIntelligenceStep({
       }
     };
     const handleClsFinalize = async () => {
-      if (!activeCls || !classificationRun) return;
+      if (!classificationRun) return;
       setClsBusy(true);
       try {
-        await api.finalizeChampion({ training_job_id: classificationRun.id, model_run_id: activeCls.runId });
+        const state = await api.getChampionState(classificationRun.id);
+        const championRunId = state.champion?.model_run_id;
+        if (!championRunId) {
+          throw new Error('No persisted champion found for this job. Select a champion first.');
+        }
+        await api.finalizeChampion({ training_job_id: classificationRun.id, model_run_id: championRunId });
         await useAutoMLStore.getState().refreshChampionState(classificationRun.id);
-        setRegistration(`Finalized champion: ${activeCls.name}`);
+        setRegistration(`Finalized champion: ${state.champion?.model_name || championRunId}`);
       } catch (err) {
         setRegistration(err instanceof Error ? err.message : String(err));
       } finally {
@@ -197,10 +211,15 @@ export function ModelIntelligenceStep({
       }
     };
     const handleClsEvaluateHoldout = async () => {
-      if (!activeCls || !classificationRun) return;
+      if (!classificationRun) return;
       setClsBusy(true);
       try {
-        const res = await api.evaluateHoldout(classificationRun.id, activeCls.runId);
+        const state = await api.getChampionState(classificationRun.id);
+        const championRunId = state.champion?.model_run_id;
+        if (!championRunId) {
+          throw new Error('No persisted champion found for this job. Select and finalize a champion first.');
+        }
+        const res = await api.evaluateHoldout(classificationRun.id, championRunId);
         await useAutoMLStore.getState().refreshChampionState(classificationRun.id);
         setRegistration(`Holdout evaluated (n=${res.n_rows ?? '?'}): F1=${fNum(res.f1)}, Accuracy=${fNum(res.accuracy)}, ROC-AUC=${fNum(res.roc_auc)}`);
       } catch (err) {
@@ -513,7 +532,7 @@ export function ModelIntelligenceStep({
 
         {!meetsCriteria && (
           <InfoBanner tone="red">
-            <strong>Acceptance Policy Check:</strong> No model currently meets the configured minimum R² acceptance criteria (0.20). Apply improvement recommendations to retrain, or explicitly approve an exception below.
+            <strong>Acceptance Policy Check:</strong> No candidate currently beats the baseline with sufficient validation evidence. Production eligibility is enforced by the backend after finalized holdout evaluation.
           </InfoBanner>
         )}
 

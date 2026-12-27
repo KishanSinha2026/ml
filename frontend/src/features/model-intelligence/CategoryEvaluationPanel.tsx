@@ -82,11 +82,12 @@ export function CategoryEvaluationPanel({
   };
 
   const handleChampionAction = async (action: 'select' | 'finalize' | 'evaluate') => {
-    if (!jobId || !runId) return;
+    if (!jobId) return;
     setRegBusy(true);
     setRegMsg(null);
     try {
       if (action === 'select') {
+        if (!runId) return;
         await api.selectChampion({
           training_job_id: jobId,
           model_run_id: runId,
@@ -96,11 +97,21 @@ export function CategoryEvaluationPanel({
         await refreshChampionState(jobId);
         setRegMsg({ ok: true, msg: `Selected champion: ${String(selected.name || selected.algorithmId)}.` });
       } else if (action === 'finalize') {
-        await api.finalizeChampion({ training_job_id: jobId, model_run_id: runId });
+        const state = await api.getChampionState(jobId);
+        const championRunId = state.champion?.model_run_id;
+        if (!championRunId) {
+          throw new Error('No persisted champion found for this job. Select a champion first.');
+        }
+        await api.finalizeChampion({ training_job_id: jobId, model_run_id: championRunId });
         await refreshChampionState(jobId);
-        setRegMsg({ ok: true, msg: `Finalized champion: ${String(selected.name || selected.algorithmId)}.` });
+        setRegMsg({ ok: true, msg: `Finalized champion: ${state.champion?.model_name || championRunId}.` });
       } else {
-        const res = await api.evaluateHoldout(jobId, runId);
+        const state = await api.getChampionState(jobId);
+        const championRunId = state.champion?.model_run_id;
+        if (!championRunId) {
+          throw new Error('No persisted champion found for this job. Select and finalize a champion first.');
+        }
+        const res = await api.evaluateHoldout(jobId, championRunId);
         await refreshChampionState(jobId);
         const summary = Object.entries(res)
           .filter(([k, v]) => typeof v === 'number' && Number.isFinite(v) && k !== 'n_rows')

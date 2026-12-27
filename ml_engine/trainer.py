@@ -583,14 +583,49 @@ def compute_canonical_holdout_fingerprint(df_test: pd.DataFrame, y_test: Any) ->
     return h.hexdigest()
 
 
-def compute_observation_keys(df: pd.DataFrame, source_prefix: str = "") -> list[str]:
+def compute_observation_keys(
+    df: pd.DataFrame,
+    source_prefix: str = "",
+    primary_key_cols: list[str] | None = None,
+) -> list[str]:
     """
-    Deterministic per-row observation identities generated BEFORE feature projection.
-    Includes duplicate occurrence index so identical rows still get distinct stable keys.
+    Deterministic per-row observation identities generated BEFORE feature projection,
+    filtering, and sampling.
+    - Prefers explicit primary_key_cols (or unambiguous unique non-null ID columns) combined with source_prefix.
+    - Otherwise hashes canonical complete raw-row content across ALL columns.
+    - Rejects unreliable/empty inputs rather than emitting weak identities.
     """
+    if df is None or len(df.columns) == 0:
+        raise ValueError("Cannot compute reliable observation keys for an empty schema.")
+    n_rows = len(df)
+    if n_rows == 0:
+        return []
+
+    pk_cols: list[str] = []
+    if primary_key_cols:
+        if all(c in df.columns for c in primary_key_cols) and not df[primary_key_cols].isna().any().any():
+            if not df.duplicated(subset=primary_key_cols).any():
+                pk_cols = list(primary_key_cols)
+    if not pk_cols and source_prefix:
+        for col in df.columns:
+            low = str(col).lower()
+            if low in ("id", "pk", "uuid", "record_id", "row_id") or low.endswith(("_id", "_pk")):
+                s = df[col]
+                if not s.isna().any() and int(s.nunique(dropna=False)) == n_rows:
+                    pk_cols = [str(col)]
+                    break
+
+    if pk_cols:
+        keys: list[str] = []
+        for rec in df[pk_cols].itertuples(index=False, name=None):
+            vals = [str(v) for v in rec]
+            raw = f"pk|{source_prefix}|{json.dumps(pk_cols)}|{json.dumps(vals, separators=(',', ':'))}"
+            keys.append(hashlib.sha256(raw.encode("utf-8")).hexdigest())
+        return keys
+
     cols = sorted(map(str, df.columns))
     counts: dict[str, int] = {}
-    keys: list[str] = []
+    keys = []
     for rec in df[cols].itertuples(index=False, name=None):
         norm = []
         for v in rec:
@@ -600,7 +635,7 @@ def compute_observation_keys(df: pd.DataFrame, source_prefix: str = "") -> list[
                 norm.append(f"{float(v):.10g}")
             else:
                 norm.append(str(v))
-        raw = f"{source_prefix}|{json.dumps(cols)}|{json.dumps(norm, separators=(',', ':'))}"
+        raw = f"row|{source_prefix}|{json.dumps(cols)}|{json.dumps(norm, separators=(',', ':'))}"
         occ = counts.get(raw, 0)
         counts[raw] = occ + 1
         keys.append(hashlib.sha256(f"{raw}#{occ}".encode("utf-8")).hexdigest())
@@ -966,8 +1001,13 @@ def run_real_training_suite(
     if target_column not in df.columns:
         raise ValueError(f"Target column '{target_column}' not found in dataset.")
 
+    # Compute stable observation identities BEFORE column projection, deduplication, or dropna!
+    raw_source_prefix = f"{mlflow_experiment_name}:{target_column}"
+    raw_obs_keys_full = compute_observation_keys(df, source_prefix=raw_source_prefix)
+
     # Respect selected_columns strictly if provided
     work_df = df.copy()
+    work_df.index = pd.RangeIndex(len(work_df))
     if selected_columns:
         keep_cols = [c for c in selected_columns if c in work_df.columns]
         if target_column not in keep_cols:
@@ -978,8 +1018,10 @@ def run_real_training_suite(
     dup_before = int(work_df.duplicated().sum())
     rows_before = int(len(work_df))
     if remove_duplicates:
-        work_df = work_df.drop_duplicates().reset_index(drop=True)
-    work_df = work_df.dropna(subset=[target_column]).reset_index(drop=True)
+        work_df = work_df.drop_duplicates()
+    work_df = work_df.dropna(subset=[target_column])
+    work_obs_keys = [raw_obs_keys_full[int(i)] for i in work_df.index]
+    work_df = work_df.reset_index(drop=True)
 
     if len(work_df) < max(15, cv_folds * 3):
         raise ValueError(f"Dataset too small ({len(work_df)} rows) for {cv_folds}-fold cross-validation.")
@@ -1142,8 +1184,7 @@ def run_real_training_suite(
     # Persist locked holdout evaluation data & training-partition reference SEPARATELY from serving artifacts!
     eval_dir = artifact_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
-    raw_obs_keys = compute_observation_keys(work_df)
-    holdout_obs_keys = [raw_obs_keys[int(i)] for i in test_idx]
+    holdout_obs_keys = [work_obs_keys[int(i)] for i in test_idx]
     save_artifact({
         "holdout_df": df_test[feature_cols],
         "holdout_y": y_test,

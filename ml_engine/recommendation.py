@@ -137,23 +137,40 @@ def train_recommendation_suite(
     if not holdout_by_user:
         raise ValueError("No users have >= 2 distinct item interactions for holdout evaluation.")
 
-    # Always carve an inner validation split STRICTLY from train_mat so tuning AND
-    # candidate comparison NEVER touch final holdout_by_user!
-    inner_train_mat = train_mat.copy()
-    inner_val_by_user: dict[int, set[int]] = {}
-    inner_rng = np.random.default_rng(random_seed + 101)
+    # Strictly separate THREE disjoint interaction partitions:
+    #   1) holdout_by_user: locked final champion evaluation (NEVER touched during tuning or comparison)
+    #   2) compare_val_by_user: independent candidate comparison partition
+    #   3) tune_val_by_user: independent Optuna hyperparameter tuning partition
+    compare_train_mat = train_mat.copy()
+    compare_val_by_user: dict[int, set[int]] = {}
+    compare_rng = np.random.default_rng(random_seed + 101)
     for u_int in range(len(users)):
         pos_items = np.where(train_mat[u_int] > 0)[0]
         if len(pos_items) >= 2:
-            pick_i = int(pos_items[int(inner_rng.integers(0, len(pos_items)))])
-            inner_val_by_user[u_int] = {pick_i}
-            inner_train_mat[u_int, pick_i] = 0.0
+            pick_i = int(pos_items[int(compare_rng.integers(0, len(pos_items)))])
+            compare_val_by_user[u_int] = {pick_i}
+            compare_train_mat[u_int, pick_i] = 0.0
+
+    tune_train_mat = compare_train_mat.copy()
+    tune_val_by_user: dict[int, set[int]] = {}
+    tune_rng = np.random.default_rng(random_seed + 211)
+    for u_int in range(len(users)):
+        pos_items = np.where(compare_train_mat[u_int] > 0)[0]
+        if len(pos_items) >= 2:
+            pick_i = int(pos_items[int(tune_rng.integers(0, len(pos_items)))])
+            tune_val_by_user[u_int] = {pick_i}
+            tune_train_mat[u_int, pick_i] = 0.0
 
     # Reject insufficient interaction history BEFORE expensive training or MLflow logging!
-    if not inner_val_by_user:
+    if not compare_val_by_user:
         raise ValueError(
-            "Insufficient user interaction history to form an independent inner validation split "
-            "(requires users with >= 3 distinct items to separate tuning, comparison, and final holdout)."
+            "Insufficient user interaction history to form an independent candidate-comparison partition "
+            "(requires users with >= 3 distinct items to separate comparison from final holdout)."
+        )
+    if optuna_enabled and int(optuna_trials) >= 2 and not tune_val_by_user:
+        raise ValueError(
+            "Insufficient user interaction history to form an independent Optuna tuning partition "
+            "(requires users with >= 4 distinct items to separate tuning, comparison, and final holdout)."
         )
 
     art_dir = Path(artifact_dir) if artifact_dir is not None else Path("data/artifacts") / f"rec_{int(time.time() * 1000)}"
@@ -255,26 +272,26 @@ def train_recommendation_suite(
                         max_nb = max(2, min(30, len(items) - 1))
                         tp["top_neighbors"] = trial.suggest_int("top_neighbors", 2, max_nb)
                     else:
-                        max_f = max(2, min(32, min(inner_train_mat.shape) - 1))
+                        max_f = max(2, min(32, min(tune_train_mat.shape) - 1))
                         tp["n_factors"] = trial.suggest_int("n_factors", 1, max_f)
-                    iv_scores = _fit_scores(aid, inner_train_mat, tp)
-                    iv_metrics = _eval_topk(users, items, inner_train_mat, iv_scores, inner_val_by_user, top_k)
-                    sc = float(iv_metrics[opt_metric])
+                    tune_scores = _fit_scores(aid, tune_train_mat, tp)
+                    trial_metrics = _eval_topk(users, items, tune_train_mat, tune_scores, tune_val_by_user, top_k)
+                    sc = float(trial_metrics[opt_metric])
                     optuna_history.append({"number": trial.number, "params": tp, "score": round(sc, 4), "metric": opt_metric})
                     return sc
 
                 study.optimize(_rec_obj, n_trials=int(optuna_trials))
                 best_params = dict(study.best_params or {})
 
-            # Candidate evaluation uses strictly INNER validation split; final holdout stays LOCKED!
-            val_score_mat = _fit_scores(aid, inner_train_mat, best_params)
-            validation_metrics = _eval_topk(users, items, inner_train_mat, val_score_mat, inner_val_by_user, top_k)
+            # Candidate comparison uses strictly the independent COMPARISON partition (disjoint from tuning & final holdout)!
+            val_score_mat = _fit_scores(aid, compare_train_mat, best_params)
+            validation_metrics = _eval_topk(users, items, compare_train_mat, val_score_mat, compare_val_by_user, top_k)
             metrics = dict(validation_metrics)
             score_mat = _fit_scores(aid, train_mat, best_params)
             pop_order = np.argsort(train_mat.sum(axis=0))[::-1]
             # Sample real Top-K recommendations for up to 5 training-active users (never revealing holdout items)
             sample_recs = []
-            for u_idx in list(inner_val_by_user.keys())[:5]:
+            for u_idx in list(compare_val_by_user.keys())[:5]:
                 sc = score_mat[u_idx].copy()
                 sc[train_mat[u_idx] > 0] = -np.inf
                 top_i = np.argsort(sc)[::-1][:max(1, min(int(top_k), len(items)))]
@@ -393,7 +410,8 @@ def train_recommendation_suite(
         "rating_column": rating_column or "",
         "n_users": len(users),
         "n_items": len(items),
-        "evaluated_users": len(inner_val_by_user),
+        "evaluated_users": len(compare_val_by_user),
+        "tuning_users": len(tune_val_by_user),
         "holdout_users": len(holdout_by_user),
         "holdout_locked": True,
         "top_k": int(top_k),
