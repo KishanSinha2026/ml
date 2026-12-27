@@ -255,6 +255,48 @@ class MlflowServingManager:
         pred_val = preds[0]
         return {"prediction": pred_val, "latency_ms": latency_ms, "serving_uri": f"http://127.0.0.1:{srv.port}"}
 
+    def invoke_batch(
+        self,
+        deployment_id: str,
+        records: list[dict[str, Any]],
+        timeout_sec: float = 60.0,
+        rate_limit_rpm: int = 120,
+        max_bytes: int = 2_097_152,
+    ) -> dict[str, Any]:
+        import json
+
+        if not records:
+            raise ValueError("Batch payload must contain at least one record.")
+        raw = json.dumps({"dataframe_records": records}).encode("utf-8")
+        if len(raw) > max_bytes:
+            raise ValueError(f"Batch payload exceeds limit ({len(raw)} > {max_bytes} bytes).")
+
+        with self._lock:
+            srv = self._servers.get(deployment_id)
+            if not srv or srv.process.poll() is not None:
+                raise RuntimeError("MLflow serving process is not running for this deployment.")
+            now = time.time()
+            while srv.rate_limit_hits and now - srv.rate_limit_hits[0] > 60.0:
+                srv.rate_limit_hits.popleft()
+            if rate_limit_rpm > 0 and len(srv.rate_limit_hits) >= rate_limit_rpm:
+                raise PermissionError(f"Rate limit exceeded ({rate_limit_rpm} requests/min).")
+            srv.rate_limit_hits.append(now)
+            inv_url = f"http://127.0.0.1:{srv.port}/invocations"
+
+        t0 = time.perf_counter()
+        with httpx.Client(timeout=timeout_sec) as client:
+            res = client.post(inv_url, content=raw, headers={"Content-Type": "application/json"})
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if 400 <= res.status_code < 500:
+            raise ValueError(f"MLflow batch input rejected: {res.text[:500]}")
+        if res.status_code >= 400:
+            raise RuntimeError(f"MLflow batch serving error (HTTP {res.status_code}): {res.text[:500]}")
+        data = res.json()
+        preds = data.get("predictions")
+        if not isinstance(preds, list) or len(preds) != len(records):
+            raise RuntimeError(f"Invalid batch response from MLflow: expected {len(records)} predictions.")
+        return {"predictions": preds, "latency_ms": latency_ms, "serving_uri": f"http://127.0.0.1:{srv.port}"}
+
     def stop_server(self, deployment_id: str) -> bool:
         with self._lock:
             srv = self._servers.pop(deployment_id, None)

@@ -558,6 +558,10 @@ class InferenceFeedbackRequest(BaseModel):
     actual_value: float | int | str
 
 
+class BatchPredictRequest(BaseModel):
+    records: list[dict[str, Any]] = Field(..., min_length=1, max_length=500)
+
+
 class ValidateExpressionRequest(BaseModel):
     connection_id: str
     schema_name: str = "main"
@@ -1728,19 +1732,84 @@ def register_model(req: RegisterModelRequest, db: Session = Depends(get_db)):
     return {"id": rid, "name": req.model_name, "version": version_str, "alias": req.alias, "run_id": req.run_id}
 
 
-@app.post(f"{settings.api_prefix}/models/{{model_id}}/promote")
-def promote_model(model_id: str, req: PromoteModelRequest, db: Session = Depends(get_db)):
+def _check_production_eligibility(db: Session, rec: RegisteredModelEntry) -> dict[str, Any]:
+    """Server-side production eligibility gate enforcing completed job, lineage, finalized champion & locked holdout."""
+    reasons: list[str] = []
+    checks: dict[str, bool] = {}
+
+    job = db.get(TrainingRunRecord, rec.training_job_id) if rec.training_job_id else None
+    checks["training_job_completed"] = bool(job and str(job.status or "").lower() == "completed")
+    if not checks["training_job_completed"]:
+        reasons.append("Associated training job is missing or not completed.")
+
+    snap = db.get(DatasetSnapshot, job.dataset_snapshot_id) if (job and job.dataset_snapshot_id) else None
+    checks["dataset_lineage_valid"] = bool(snap and snap.fingerprint_sha256 and len(snap.fingerprint_sha256) == 64)
+    if not checks["dataset_lineage_valid"]:
+        reasons.append("Immutable dataset snapshot lineage or checksum is missing.")
+
+    champ = (
+        db.query(ChampionSelection)
+        .filter(ChampionSelection.training_job_id == rec.training_job_id)
+        .order_by(ChampionSelection.created_at.desc())
+        .first()
+        if rec.training_job_id
+        else None
+    )
+    checks["is_finalized_champion"] = bool(champ and champ.model_run_id == rec.run_id and champ.finalized == 1)
+    if not checks["is_finalized_champion"]:
+        reasons.append("Model version is not the finalized champion for its training job.")
+
+    checks["holdout_evaluated"] = bool(
+        champ and champ.model_run_id == rec.run_id and champ.holdout_evaluated == 1 and champ.holdout_status == "completed"
+    )
+    if not checks["holdout_evaluated"]:
+        reasons.append("Finalized champion has not completed locked holdout evaluation.")
+
+    checks["not_rejected"] = str(rec.approval_status or "") != "Rejected"
+    if not checks["not_rejected"]:
+        reasons.append("Model approval status is Rejected.")
+
+    return {
+        "model_id": rec.id,
+        "name": rec.name,
+        "version": rec.version,
+        "eligible": all(checks.values()),
+        "checks": checks,
+        "reasons": reasons,
+    }
+
+
+@app.get(f"{settings.api_prefix}/models/{{model_id}}/eligibility")
+def get_model_eligibility(model_id: str, db: Session = Depends(get_db)):
     rec = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == model_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Registered model not found.")
+    return _check_production_eligibility(db, rec)
+
+
+@app.post(f"{settings.api_prefix}/models/{{model_id}}/promote")
+def promote_model(model_id: str, req: PromoteModelRequest, db: Session = Depends(get_db)):
+    if req.alias not in ("Candidate", "Champion", "Production"):
+        raise HTTPException(status_code=400, detail="Alias must be Candidate, Champion, or Production.")
+    rec = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == model_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Registered model not found.")
+    if req.alias == "Production":
+        elig = _check_production_eligibility(db, rec)
+        if not elig["eligible"]:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Model is not eligible for Production promotion: {'; '.join(elig['reasons'])}",
+            )
     try:
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
         MlflowClient(tracking_uri=settings.mlflow_tracking_uri).set_registered_model_alias(name=rec.name, alias=req.alias, version=rec.version.lstrip("v"))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"MLflow alias update failed: {exc}")
     rec.alias = req.alias
-    rec.approval_status = "Approved"
-    db.add(ApprovalRequest(id=f"apr_{uuid.uuid4().hex[:8]}", entity_type="registered_model", entity_id=rec.id, requested_action=f"promote_to_{req.alias}", actor="workspace_operator", decision="Approved", notes=req.notes))
+    rec.approval_status = "Approved" if req.alias in ("Champion", "Production") else "Pending Approval"
+    db.add(ApprovalRequest(id=f"apr_{uuid.uuid4().hex[:8]}", entity_type="registered_model", entity_id=rec.id, requested_action=f"promote_to_{req.alias}", actor="workspace_operator", decision=rec.approval_status, notes=req.notes))
+    _audit(db, "model_promoted", "registered_model", rec.id, f"{rec.name} {rec.version} -> {req.alias}")
     db.commit()
     return {"id": rec.id, "alias": rec.alias, "approval_status": rec.approval_status}
 
@@ -1753,7 +1822,7 @@ def list_deployments(db: Session = Depends(get_db)):
         tot = len(logs)
         errs = sum(1 for l in logs if not l.success)
         lats = [l.latency_ms for l in logs if l.success]
-        out.append({"id": d.id, "name": d.name, "registeredModelId": d.registered_model_id, "modelName": d.model_name, "modelVersion": d.model_version, "environment": d.environment, "type": d.deployment_type, "status": d.status, "computeProfile": d.compute_profile, "endpointUrl": d.endpoint_url, "requestsCount": tot, "errorRate": round((errs / tot) * 100.0, 2) if tot else 0.0, "p95LatencyMs": round(float(np.percentile(lats, 95)), 2) if lats else 0.0, "replicas": d.replicas, "rateLimitRpm": d.rate_limit_rpm, "timeoutSec": d.timeout_sec, "authMode": d.auth_mode, "inputSchema": json.loads(d.input_schema_json or "[]"), "createdAt": d.created_at.strftime("%Y-%m-%d %H:%M UTC") if d.created_at else ""})
+        out.append({"id": d.id, "name": d.name, "registeredModelId": d.registered_model_id, "modelName": d.model_name, "modelVersion": d.model_version, "environment": d.environment, "type": d.deployment_type, "servingScope": "local_subprocess", "servingMode": d.serving_mode, "modelUri": d.model_uri, "status": d.status, "lastError": d.last_error or "", "computeProfile": d.compute_profile, "endpointUrl": d.endpoint_url, "requestsCount": tot, "errorRate": round((errs / tot) * 100.0, 2) if tot else 0.0, "p95LatencyMs": round(float(np.percentile(lats, 95)), 2) if lats else 0.0, "replicas": d.replicas, "rateLimitRpm": d.rate_limit_rpm, "timeoutSec": d.timeout_sec, "authMode": d.auth_mode, "inputSchema": json.loads(d.input_schema_json or "[]"), "createdAt": d.created_at.strftime("%Y-%m-%d %H:%M UTC") if d.created_at else ""})
     return {"deployments": out}
 
 
@@ -1785,6 +1854,18 @@ def create_deployment(req: CreateDeploymentRequest, db: Session = Depends(get_db
     rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == req.registered_model_id).first()
     if not rm:
         raise HTTPException(status_code=404, detail="Registered model not found.")
+    if str(req.environment or "").lower() == "production":
+        elig = _check_production_eligibility(db, rm)
+        if not elig["eligible"]:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Production deployment blocked: {'; '.join(elig['reasons'])}",
+            )
+        if rm.alias != "Production":
+            raise HTTPException(
+                status_code=409,
+                detail="Production deployment requires a model version promoted to the 'Production' alias.",
+            )
     dep_id = f"dep_{uuid.uuid4().hex[:8]}"
     endpoint = f"{settings.public_base_url}{settings.api_prefix}/deployments/{dep_id}/predict"
     model_uri = f"models:/{rm.name}/{rm.version.lstrip('v')}"
@@ -1816,6 +1897,7 @@ def create_deployment(req: CreateDeploymentRequest, db: Session = Depends(get_db
         "id": dep.id,
         "status": dep.status,
         "serving_mode": dep.serving_mode,
+        "serving_scope": "local_subprocess",
         "model_uri": dep.model_uri,
         "serving_uri": dep.serving_uri,
         "serving_port": dep.serving_port,
@@ -1876,8 +1958,14 @@ def rollback_deployment(dep_id: str, req: RollbackDeploymentRequest, db: Session
             raise HTTPException(status_code=404, detail="Deployment not found.")
         target_rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == req.registered_model_id).first()
         prev_version = f"{dep.model_name}:{dep.model_version}"
-        if target_rm and target_rm.name != dep.model_name:
+        if not target_rm:
+            raise HTTPException(404, "Target registered model version not found.")
+        if target_rm.name != dep.model_name:
             raise HTTPException(400, "Rollback requires a version of the same registered model.")
+        if str(dep.environment or "").lower() == "production":
+            elig = _check_production_eligibility(db, target_rm)
+            if not elig["eligible"]:
+                raise HTTPException(409, f"Production rollback target ineligible: {'; '.join(elig['reasons'])}")
         _activate_model(db, dep, target_rm)
         _audit(db, "deployment_rolled_back", "deployment", dep_id, f"{prev_version} -> {target_rm.name}:{target_rm.version}")
         db.commit()
@@ -1932,6 +2020,70 @@ def predict_deployment(dep_id: str, req: PredictRequest, db: Session = Depends(g
                 dep.status, dep.last_error = "Unhealthy", str(exc)
                 db.commit()
                 raise HTTPException(503, str(exc)) from exc
+            raise HTTPException(502, str(exc)) from exc
+
+
+@app.post(f"{settings.api_prefix}/deployments/{{dep_id}}/predict-batch")
+def predict_deployment_batch(dep_id: str, req: BatchPredictRequest, db: Session = Depends(get_db)):
+    with serving_manager.operation(dep_id):
+        dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
+        if not dep:
+            raise HTTPException(status_code=404, detail="Deployment not found.")
+        if dep.serving_mode != "mlflow_models_serve" or dep.status != "Running":
+            raise HTTPException(status_code=503, detail=f"Deployment is '{dep.status}'.")
+
+        schema_cols = json.loads(dep.input_schema_json or "[]")
+        schema_set = set(schema_cols)
+        for idx, rec in enumerate(req.records):
+            unexpected = sorted(set(rec) - schema_set)
+            if unexpected:
+                raise HTTPException(400, f"Row {idx} has unexpected feature(s): {', '.join(unexpected)}")
+            missing = [c for c in schema_cols if c not in rec]
+            if missing:
+                raise HTTPException(400, f"Row {idx} missing required feature(s): {', '.join(missing)}")
+
+        try:
+            out = serving_manager.invoke_batch(
+                dep_id,
+                req.records,
+                timeout_sec=max(30.0, float(dep.timeout_sec or 30)),
+                rate_limit_rpm=int(dep.rate_limit_rpm or 120),
+            )
+            preds = out["predictions"]
+            per_row_ms = round(float(out["latency_ms"]) / max(1, len(preds)), 3)
+            request_ids: list[str] = []
+            for rec, pred in zip(req.records, preds):
+                rid = f"inf_{uuid.uuid4().hex[:10]}"
+                request_ids.append(rid)
+                pval = float(pred) if isinstance(pred, (int, float)) else None
+                db.add(InferenceRequestLog(
+                    id=rid,
+                    deployment_id=dep_id,
+                    registered_model_id=dep.registered_model_id,
+                    input_json=json.dumps(rec),
+                    prediction_value=pval,
+                    prediction_json=json.dumps(pred),
+                    latency_ms=per_row_ms,
+                    success=1,
+                ))
+            db.commit()
+            return {
+                "deployment_id": dep_id,
+                "model": f"{dep.model_name}:{dep.model_version}",
+                "serving_mode": "mlflow_models_serve",
+                "serving_scope": "local_subprocess",
+                "count": len(preds),
+                "latency_ms": out["latency_ms"],
+                "request_ids": request_ids,
+                "predictions": preds,
+            }
+        except PermissionError as exc:
+            raise HTTPException(status_code=429, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(413 if "payload exceeds" in str(exc) else 400, str(exc)) from exc
+        except httpx.TimeoutException as exc:
+            raise HTTPException(504, str(exc) or "MLflow batch prediction timed out") from exc
+        except Exception as exc:
             raise HTTPException(502, str(exc)) from exc
 
 
