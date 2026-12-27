@@ -409,6 +409,11 @@ export const api = {
     }),
   updateDeploymentStatus: (depId: string, status: 'Running' | 'Stopped') =>
     apiFetch<{ id: string; status: string }>(`/deployments/${depId}/status?status=${status}`, { method: 'POST' }),
+  rollbackDeployment: (depId: string, registered_model_id: string) =>
+    apiFetch<{ id: string; previous: string; current: string; status: string; model_uri: string }>(
+      `/deployments/${depId}/rollback`,
+      { method: 'POST', body: JSON.stringify({ registered_model_id }) }
+    ),
   predict: (depId: string, features: Record<string, unknown>) =>
     apiFetch<{
       deployment_id: string;

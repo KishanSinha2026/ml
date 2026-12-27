@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Card, Drawer, InfoBanner } from '../../components/ui/primitives';
 import { TrainedModelsTableV2 } from '../model-intelligence/TrainedModelsTableV2';
-import { MLFLOW_UI_BASE } from '../../services/apiClient';
+import { MLFLOW_UI_BASE, api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import { cn, formatDuration } from '../../utils/cn';
 
@@ -34,6 +34,7 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
     trainingElapsedMs,
     trainingLogs,
     isTraining,
+    activeJobId,
     activeJobStage,
     activeJobProgress,
     activeJobStatus,
@@ -50,6 +51,26 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
   const holdoutApprox = Math.max(1, Math.round((datasetRows.length * (valPct || 15)) / 100));
 
   const [logsOpen, setLogsOpen] = useState(false);
+  const [retryBusy, setRetryBusy] = useState(false);
+
+  const handleRetryJob = async () => {
+    if (!activeJobId) return;
+    setRetryBusy(true);
+    try {
+      const res = await api.retryTraining(activeJobId);
+      useAutoMLStore.setState({
+        activeJobId: res.job_id,
+        activeJobStatus: 'running',
+        isTraining: true,
+        lastTrainError: null,
+        trainingLogs: [`Retried job ${activeJobId} -> new job ${res.job_id} (snapshot ${res.snapshot_id}).`],
+      });
+    } catch (err) {
+      useAutoMLStore.setState({ lastTrainError: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setRetryBusy(false);
+    }
+  };
 
   const latestRun = experimentRuns[0];
   const mlflowRunUrl =
@@ -92,9 +113,16 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
               <Square className="w-3.5 h-3.5" /> Cancel Job
             </Button>
           ) : (
-            <Button variant="secondary" disabled={!backendConnected} onClick={() => executeRealTraining('ProvAI Training Run')}>
-              <Play className="w-3.5 h-3.5 text-emerald-600" /> Run Real Training
-            </Button>
+            <>
+              {(activeJobStatus === 'failed' || activeJobStatus === 'cancelled') && activeJobId && (
+                <Button variant="secondary" disabled={!backendConnected || retryBusy} onClick={handleRetryJob}>
+                  <Play className="w-3.5 h-3.5 text-amber-600" /> {retryBusy ? 'Retrying...' : 'Retry Job'}
+                </Button>
+              )}
+              <Button variant="secondary" disabled={!backendConnected} onClick={() => executeRealTraining('ProvAI Training Run')}>
+                <Play className="w-3.5 h-3.5 text-emerald-600" /> Run Real Training
+              </Button>
+            </>
           )}
           <Button variant="primary" disabled={leaderboardModels.length === 0} onClick={onViewLeaderboard}>
             Open Leaderboard <ArrowRight className="w-3.5 h-3.5" />

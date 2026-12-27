@@ -65,9 +65,8 @@ export function PerformanceInspectTab({ model }: { model: ModelCandidateResult }
               className="w-full"
             />
           </div>
-          <div className="flex gap-3 text-[12px]">
-            <span>Est. Precision: <strong className="font-mono">{(0.58 + decisionThreshold * 0.3).toFixed(2)}</strong></span>
-            <span>Est. Recall: <strong className="font-mono">{(0.95 - decisionThreshold * 0.55).toFixed(2)}</strong></span>
+          <div className="text-[12px] text-[#64748B]">
+            Threshold sweep metrics are computed strictly from real validation probabilities during classification training (no synthetic estimates shown).
           </div>
         </Card>
       )}
@@ -678,35 +677,67 @@ export function ImprovementInspectTab({ onRetrain }: { onRetrain: () => void }) 
 
 export function RunDetailsInspectTab({ model }: { model: ModelCandidateResult }) {
   const { datasetVersion, splitStrategy, cvFolds, randomSeed } = useAutoMLStore();
+  const trials = (model as ModelCandidateResult & { optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric?: string }> }).optunaTrials || [];
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      <Card className="p-4 space-y-2 text-[12px]">
-        <h4 className="text-[13px] font-semibold mb-2">MLflow Tracking Metadata</h4>
-        {[
-          ['Experiment ID', model.experimentId],
-          ['Run ID', model.runId],
-          ['Algorithm', model.name],
-          ['Dataset Version', datasetVersion],
-          ['Dataset Fingerprint', 'sha256:9c84a21f...3e71'],
-          ['Validation Strategy', `${splitStrategy} (${cvFolds} folds)`],
-          ['Random Seed', String(randomSeed)],
-          ['Training Duration', `${model.durationMs} ms`],
-          ['Artifact Size', `${model.modelSizeKb} KB`],
-          ['Est. P50 Latency', `${model.latencyMs} ms`],
-        ].map(([k, v]) => (
-          <div key={k} className="flex justify-between border-b last:border-b-0 border-slate-100 py-1.5">
-            <span className="text-[#64748B]">{k}</span>
-            <span className="font-mono font-medium text-[#0F172A]">{v}</span>
-          </div>
-        ))}
-      </Card>
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <Card className="p-4 space-y-2 text-[12px]">
+          <h4 className="text-[13px] font-semibold mb-2">MLflow Tracking Metadata</h4>
+          {[
+            ['Experiment ID', model.experimentId || '—'],
+            ['Run ID', model.runId || '—'],
+            ['Algorithm', model.name],
+            ['Dataset Version', datasetVersion],
+            ['Validation Strategy', `${splitStrategy} (${cvFolds} folds)`],
+            ['Random Seed', String(randomSeed)],
+            ['Training Duration', `${model.durationMs} ms`],
+            ['Artifact Size', `${model.modelSizeKb} KB`],
+            ['Measured Latency', `${model.latencyMs} ms`],
+          ].map(([k, v]) => (
+            <div key={k} className="flex justify-between border-b last:border-b-0 border-slate-100 py-1.5">
+              <span className="text-[#64748B]">{k}</span>
+              <span className="font-mono font-medium text-[#0F172A]">{v}</span>
+            </div>
+          ))}
+        </Card>
 
-      <Card className="p-4">
-        <h4 className="text-[13px] font-semibold mb-2">Logged Hyperparameters</h4>
-        <pre className="bg-slate-950 text-blue-100 p-3 rounded-[8px] font-mono text-[11.5px] overflow-x-auto">
-          {JSON.stringify(model.hyperparameters, null, 2)}
-        </pre>
-      </Card>
+        <Card className="p-4 space-y-3">
+          <h4 className="text-[13px] font-semibold">Logged Hyperparameters</h4>
+          <pre className="bg-slate-950 text-blue-100 p-3 rounded-[8px] font-mono text-[11.5px] overflow-x-auto">
+            {JSON.stringify(model.hyperparameters, null, 2)}
+          </pre>
+        </Card>
+      </div>
+      {trials.length > 0 && (
+        <Card className="overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-[#E2E8F0] flex items-center justify-between">
+            <h4 className="text-[13px] font-semibold">Optuna Optimization Trials ({trials.length})</h4>
+            <Badge tone="green">Measured on training CV folds only</Badge>
+          </div>
+          <div className="max-h-[220px] overflow-y-auto">
+            <table className="w-full text-left border-collapse text-[11.5px]">
+              <thead>
+                <tr className="bg-slate-50 border-b text-[10px] uppercase text-slate-500 font-semibold sticky top-0">
+                  <th className="px-3 py-1.5">Trial</th>
+                  <th className="px-3 py-1.5">Metric</th>
+                  <th className="px-3 py-1.5 text-right">Score</th>
+                  <th className="px-3 py-1.5">Parameters</th>
+                </tr>
+              </thead>
+              <tbody>
+                {trials.map((t) => (
+                  <tr key={t.number} className="border-b last:border-b-0 border-slate-100">
+                    <td className="px-3 py-1.5 font-mono">#{t.number}</td>
+                    <td className="px-3 py-1.5 font-mono text-slate-600">{t.metric || 'objective'}</td>
+                    <td className="px-3 py-1.5 text-right font-mono font-semibold text-[#2563EB]">{Number(t.score).toFixed(4)}</td>
+                    <td className="px-3 py-1.5 font-mono text-[10.5px] text-slate-600">{JSON.stringify(t.params)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
     </div>
   );
 }

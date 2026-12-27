@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Rocket, Play, Square, Send, Plus } from 'lucide-react';
+import { Rocket, Play, Square, Send, Plus, RotateCcw } from 'lucide-react';
 import { Badge, Button, Card, Drawer, InfoBanner } from '../../components/ui/primitives';
 import { api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
@@ -9,36 +9,38 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
   const { deployments, registeredModels, datasetRows, backendConnected, refreshDeployments, refreshMonitoring } =
     useAutoMLStore();
 
+  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [selectedEnv, setSelectedEnv] = useState<'Staging' | 'Production'>('Staging');
   const [testDep, setTestDep] = useState<DeploymentRecord | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
   const [payloadText, setPayloadText] = useState('{}');
   const [testOutput, setTestOutput] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const buildPayloadForDeployment = (dep: DeploymentRecord) => {
+  const buildPayloadForDeployment = (dep: DeploymentRecord, isBatch = false) => {
     const schemaCols = (dep as DeploymentRecord & { inputSchema?: string[] }).inputSchema || [];
     const sampleRow = datasetRows[0] || {};
     const sample: Record<string, unknown> = {};
     for (const col of schemaCols) {
       if (col in sampleRow && sampleRow[col] !== null && sampleRow[col] !== undefined) {
         sample[col] = sampleRow[col];
+      } else if (col === 'horizon') {
+        sample[col] = 3;
+      } else if (col === 'top_k') {
+        sample[col] = 5;
+      } else if (/(region|type|name|city|state|category|neighborhood|churned|user_id|item_id)/.test(col.toLowerCase())) {
+        sample[col] = '';
       } else {
-        const lower = col.toLowerCase();
-        if (lower.includes('date') || lower.includes('time')) {
-          sample[col] = '05-02-2010';
-        } else if (/(region|type|name|city|state|category|neighborhood|churned|flag_str)/.test(lower)) {
-          sample[col] = 'value';
-        } else {
-          sample[col] = 0;
-        }
+        sample[col] = 0;
       }
     }
-    return JSON.stringify(sample, null, 2);
+    return JSON.stringify(isBatch ? [sample, sample] : sample, null, 2);
   };
 
   const handleDeployNew = async () => {
-    const model = registeredModels[0];
+    const model = registeredModels.find((m) => m.id === selectedModelId) || registeredModels[0];
     if (!model) {
       setFeedback({ ok: false, msg: 'No registered MLflow model found. Register a model first.' });
       return;
@@ -48,12 +50,27 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
     try {
       const res = await api.createDeployment({
         registered_model_id: model.id,
-        name: `${model.name}-${model.version}-staging`,
-        environment: 'Staging',
+        name: `${model.name}-${model.version}-${selectedEnv.toLowerCase()}`,
+        environment: selectedEnv,
         deployment_type: 'REST API',
+        serving_mode: 'mlflow_models_serve',
       });
       await refreshDeployments();
-      setFeedback({ ok: true, msg: `Deployed real REST inference endpoint: ${res.endpoint_url}` });
+      setFeedback({ ok: true, msg: `Deployed real MLflow REST inference endpoint: ${res.endpoint_url}` });
+    } catch (err) {
+      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRollback = async (dep: DeploymentRecord, targetModelId: string) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await api.rollbackDeployment(dep.id, targetModelId);
+      await refreshDeployments();
+      setFeedback({ ok: true, msg: `Rolled back ${dep.name}: ${res.previous} → ${res.current}` });
     } catch (err) {
       setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -77,7 +94,9 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
     setTestError(null);
     try {
       const parsed = JSON.parse(payloadText);
-      const res = await api.predict(testDep.id, parsed);
+      const res = batchMode
+        ? await api.predictBatch(testDep.id, Array.isArray(parsed) ? parsed : [parsed])
+        : await api.predict(testDep.id, parsed);
       setTestOutput(JSON.stringify(res, null, 2));
       await refreshDeployments();
       await refreshMonitoring();
@@ -91,15 +110,40 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className={embedded ? 'text-[15px] font-semibold' : 'text-[18px] font-semibold'}>
-            Model Deployments & Live Inference
+            Model Deployments &amp; Live Inference
           </h2>
           <p className="text-[12.5px] text-[#64748B]">
-            Real REST inference served directly from persisted fitted model & preprocessor artifacts. Requests are validated and logged for drift monitoring.
+            Real MLflow PyFunc REST &amp; batch inference (`mlflow models serve`). Requests are validated against model signature and logged for drift monitoring.
           </p>
         </div>
-        <Button variant="primary" size="sm" disabled={!backendConnected || registeredModels.length === 0 || busy} onClick={handleDeployNew}>
-          <Plus className="w-3.5 h-3.5" /> {busy ? 'Deploying...' : 'Deploy Registered Model'}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {registeredModels.length > 0 && (
+            <>
+              <select
+                value={selectedModelId || registeredModels[0]?.id || ''}
+                onChange={(e) => setSelectedModelId(e.target.value)}
+                className="px-2.5 py-1.5 bg-white border border-[#E2E8F0] rounded-[7px] text-[12px] font-mono"
+              >
+                {registeredModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} {m.version} ({m.alias})
+                  </option>
+                ))}
+              </select>
+              <select
+                value={selectedEnv}
+                onChange={(e) => setSelectedEnv(e.target.value as 'Staging' | 'Production')}
+                className="px-2.5 py-1.5 bg-white border border-[#E2E8F0] rounded-[7px] text-[12px]"
+              >
+                <option value="Staging">Staging</option>
+                <option value="Production">Production (gated)</option>
+              </select>
+            </>
+          )}
+          <Button variant="primary" size="sm" disabled={!backendConnected || registeredModels.length === 0 || busy} onClick={handleDeployNew}>
+            <Plus className="w-3.5 h-3.5" /> {busy ? 'Deploying...' : 'Deploy Model'}
+          </Button>
+        </div>
       </div>
 
       {!backendConnected && <InfoBanner tone="red">Backend unavailable. No fake deployments shown.</InfoBanner>}
@@ -111,72 +155,89 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
         </Card>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-          {deployments.map((dep) => (
-            <Card key={dep.id} className="p-4 space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Rocket className="w-4 h-4 text-[#2563EB]" />
-                    <h3 className="text-[13.5px] font-semibold text-[#0F172A]">{dep.name}</h3>
+          {deployments.map((dep) => {
+            const altVersions = registeredModels.filter(
+              (m) => m.name === dep.modelName && m.version !== dep.modelVersion
+            );
+            return (
+              <Card key={dep.id} className="p-4 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Rocket className="w-4 h-4 text-[#2563EB]" />
+                      <h3 className="text-[13.5px] font-semibold text-[#0F172A]">{dep.name}</h3>
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-500 mt-0.5">
+                      {dep.modelName} ({dep.modelVersion}) · {dep.type}
+                    </div>
                   </div>
-                  <div className="font-mono text-[11px] text-slate-500 mt-0.5">
-                    {dep.modelName} ({dep.modelVersion}) · {dep.type}
+                  <div className="flex items-center gap-1.5">
+                    <Badge tone={dep.environment === 'Production' ? 'red' : 'blue'}>{dep.environment}</Badge>
+                    <Badge tone={dep.status === 'Running' ? 'green' : 'slate'}>{dep.status}</Badge>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <Badge tone={dep.environment === 'Production' ? 'red' : 'blue'}>{dep.environment}</Badge>
-                  <Badge tone={dep.status === 'Running' ? 'green' : 'slate'}>{dep.status}</Badge>
-                </div>
-              </div>
 
-              <div className="bg-slate-50 border border-slate-200 rounded-[7px] px-2.5 py-1.5 font-mono text-[11px] text-slate-700 truncate">
-                {dep.endpointUrl}
-              </div>
+                <div className="bg-slate-50 border border-slate-200 rounded-[7px] px-2.5 py-1.5 font-mono text-[11px] text-slate-700 truncate">
+                  {dep.endpointUrl}
+                </div>
 
-              <div className="grid grid-cols-4 gap-2 text-[11.5px]">
-                <div>
-                  <div className="text-slate-400">Requests</div>
-                  <div className="font-mono font-semibold">{(dep as DeploymentRecord & { requestsCount?: number }).requestsCount ?? 0}</div>
+                <div className="grid grid-cols-4 gap-2 text-[11.5px]">
+                  <div>
+                    <div className="text-slate-400">Requests</div>
+                    <div className="font-mono font-semibold">{(dep as DeploymentRecord & { requestsCount?: number }).requestsCount ?? 0}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">P95 Latency</div>
+                    <div className="font-mono font-semibold">{dep.p95LatencyMs} ms</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Error Rate</div>
+                    <div className="font-mono font-semibold">{dep.errorRate}%</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Serving runtime</div>
+                    <div className="font-mono font-semibold">MLflow</div>
+                  </div>
                 </div>
-                <div>
-                  <div className="text-slate-400">P95 Latency</div>
-                  <div className="font-mono font-semibold">{dep.p95LatencyMs} ms</div>
-                </div>
-                <div>
-                  <div className="text-slate-400">Error Rate</div>
-                  <div className="font-mono font-semibold">{dep.errorRate}%</div>
-                </div>
-                <div>
-                  <div className="text-slate-400">Serving runtime</div>
-                  <div className="font-mono font-semibold">MLflow</div>
-                </div>
-              </div>
 
-              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  onClick={() => {
-                    setTestDep(dep);
-                    setPayloadText(buildPayloadForDeployment(dep));
-                    setTestOutput(null);
-                    setTestError(null);
-                  }}
-                >
-                  <Send className="w-3 h-3" /> Test Live Endpoint
-                </Button>
-                {dep.status !== 'Running' ? (
-                  <Button variant="primary" size="xs" onClick={() => handleStatusToggle(dep.id, 'Running')}>
-                    <Play className="w-3 h-3" /> Start
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => {
+                      setTestDep(dep);
+                      setBatchMode(false);
+                      setPayloadText(buildPayloadForDeployment(dep, false));
+                      setTestOutput(null);
+                      setTestError(null);
+                    }}
+                  >
+                    <Send className="w-3 h-3" /> Test Live Endpoint
                   </Button>
-                ) : (
-                  <Button variant="ghost" size="xs" onClick={() => handleStatusToggle(dep.id, 'Stopped')}>
-                    <Square className="w-3 h-3" /> Stop
-                  </Button>
-                )}
-              </div>
-            </Card>
-          ))}
+                  {altVersions.length > 0 && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={busy}
+                      onClick={() => handleRollback(dep, altVersions[0].id)}
+                      title={`Rollback to ${altVersions[0].name} ${altVersions[0].version}`}
+                    >
+                      <RotateCcw className="w-3 h-3" /> Rollback → {altVersions[0].version}
+                    </Button>
+                  )}
+                  {dep.status !== 'Running' ? (
+                    <Button variant="primary" size="xs" onClick={() => handleStatusToggle(dep.id, 'Running')}>
+                      <Play className="w-3 h-3" /> Start
+                    </Button>
+                  ) : (
+                    <Button variant="ghost" size="xs" onClick={() => handleStatusToggle(dep.id, 'Stopped')}>
+                      <Square className="w-3 h-3" /> Stop
+                    </Button>
+                  )}
+                </div>
+              </Card>
+            );
+          })}
         </div>
       )}
 
@@ -201,8 +262,32 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
               </div>
             </div>
           )}
+          <div className="flex gap-2">
+            <Button
+              variant={!batchMode ? 'primary' : 'secondary'}
+              size="xs"
+              onClick={() => {
+                setBatchMode(false);
+                if (testDep) setPayloadText(buildPayloadForDeployment(testDep, false));
+              }}
+            >
+              Single Predict
+            </Button>
+            <Button
+              variant={batchMode ? 'primary' : 'secondary'}
+              size="xs"
+              onClick={() => {
+                setBatchMode(true);
+                if (testDep) setPayloadText(buildPayloadForDeployment(testDep, true));
+              }}
+            >
+              Batch Predict
+            </Button>
+          </div>
           <div>
-            <label className="block text-[11.5px] font-semibold mb-1">JSON Input Payload (auto-generated from model schema)</label>
+            <label className="block text-[11.5px] font-semibold mb-1">
+              {batchMode ? 'JSON Array of Records (batch)' : 'JSON Input Payload (auto-generated from model schema)'}
+            </label>
             <textarea
               value={payloadText}
               onChange={(e) => setPayloadText(e.target.value)}
@@ -211,7 +296,7 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
             />
           </div>
           <Button variant="primary" size="sm" onClick={handleInvokeTest}>
-            <Send className="w-3.5 h-3.5" /> Execute Real Prediction
+            <Send className="w-3.5 h-3.5" /> {batchMode ? 'Execute Batch Prediction' : 'Execute Real Prediction'}
           </Button>
           {testError && <InfoBanner tone="red">{testError}</InfoBanner>}
           {testOutput && (

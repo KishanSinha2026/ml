@@ -1,8 +1,24 @@
 import { useState } from 'react';
-import { PackageCheck, CheckCircle2, Plus, ShieldCheck } from 'lucide-react';
+import { PackageCheck, CheckCircle2, Plus, ShieldCheck, XCircle } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
 import { api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
+import type { RegisteredModelRecord } from '../../types/automl';
+
+type ExtModel = RegisteredModelRecord & { problemType?: string; metrics?: Record<string, number | null> };
+
+function formatPrimaryMetric(m: ExtModel): string {
+  const mm = m.metrics || {};
+  if (m.problemType === 'classification' && typeof mm.f1 === 'number') return `F1 ${mm.f1.toFixed(3)}`;
+  if (m.problemType === 'clustering' && typeof mm.silhouette === 'number') return `Sil ${mm.silhouette.toFixed(3)}`;
+  if (m.problemType === 'forecasting' && typeof mm.rmse === 'number') return `RMSE ${mm.rmse.toFixed(3)}`;
+  if (m.problemType === 'recommendation' && typeof mm.ndcg_at_k === 'number') return `NDCG ${mm.ndcg_at_k.toFixed(3)}`;
+  if (m.problemType === 'anomaly_detection') {
+    if (typeof mm.f1 === 'number') return `F1 ${mm.f1.toFixed(3)}`;
+    if (typeof mm.unsupervised_score_margin === 'number') return `Margin ${mm.unsupervised_score_margin.toFixed(2)}`;
+  }
+  return m.r2 != null ? `R² ${m.r2.toFixed(3)}` : 'N/A';
+}
 
 export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) {
   const {
@@ -45,11 +61,33 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
     }
   };
 
+  const handleApprove = async (id: string, decision: 'Approved' | 'Rejected') => {
+    setBusy(id);
+    setFeedback(null);
+    try {
+      await api.approveModel(id, decision, `${decision} via ProvAI Model Registry UI`);
+      await refreshModels();
+      setFeedback({ ok: decision === 'Approved', msg: `Model marked as ${decision} (audit record persisted).` });
+    } catch (err) {
+      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handlePromote = async (id: string, alias: 'Champion' | 'Production') => {
     setBusy(id);
     setFeedback(null);
     try {
-      await api.promoteModel(id, alias, `Approved in ProvAI UI -> ${alias}`);
+      if (alias === 'Production') {
+        const elig = await api.getModelEligibility(id);
+        if (!elig.eligible) {
+          setFeedback({ ok: false, msg: `Production gate blocked: ${elig.reasons.join('; ')}` });
+          setBusy(null);
+          return;
+        }
+      }
+      await api.promoteModel(id, alias, `Promoted in ProvAI UI -> ${alias}`);
       await refreshModels();
       setFeedback({ ok: true, msg: `Updated MLflow alias to ${alias} and logged approval audit record.` });
     } catch (err) {
@@ -64,10 +102,10 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className={embedded ? 'text-[15px] font-semibold' : 'text-[18px] font-semibold'}>
-            MLflow Model Registry & Governance
+            MLflow Model Registry &amp; Governance
           </h2>
           <p className="text-[12.5px] text-[#64748B]">
-            Real MLflow model versions and persistent aliases (Candidate, Champion, Production). No local record is ever created if MLflow fails.
+            Real MLflow model versions, explicit approval workflow, and persistent aliases (Candidate, Champion, Production). No local record is ever created if MLflow fails.
           </p>
         </div>
         <Button
@@ -89,7 +127,7 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
       <InfoBanner tone="blue" className="flex items-center gap-2">
         <ShieldCheck className="w-4 h-4 shrink-0 text-blue-700" />
         <span>
-          Every promotion updates the actual MLflow Registered Model alias and writes a persistent approval & audit log record.
+          Production promotion enforces backend eligibility gates (completed training, immutable snapshot lineage, category evaluation, and explicit approval).
         </span>
       </InfoBanner>
 
@@ -104,17 +142,17 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
               <thead>
                 <tr className="bg-slate-50 border-b text-[10.5px] uppercase text-slate-500 font-semibold">
                   <th className="px-3.5 py-2.5">Model / Version</th>
-                  <th className="px-2.5 py-2.5">Algorithm</th>
+                  <th className="px-2.5 py-2.5">Category &amp; Algorithm</th>
                   <th className="px-2.5 py-2.5">Alias</th>
                   <th className="px-2.5 py-2.5">Approval</th>
-                  <th className="px-2.5 py-2.5">Run & Dataset</th>
-                  <th className="px-2.5 py-2.5 text-right">CV R²</th>
+                  <th className="px-2.5 py-2.5">Run &amp; Dataset</th>
+                  <th className="px-2.5 py-2.5 text-right">Primary Metric</th>
                   <th className="px-2.5 py-2.5">Owner</th>
                   <th className="px-3 py-2.5 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {registeredModels.map((m) => (
+                {(registeredModels as ExtModel[]).map((m) => (
                   <tr key={m.id} className="border-b last:border-b-0 border-slate-100 hover:bg-blue-50/20">
                     <td className="px-3.5 py-2.5">
                       <div className="flex items-center gap-1.5 font-mono font-semibold text-[#0F172A]">
@@ -123,14 +161,17 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
                       </div>
                       <div className="text-[11px] text-slate-500 mt-0.5 line-clamp-1 max-w-[280px]">{m.limitations}</div>
                     </td>
-                    <td className="px-2.5 py-2.5 font-medium">{m.algorithm}</td>
+                    <td className="px-2.5 py-2.5">
+                      <div className="font-medium">{m.algorithm}</div>
+                      {m.problemType && <div className="text-[10.5px] text-slate-500 capitalize">{m.problemType.replace('_', ' ')}</div>}
+                    </td>
                     <td className="px-2.5 py-2.5">
                       <Badge tone={m.alias === 'Production' ? 'green' : m.alias === 'Champion' ? 'blue' : 'slate'}>
                         {m.alias}
                       </Badge>
                     </td>
                     <td className="px-2.5 py-2.5">
-                      <Badge tone={m.approvalStatus === 'Approved' ? 'green' : 'amber'}>
+                      <Badge tone={m.approvalStatus === 'Approved' ? 'green' : m.approvalStatus === 'Rejected' ? 'red' : 'amber'}>
                         {m.approvalStatus}
                       </Badge>
                     </td>
@@ -138,17 +179,27 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
                       <div>{m.runId.slice(0, 12)}</div>
                       <div>dataset {m.datasetVersion}</div>
                     </td>
-                    <td className="px-2.5 py-2.5 text-right font-mono font-bold text-[#2563EB]">{m.r2?.toFixed(3) ?? 'N/A'}</td>
+                    <td className="px-2.5 py-2.5 text-right font-mono font-bold text-[#2563EB]">{formatPrimaryMetric(m)}</td>
                     <td className="px-2.5 py-2.5 text-slate-600">{m.owner}</td>
                     <td className="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
+                      {m.approvalStatus !== 'Approved' && (
+                        <Button variant="secondary" size="xs" disabled={busy === m.id} onClick={() => handleApprove(m.id, 'Approved')}>
+                          <CheckCircle2 className="w-3 h-3 text-emerald-600" /> Approve
+                        </Button>
+                      )}
+                      {m.approvalStatus === 'Pending Approval' && (
+                        <Button variant="ghost" size="xs" disabled={busy === m.id} onClick={() => handleApprove(m.id, 'Rejected')}>
+                          <XCircle className="w-3 h-3 text-red-600" /> Reject
+                        </Button>
+                      )}
                       {m.alias !== 'Champion' && m.alias !== 'Production' && (
                         <Button variant="secondary" size="xs" disabled={busy === m.id} onClick={() => handlePromote(m.id, 'Champion')}>
-                          <CheckCircle2 className="w-3 h-3" /> Promote Champion
+                          Champion
                         </Button>
                       )}
                       {m.alias !== 'Production' && (
                         <Button variant="outline" size="xs" disabled={busy === m.id} onClick={() => handlePromote(m.id, 'Production')}>
-                          Approve Prod
+                          Promote Prod
                         </Button>
                       )}
                     </td>

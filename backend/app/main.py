@@ -2879,17 +2879,40 @@ def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
     t0 = time.perf_counter()
     args = req.arguments
     exec_mode = "deterministic_service"
-    # Attempt real local MCP Streamable HTTP transport first when server is reachable
-    if req.tool_name not in ("resolve_training_goal", "llm_explain_and_advise", "check_deployment_readiness", "analyze_model_drift"):
+    # Validate required job/context identifiers BEFORE remote MCP transport (no latest-run fallback!)
+    if req.tool_name in ("diagnose_overfitting", "diagnose_model_health", "compare_models_and_select_champion", "recommend_regularization_plan"):
+        if not args.get("training_job_id"):
+            raise HTTPException(status_code=400, detail="training_job_id is required (no globally latest run fallback).")
+
+    # Attempt real local MCP Streamable HTTP transport first for ALL 11 official MCP tools
+    _mcp_tool_map = {
+        "analyze_dataset_metadata": "analyze_dataset_metadata",
+        "detect_data_leakage": "analyze_correlation_and_leakage",
+        "analyze_correlation_and_leakage": "analyze_correlation_and_leakage",
+        "recommend_preprocessing_and_algorithms": "recommend_preprocessing_and_algorithms",
+        "recommend_validation_strategy": "recommend_validation_strategy",
+        "auto_select_training_parameters": "auto_select_training_parameters",
+        "diagnose_overfitting": "diagnose_model_health",
+        "diagnose_model_health": "diagnose_model_health",
+        "compare_models_and_select_champion": "compare_models_and_select_champion",
+        "recommend_regularization_plan": "recommend_regularization_plan",
+        "llm_explain_and_advise": "llm_explain_and_advise",
+        "check_deployment_readiness": "check_deployment_readiness",
+        "analyze_model_drift": "analyze_model_drift",
+    }
+    remote_name = _mcp_tool_map.get(req.tool_name)
+    if remote_name:
         from .services.mcp_client import invoke_mcp_tool_remote
-        ok_mcp, remote_data, _ = invoke_mcp_tool_remote(req.tool_name, args)
+        ok_mcp, remote_data, _ = invoke_mcp_tool_remote(remote_name, args)
         if ok_mcp and remote_data is not None:
+            if isinstance(remote_data, dict) and (remote_data.get("isError") or remote_data.get("error")):
+                raise HTTPException(status_code=400, detail=str(remote_data.get("error") or remote_data))
             lat = max(1, round((time.perf_counter() - t0) * 1000))
             exec_id = f"mcp_{uuid.uuid4().hex[:8]}"
-            summary = f"MCP transport invoked {req.tool_name} ({lat} ms)"
+            summary = f"MCP transport invoked {remote_name} ({lat} ms)"
             db.add(McpExecutionLog(id=exec_id, tool_name=req.tool_name, module="mcp_transport", execution_mode="mcp_transport", status="completed", latency_ms=lat, arguments_json=json.dumps(args), summary=summary))
             db.commit()
-            return {"summary": summary, "execution_id": exec_id, "execution_mode": "mcp_transport", "tool_name": req.tool_name, "latency_ms": lat, "result": remote_data}
+            return {"summary": summary, "execution_id": exec_id, "execution_mode": "mcp_transport", "tool_name": req.tool_name, "mcp_tool": remote_name, "latency_ms": lat, "result": remote_data}
     try:
         if req.tool_name == "check_deployment_readiness":
             model_id = args.get("registered_model_id") or args.get("model_id")

@@ -85,13 +85,28 @@ export function MonitoringView({
     setSavingCfg(true);
     setSaveMsg(null);
     try {
-      await api.saveMonitoringConfig({ psi_threshold: nextPsi, ks_alpha: data.config.ks_alpha, frequency: nextFreq });
+      await api.saveMonitoringConfig({
+        deployment_id: selectedDepId || undefined,
+        psi_threshold: nextPsi,
+        ks_alpha: data.config.ks_alpha,
+        frequency: nextFreq,
+      });
       await load(selectedDepId);
       setSaveMsg(`Saved (PSI ≥ ${nextPsi.toFixed(2)}, ${nextFreq})`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingCfg(false);
+    }
+  };
+
+  const handleResolve = async (id: string) => {
+    try {
+      await api.resolveAlert(id);
+      await load(selectedDepId);
+      await refreshMonitoring();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -235,6 +250,49 @@ export function MonitoringView({
                   </span>
                 </div>
               </div>
+            </Card>
+          )}
+
+          {data.category_monitoring && (
+            <Card className="p-4 space-y-3 border-t-[3px] border-t-emerald-600">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-[13.5px] font-semibold text-[#0F172A] capitalize">
+                  Category Monitoring · {data.category_monitoring.category.replace('_', ' ')}
+                </h4>
+                <Badge tone={data.category_monitoring.status === 'computed' ? 'green' : 'slate'}>
+                  {data.category_monitoring.status} ({data.category_monitoring.sample_size} rows)
+                </Badge>
+              </div>
+              {Object.keys(data.category_monitoring.metrics || {}).length === 0 ? (
+                <p className="text-[12px] text-[#64748B]">
+                  {String(data.category_monitoring.message || 'No live category-specific predictions logged yet.')}
+                </p>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                  {Object.entries(data.category_monitoring.metrics).map(([k, v]) => (
+                    <MetricTile
+                      key={k}
+                      label={k.replace(/_/g, ' ')}
+                      value={typeof v === 'number' ? (Number.isInteger(v) ? String(v) : v.toFixed(4)) : '—'}
+                    />
+                  ))}
+                </div>
+              )}
+              {Array.isArray(data.category_monitoring.top_items) && data.category_monitoring.top_items.length > 0 && (
+                <div className="text-[12px]">
+                  <span className="text-[#64748B] font-semibold mr-2">Top Recommended Items:</span>
+                  {(data.category_monitoring.top_items as Array<[string, number]>).map(([item, cnt]) => (
+                    <span key={item} className="inline-block mr-1.5 mb-1 px-2 py-0.5 bg-slate-100 rounded font-mono text-[11px]">
+                      {item} ({cnt})
+                    </span>
+                  ))}
+                </div>
+              )}
+              {Array.isArray(data.category_monitoring.latest_forecast) && data.category_monitoring.latest_forecast.length > 0 && (
+                <div className="text-[12px] font-mono text-[#334155]">
+                  Latest Forecast: [{(data.category_monitoring.latest_forecast as number[]).join(', ')}]
+                </div>
+              )}
             </Card>
           )}
 
@@ -427,9 +485,14 @@ export function MonitoringView({
                       </div>
                     </div>
                     {a.status === 'Open' ? (
-                      <Button variant="secondary" size="xs" onClick={() => handleAck(a.id)}>
-                        <CheckCircle2 className="w-3 h-3" /> Acknowledge
-                      </Button>
+                      <div className="flex gap-1.5">
+                        <Button variant="secondary" size="xs" onClick={() => handleAck(a.id)}>
+                          <CheckCircle2 className="w-3 h-3" /> Acknowledge
+                        </Button>
+                        <Button variant="outline" size="xs" onClick={() => handleResolve(a.id)}>
+                          Resolve
+                        </Button>
+                      </div>
                     ) : (
                       <Badge tone="green">{a.status}</Badge>
                     )}

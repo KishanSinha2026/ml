@@ -684,6 +684,9 @@ def train_clustering_suite(
                     optuna_history.append({"number": trial.number, "params": tp, "score": round(float(sc), 4), "metric": "silhouette"})
                     return sc
 
+                if aid in ("kmeans", "minibatch_kmeans", "gmm", "agglomerative"):
+                    base_k = max(2, min(int(n_clusters), max_k))
+                    study.enqueue_trial({"n_clusters": base_k})
                 study.optimize(_cl_obj, n_trials=int(optuna_trials))
                 if study.best_value > -1.0:
                     best_params = dict(study.best_params or {})

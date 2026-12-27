@@ -24,6 +24,7 @@ import {
   RunDetailsInspectTab,
 } from './ModelInspectTabs';
 import { TrainedModelsTableV2 } from './TrainedModelsTableV2';
+import { CategoryEvaluationPanel } from './CategoryEvaluationPanel';
 
 export function ModelIntelligenceStep({
   onGoToLifecycle,
@@ -35,6 +36,7 @@ export function ModelIntelligenceStep({
   const {
     leaderboardModels,
     classificationRun, refreshModels,
+    categoryRunResult,
     selectedModelId,
     rankingMetric,
     championPriority,
@@ -98,34 +100,180 @@ export function ModelIntelligenceStep({
 
   const meetsCriteria = (bestCandidate?.r2 ?? 0) >= 0.2;
   const [registration, setRegistration] = useState('');
+  const [selectedClsRunId, setSelectedClsRunId] = useState<string>('');
+
+  if (
+    mlCategory === 'clustering' ||
+    mlCategory === 'anomaly_detection' ||
+    mlCategory === 'forecasting' ||
+    mlCategory === 'recommendation'
+  ) {
+    if (categoryRunResult && categoryRunResult.category === mlCategory) {
+      return (
+        <CategoryEvaluationPanel
+          category={mlCategory}
+          data={categoryRunResult.data as Record<string, unknown>}
+          onRegistered={onGoToLifecycle}
+        />
+      );
+    }
+    return (
+      <Card className="p-8 text-center space-y-3">
+        <h2 className="text-[16px] font-semibold text-[#0F172A] capitalize">
+          No {mlCategory.replace('_', ' ')} Run Yet
+        </h2>
+        <p className="text-[13px] text-[#64748B]">
+          Execute a real backend {mlCategory.replace('_', ' ')} run to inspect metrics, Optuna trials, visualizations, and register models in MLflow.
+        </p>
+        <Button
+          variant="primary"
+          disabled={!backendConnected || isTraining}
+          onClick={() => executeRealTraining(`ProvAI ${mlCategory} Run`)}
+        >
+          <Sparkles className="w-3.5 h-3.5" /> {isTraining ? 'Running...' : `Run ${mlCategory.replace('_', ' ')} Now`}
+        </Button>
+      </Card>
+    );
+  }
+
   if (mlCategory === 'classification') {
-    const winner = classificationRun?.models.find(m => !m.isBaseline);
+    const clsModels = classificationRun?.models || [];
+    const activeCls =
+      clsModels.find((m) => m.runId === selectedClsRunId) ||
+      clsModels.find((m) => !m.isBaseline) ||
+      clsModels[0];
+    const activeClsExt = activeCls as (typeof activeCls & {
+      metrics?: Record<string, number | string | null>;
+      hyperparameters?: Record<string, unknown>;
+      optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric: string }>;
+      featureImportances?: Array<{ feature: string; permutation?: number | null; native?: number | null; coefficient?: number | null; shap?: number | null }>;
+    }) | undefined;
     const register = async () => {
-      if (!winner || !classificationRun) return;
+      if (!activeCls || !classificationRun) return;
       setRegistration('Registering…');
       try {
         const result = await api.registerModel({
-          training_job_id: classificationRun.id, run_id: winner.runId,
-          model_name: (selectedTable + '_' + targetColumn).replace(/[^A-Za-z0-9_-]/g, '_'),
+          training_job_id: classificationRun.id,
+          run_id: activeCls.runId,
+          model_name: `${selectedTable}_${targetColumn}`.replace(/[^A-Za-z0-9_-]/g, '_'),
           alias: 'Candidate',
         });
         await refreshModels();
-        setRegistration(`Registered ${result.name} ${result.version}`);
-      } catch (err) { setRegistration(String(err)); }
+        setRegistration(`Registered ${result.name} ${result.version} (${result.alias})`);
+      } catch (err) {
+        setRegistration(String(err));
+      }
     };
-    return <Card className="p-5 space-y-3">
-      <h2 className="font-semibold">Classification · Stratified cross-validation</h2>
-      {!winner ? <p>No completed classification run for this table and target.</p> : <>
-        <table className="w-full text-left text-sm">
-          <thead><tr><th>Classifier</th><th>CV weighted F1</th><th>Holdout accuracy</th><th>Holdout F1</th></tr></thead>
-          <tbody>{classificationRun?.models.map(m => <tr key={m.runId}>
-            <td>{m.name}</td><td>{m.metrics.cv_f1_mean}</td><td>{m.metrics.accuracy}</td><td>{m.metrics.f1}</td>
-          </tr>)}</tbody>
-        </table>
-        <Button disabled={registration === 'Registering…'} onClick={register}>Register {winner.name} in MLflow</Button>
-        <p role="status">{registration}</p>
-      </>}
-    </Card>;
+    const fNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(4) : '—');
+    return (
+      <div className="space-y-4">
+        <Card className="p-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[16px] font-semibold text-[#0F172A]">Classification · Validation Leaderboard &amp; Explainability</h2>
+            <p className="text-[12px] text-[#64748B] mt-0.5">
+              Source › <span className="font-mono">{selectedSchema}.{selectedTable || '—'}</span> · Target: <code className="font-mono">{targetColumn || '—'}</code> · Validation partition only (holdout locked until finalization).
+            </p>
+          </div>
+          {activeCls && !activeCls.isBaseline && (
+            <Button variant="primary" size="sm" disabled={registration === 'Registering…'} onClick={register}>
+              Register {activeCls.name} in MLflow
+            </Button>
+          )}
+        </Card>
+        {registration && <InfoBanner tone={registration.startsWith('Registered') ? 'green' : 'amber'}>{registration}</InfoBanner>}
+        {!activeCls ? (
+          <Card className="p-8 text-center text-[13px] text-[#64748B]">
+            No completed classification run for this table and target.
+          </Card>
+        ) : (
+          <>
+            <Card className="overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-[12px]">
+                  <thead>
+                    <tr className="bg-slate-50 border-b text-[10.5px] uppercase text-slate-500 font-semibold">
+                      <th className="px-3.5 py-2">Classifier</th>
+                      <th className="px-3 py-2 text-right">CV Weighted F1</th>
+                      <th className="px-3 py-2 text-right">Val F1</th>
+                      <th className="px-3 py-2 text-right">Val Acc</th>
+                      <th className="px-3 py-2 text-right">Balanced Acc</th>
+                      <th className="px-3 py-2 text-right">MCC</th>
+                      <th className="px-3 py-2 text-right">ROC-AUC</th>
+                      <th className="px-3 py-2 text-right">Log Loss</th>
+                      <th className="px-3 py-2 text-right">Optuna Trials</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {clsModels.map((m) => {
+                      const mm = m.metrics as Record<string, number | string | null>;
+                      const tr = (m as typeof m & { optunaTrials?: unknown[] }).optunaTrials?.length || 0;
+                      return (
+                        <tr
+                          key={m.runId}
+                          onClick={() => setSelectedClsRunId(m.runId)}
+                          className={`border-b last:border-b-0 border-slate-100 cursor-pointer ${
+                            m.runId === activeCls.runId ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <td className="px-3.5 py-2.5 font-semibold text-[#0F172A]">
+                            {m.name} {m.isBaseline && <Badge tone="slate">Baseline</Badge>}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-bold text-[#2563EB]">{fNum(mm.cv_f1_mean)}</td>
+                          <td className="px-3 py-2.5 text-right font-mono">{fNum(mm.f1)}</td>
+                          <td className="px-3 py-2.5 text-right font-mono">{fNum(mm.accuracy)}</td>
+                          <td className="px-3 py-2.5 text-right font-mono">{fNum(mm.balanced_accuracy)}</td>
+                          <td className="px-3 py-2.5 text-right font-mono">{fNum(mm.mcc)}</td>
+                          <td className="px-3 py-2.5 text-right font-mono">{fNum(mm.roc_auc)}</td>
+                          <td className="px-3 py-2.5 text-right font-mono">{fNum(mm.log_loss)}</td>
+                          <td className="px-3 py-2.5 text-right font-mono">{tr}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <Card className="p-4 space-y-2">
+                <h4 className="text-[13px] font-semibold">Feature Importances ({activeCls.name})</h4>
+                {(activeClsExt?.featureImportances || []).length === 0 ? (
+                  <p className="text-[12px] text-[#64748B]">No feature importances reported (baseline or unavailable).</p>
+                ) : (
+                  <div className="space-y-1.5 text-[11.5px] font-mono max-h-[220px] overflow-y-auto">
+                    {(activeClsExt?.featureImportances || []).slice(0, 12).map((fi) => (
+                      <div key={fi.feature} className="flex justify-between border-b last:border-b-0 border-slate-100 py-1">
+                        <span className="truncate">{fi.feature}</span>
+                        <span className="text-[#2563EB] font-semibold">
+                          perm: {fNum(fi.permutation)} · coef: {fNum(fi.coefficient)} · native: {fNum(fi.native)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+              <Card className="p-4 space-y-2">
+                <h4 className="text-[13px] font-semibold">Optuna Trials &amp; Best Hyperparameters</h4>
+                <pre className="bg-slate-950 text-blue-100 p-2.5 rounded-[7px] font-mono text-[11px] overflow-x-auto">
+                  {Object.keys(activeClsExt?.hyperparameters || {}).length > 0
+                    ? JSON.stringify(activeClsExt?.hyperparameters, null, 2)
+                    : '// Default estimator parameters'}
+                </pre>
+                {(activeClsExt?.optunaTrials || []).length > 0 && (
+                  <div className="max-h-[140px] overflow-y-auto text-[11px] font-mono space-y-1 pt-1">
+                    {(activeClsExt?.optunaTrials || []).map((t) => (
+                      <div key={t.number} className="flex justify-between border-b border-slate-100 py-0.5">
+                        <span>Trial #{t.number} ({t.metric})</span>
+                        <span className="text-[#2563EB] font-semibold">{fNum(t.score)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            </div>
+          </>
+        )}
+      </div>
+    );
   }
 
   if (!selectedModel) {
