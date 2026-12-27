@@ -576,6 +576,8 @@ def train_clustering_suite(
     random_seed: int = 42,
     optuna_enabled: bool = False,
     optuna_trials: int = 6,
+    mlflow_tracking_uri: str | None = None,
+    mlflow_experiment_name: str = "provai_clustering",
 ) -> dict[str, Any]:
     require_sklearn()
     t0 = time.perf_counter()
@@ -590,7 +592,8 @@ def train_clustering_suite(
         raise ValueError("No feature columns available for clustering.")
     num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
     cat_cols = [c for c in feature_cols if c not in num_cols]
-    X = build_column_transformer(num_cols, cat_cols).fit_transform(df[feature_cols])
+    preprocessor = build_column_transformer(num_cols, cat_cols)
+    X = preprocessor.fit_transform(df[feature_cols])
     if len(X) < max(6, n_clusters + 2):
         raise ValueError("Dataset too small for clustering.")
 
@@ -602,18 +605,23 @@ def train_clustering_suite(
     def _fit_cluster(aid: str, p: dict[str, Any]):
         k_val = int(p.get("n_clusters", n_clusters))
         if aid == "kmeans":
-            return True, KMeans(n_clusters=k_val, random_state=random_seed, n_init="auto").fit_predict(X)
+            model = KMeans(n_clusters=k_val, random_state=random_seed, n_init="auto")
+            return True, model, model.fit_predict(X)
         if aid == "minibatch_kmeans":
-            return True, MiniBatchKMeans(n_clusters=k_val, random_state=random_seed, n_init="auto").fit_predict(X)
+            model = MiniBatchKMeans(n_clusters=k_val, random_state=random_seed, n_init="auto")
+            return True, model, model.fit_predict(X)
         if aid == "gmm":
             cov = str(p.get("covariance_type", "full"))
-            return True, GaussianMixture(n_components=k_val, covariance_type=cov, random_state=random_seed).fit_predict(X)
+            model = GaussianMixture(n_components=k_val, covariance_type=cov, random_state=random_seed)
+            return True, model, model.fit_predict(X)
         if aid == "agglomerative":
             linkage = str(p.get("linkage", "ward"))
-            return False, AgglomerativeClustering(n_clusters=k_val, linkage=linkage).fit_predict(X)
+            model = AgglomerativeClustering(n_clusters=k_val, linkage=linkage)
+            return False, model, model.fit_predict(X)
         eps = float(p.get("eps", 0.8))
         min_samples = int(p.get("min_samples", 5))
-        return False, DBSCAN(eps=eps, min_samples=min_samples).fit_predict(X)
+        model = DBSCAN(eps=eps, min_samples=min_samples)
+        return False, model, model.fit_predict(X)
 
     def _calc_sil(labels_arr: np.ndarray) -> float | None:
         uniq_nn = [l for l in set(labels_arr.tolist()) if l != -1]
@@ -624,76 +632,143 @@ def train_clustering_suite(
             return None
         return float(silhouette_score(X[mask], labels_arr[mask]))
 
+    exp_id = ""
+    if mlflow_tracking_uri:
+        mlflow.set_tracking_uri(mlflow_tracking_uri)
+        exp = mlflow.get_experiment_by_name(mlflow_experiment_name)
+        exp_id = mlflow.create_experiment(mlflow_experiment_name) if exp is None else exp.experiment_id
+        mlflow.set_experiment(experiment_id=exp_id)
+
     max_k = max(2, min(10, len(X) // 3))
+    parent_run_id = ""
+    parent_ctx = mlflow.start_run(experiment_id=exp_id, run_name=f"cluster_{len(feature_cols)}f", log_system_metrics=False) if mlflow_tracking_uri else None
     results = []
-    for aid in requested:
-        mt0 = time.perf_counter()
-        best_params: dict[str, Any] = {}
-        optuna_history: list[dict[str, Any]] = []
-        if optuna_enabled and int(optuna_trials) >= 2:
-            import optuna
-            optuna.logging.set_verbosity(optuna.logging.WARNING)
-            study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
+    try:
+        if parent_ctx is not None:
+            parent_run_id = parent_ctx.__enter__().info.run_id
+            mlflow.log_params({
+                "n_clusters": int(n_clusters), "rows": int(len(X)),
+                "feature_count": len(feature_cols), "optimization_metric": "silhouette",
+                "optuna_enabled": bool(optuna_enabled),
+            })
 
-            def _cl_obj(trial):
-                tp: dict[str, Any] = {}
-                if aid in ("kmeans", "minibatch_kmeans"):
-                    tp["n_clusters"] = trial.suggest_int("n_clusters", 2, max_k)
-                elif aid == "gmm":
-                    tp["n_clusters"] = trial.suggest_int("n_clusters", 2, max_k)
-                    tp["covariance_type"] = trial.suggest_categorical("covariance_type", ["full", "tied", "diag", "spherical"])
-                elif aid == "agglomerative":
-                    tp["n_clusters"] = trial.suggest_int("n_clusters", 2, max_k)
-                    tp["linkage"] = trial.suggest_categorical("linkage", ["ward", "complete", "average"])
-                else:
-                    tp["eps"] = trial.suggest_float("eps", 0.2, 2.5)
-                    tp["min_samples"] = trial.suggest_int("min_samples", 3, max(3, min(12, len(X) // 10)))
-                try:
-                    _, lbls = _fit_cluster(aid, tp)
-                    s_val = _calc_sil(lbls)
-                    sc = -1.0 if s_val is None else s_val
-                except Exception:
-                    sc = -1.0
-                optuna_history.append({"number": trial.number, "params": tp, "score": round(float(sc), 4), "metric": "silhouette"})
-                return sc
+        sample_in = df[feature_cols].head(3).reset_index(drop=True)
+        for aid in requested:
+            mt0 = time.perf_counter()
+            best_params: dict[str, Any] = {}
+            optuna_history: list[dict[str, Any]] = []
+            if optuna_enabled and int(optuna_trials) >= 2:
+                import optuna
+                optuna.logging.set_verbosity(optuna.logging.WARNING)
+                study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
 
-            study.optimize(_cl_obj, n_trials=int(optuna_trials))
-            if study.best_value > -1.0:
-                best_params = dict(study.best_params or {})
+                def _cl_obj(trial):
+                    tp: dict[str, Any] = {}
+                    if aid in ("kmeans", "minibatch_kmeans"):
+                        tp["n_clusters"] = trial.suggest_int("n_clusters", 2, max_k)
+                    elif aid == "gmm":
+                        tp["n_clusters"] = trial.suggest_int("n_clusters", 2, max_k)
+                        tp["covariance_type"] = trial.suggest_categorical("covariance_type", ["full", "tied", "diag", "spherical"])
+                    elif aid == "agglomerative":
+                        tp["n_clusters"] = trial.suggest_int("n_clusters", 2, max_k)
+                        tp["linkage"] = trial.suggest_categorical("linkage", ["ward", "complete", "average"])
+                    else:
+                        tp["eps"] = trial.suggest_float("eps", 0.2, 2.5)
+                        tp["min_samples"] = trial.suggest_int("min_samples", 3, max(3, min(12, len(X) // 10)))
+                    try:
+                        _, _, lbls = _fit_cluster(aid, tp)
+                        s_val = _calc_sil(lbls)
+                        sc = -1.0 if s_val is None else s_val
+                    except Exception:
+                        sc = -1.0
+                    optuna_history.append({"number": trial.number, "params": tp, "score": round(float(sc), 4), "metric": "silhouette"})
+                    return sc
 
-        supports_predict, labels = _fit_cluster(aid, best_params)
+                study.optimize(_cl_obj, n_trials=int(optuna_trials))
+                if study.best_value > -1.0:
+                    best_params = dict(study.best_params or {})
 
-        uniq = set(labels.tolist())
-        non_noise = [l for l in uniq if l != -1]
-        noise_pct = round(float(np.mean(labels == -1) * 100.0), 2)
-        dist = {str(k): int(np.sum(labels == k)) for k in sorted(uniq)}
-        sil = db_idx = ch = None
-        if len(non_noise) >= 2 and len(X) > len(non_noise):
-            mask = labels != -1
-            if np.sum(mask) > len(non_noise):
-                sil = round(float(silhouette_score(X[mask], labels[mask])), 4)
-                db_idx = round(float(davies_bouldin_score(X[mask], labels[mask])), 4)
-                ch = round(float(calinski_harabasz_score(X[mask], labels[mask])), 2)
-        results.append({
-            "algorithmId": aid,
-            "name": SUPPORTED_CLUSTERERS[aid],
-            "supports_unseen_predict": supports_predict,
-            "clusters_found": len(non_noise),
-            "noise_pct": noise_pct,
-            "silhouette": sil,
-            "davies_bouldin": db_idx,
-            "calinski_harabasz": ch,
-            "cluster_distribution": dist,
-            "hyperparameters": best_params,
-            "optunaTrials": optuna_history,
-            "optimization_metric": "silhouette",
-            "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
-        })
-    results.sort(key=lambda r: (r["silhouette"] if r["silhouette"] is not None else -999), reverse=True)
+            supports_predict, fitted_model, labels = _fit_cluster(aid, best_params)
+
+            uniq = set(labels.tolist())
+            non_noise = [l for l in uniq if l != -1]
+            noise_pct = round(float(np.mean(labels == -1) * 100.0), 2)
+            dist = {str(k): int(np.sum(labels == k)) for k in sorted(uniq)}
+            sil = db_idx = ch = None
+            if len(non_noise) >= 2 and len(X) > len(non_noise):
+                mask = labels != -1
+                if np.sum(mask) > len(non_noise):
+                    sil = round(float(silhouette_score(X[mask], labels[mask])), 4)
+                    db_idx = round(float(davies_bouldin_score(X[mask], labels[mask])), 4)
+                    ch = round(float(calinski_harabasz_score(X[mask], labels[mask])), 2)
+
+            run_id = ""
+            pyfunc_uri = None
+            pyfunc_status = "not_logged" if not mlflow_tracking_uri else (
+                "not_applicable_transductive" if not supports_predict else "logged"
+            )
+            if mlflow_tracking_uri:
+                with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as ch_run:
+                    run_id = ch_run.info.run_id
+                    num_m = {
+                        k: float(v)
+                        for k, v in {
+                            "clusters_found": len(non_noise),
+                            "noise_pct": noise_pct,
+                            "silhouette": sil,
+                            "davies_bouldin": db_idx,
+                            "calinski_harabasz": ch,
+                        }.items()
+                        if v is not None
+                    }
+                    mlflow.log_metrics(num_m)
+                    mlflow.log_params({
+                        "supports_unseen_predict": supports_predict,
+                        "pyfunc_status": pyfunc_status,
+                        **{f"hp_{k}": v for k, v in best_params.items()},
+                    })
+                    if optuna_history:
+                        mlflow.log_dict(optuna_history, "diagnostics/optuna_trials.json")
+                    mlflow.log_dict(dist, "evaluation/cluster_distribution.json")
+                    if supports_predict:
+                        pyfunc_uri = log_mlflow_pyfunc_model({
+                            "model": fitted_model,
+                            "preprocessor": preprocessor,
+                            "feature_columns": feature_cols,
+                            "algorithm_id": aid,
+                        }, sample_in)
+                        pyfunc_status = "logged"
+
+            results.append({
+                "algorithmId": aid,
+                "name": SUPPORTED_CLUSTERERS[aid],
+                "supports_unseen_predict": supports_predict,
+                "runId": run_id,
+                "pyfuncUri": pyfunc_uri,
+                "pyfuncStatus": pyfunc_status,
+                "clusters_found": len(non_noise),
+                "noise_pct": noise_pct,
+                "silhouette": sil,
+                "davies_bouldin": db_idx,
+                "calinski_harabasz": ch,
+                "cluster_distribution": dist,
+                "hyperparameters": best_params,
+                "optunaTrials": optuna_history,
+                "optimization_metric": "silhouette",
+                "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
+            })
+        results.sort(key=lambda r: (r["silhouette"] if r["silhouette"] is not None else -999), reverse=True)
+    finally:
+        if parent_ctx is not None:
+            parent_ctx.__exit__(None, None, None)
+
     return {
         "problem_type": "clustering",
         "engine": "scikit-learn",
         "library_versions": get_library_versions(),
+        "experiment_id": str(exp_id),
+        "parent_run_id": parent_run_id,
+        "mlflow_enabled": bool(mlflow_tracking_uri),
         "feature_columns": feature_cols,
         "rows": int(len(X)),
         "optimization_metric": "silhouette",
@@ -714,6 +789,8 @@ def train_anomaly_suite(
     optuna_trials: int = 6,
     label_column: str | None = None,
     optimization_metric: str | None = None,
+    mlflow_tracking_uri: str | None = None,
+    mlflow_experiment_name: str = "provai_anomaly",
 ) -> dict[str, Any]:
     require_sklearn()
     t0 = time.perf_counter()
@@ -725,7 +802,8 @@ def train_anomaly_suite(
         raise ValueError("No feature columns available for anomaly detection.")
     num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
     cat_cols = [c for c in feature_cols if c not in num_cols]
-    X = build_column_transformer(num_cols, cat_cols).fit_transform(df[feature_cols])
+    preprocessor = build_column_transformer(num_cols, cat_cols)
+    X = preprocessor.fit_transform(df[feature_cols])
 
     y_true: np.ndarray | None = None
     if label_column:
@@ -774,18 +852,19 @@ def train_anomaly_suite(
             )
             preds = model.fit_predict(X)
             scores = -model.decision_function(X)
-        elif aid == "lof":
+            return True, model, preds, np.asarray(scores, dtype=float)
+        if aid == "lof":
             n_nb = max(2, min(int(p.get("n_neighbors", 20)), len(X) - 1))
             model = LocalOutlierFactor(n_neighbors=n_nb, contamination=cont)
             preds = model.fit_predict(X)
             scores = -model.negative_outlier_factor_
-        else:
-            nu_val = max(0.01, min(0.5, float(p.get("nu", cont))))
-            gamma_val = p.get("gamma", "scale")
-            model = OneClassSVM(nu=nu_val, gamma=gamma_val)
-            preds = model.fit_predict(X)
-            scores = -model.decision_function(X)
-        return preds, np.asarray(scores, dtype=float)
+            return False, model, preds, np.asarray(scores, dtype=float)
+        nu_val = max(0.01, min(0.5, float(p.get("nu", cont))))
+        gamma_val = p.get("gamma", "scale")
+        model = OneClassSVM(nu=nu_val, gamma=gamma_val)
+        preds = model.fit_predict(X)
+        scores = -model.decision_function(X)
+        return True, model, preds, np.asarray(scores, dtype=float)
 
     def _score_anom(preds: np.ndarray, scores: np.ndarray) -> tuple[float, dict[str, float | None]]:
         if y_true is not None:
@@ -805,62 +884,158 @@ def train_anomaly_suite(
         margin = float((np.percentile(scores, 95) - np.median(scores)) / std_s) if std_s > 1e-12 else 0.0
         return margin, {"unsupervised_score_margin": round(margin, 4)}
 
+    def _log_anomaly_pyfunc(fitted_model, sample_in: pd.DataFrame, aid: str) -> str:
+        from mlflow.models.signature import infer_signature
+
+        class _AnomalyPyfunc(mlflow.pyfunc.PythonModel):
+            def __init__(self, prep, model_obj, feats, algo_id):
+                self._prep = prep
+                self._model = model_obj
+                self._features = list(feats)
+                self._algo_id = algo_id
+
+            def predict(self, context, model_input: pd.DataFrame, params=None):
+                missing = [c for c in self._features if c not in model_input.columns]
+                if missing:
+                    raise ValueError(f"Missing required input feature(s): {', '.join(missing)}")
+                Xt = self._prep.transform(model_input[self._features])
+                pr = self._model.predict(Xt)
+                sc = -self._model.decision_function(Xt)
+                return pd.DataFrame({
+                    "prediction": np.asarray(pr, dtype=int),
+                    "anomaly_score": np.asarray(sc, dtype=float),
+                })
+
+        wrapper = _AnomalyPyfunc(preprocessor, fitted_model, feature_cols, aid)
+        sample_out = wrapper.predict(None, sample_in)
+        sig = infer_signature(sample_in, sample_out)
+        info = mlflow.pyfunc.log_model(
+            name="pyfunc_model",
+            python_model=wrapper,
+            signature=sig,
+            input_example=sample_in,
+        )
+        loaded = mlflow.pyfunc.load_model(info.model_uri)
+        _ = loaded.predict(sample_in)
+        return info.model_uri
+
+    exp_id = ""
+    if mlflow_tracking_uri:
+        mlflow.set_tracking_uri(mlflow_tracking_uri)
+        exp = mlflow.get_experiment_by_name(mlflow_experiment_name)
+        exp_id = mlflow.create_experiment(mlflow_experiment_name) if exp is None else exp.experiment_id
+        mlflow.set_experiment(experiment_id=exp_id)
+
+    parent_run_id = ""
+    parent_ctx = mlflow.start_run(experiment_id=exp_id, run_name=f"anomaly_{len(feature_cols)}f", log_system_metrics=False) if mlflow_tracking_uri else None
     results = []
-    for aid in requested:
-        mt0 = time.perf_counter()
-        best_params: dict[str, Any] = {}
-        optuna_history: list[dict[str, Any]] = []
-        if optuna_enabled and int(optuna_trials) >= 2:
-            import optuna
-            optuna.logging.set_verbosity(optuna.logging.WARNING)
-            study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
+    try:
+        if parent_ctx is not None:
+            parent_run_id = parent_ctx.__enter__().info.run_id
+            mlflow.log_params({
+                "contamination": float(contamination),
+                "labeled_evaluation": y_true is not None,
+                "label_column": label_column or "",
+                "optimization_metric": eff_metric,
+                "optuna_enabled": bool(optuna_enabled),
+            })
 
-            def _an_obj(trial):
-                tp: dict[str, Any] = {}
-                if aid == "isolation_forest":
-                    tp["contamination"] = trial.suggest_float("contamination", 0.01, 0.25)
-                    tp["n_estimators"] = trial.suggest_int("n_estimators", 50, 200, step=25)
-                elif aid == "lof":
-                    tp["n_neighbors"] = trial.suggest_int("n_neighbors", 5, max(6, min(35, len(X) // 3)))
-                    tp["contamination"] = trial.suggest_float("contamination", 0.01, 0.25)
-                else:
-                    tp["nu"] = trial.suggest_float("nu", 0.01, 0.35)
-                    tp["gamma"] = trial.suggest_categorical("gamma", ["scale", "auto"])
-                try:
-                    p_arr, s_arr = _fit_anom(aid, tp)
-                    sc, _ = _score_anom(p_arr, s_arr)
-                except Exception:
-                    sc = -1.0
-                optuna_history.append({"number": trial.number, "params": tp, "score": round(float(sc), 4), "metric": eff_metric})
-                return sc
+        sample_in = df[feature_cols].head(3).reset_index(drop=True)
+        for aid in requested:
+            mt0 = time.perf_counter()
+            best_params: dict[str, Any] = {}
+            optuna_history: list[dict[str, Any]] = []
+            if optuna_enabled and int(optuna_trials) >= 2:
+                import optuna
+                optuna.logging.set_verbosity(optuna.logging.WARNING)
+                study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
 
-            study.optimize(_an_obj, n_trials=int(optuna_trials))
-            best_params = dict(study.best_params or {})
+                def _an_obj(trial):
+                    tp: dict[str, Any] = {}
+                    if aid == "isolation_forest":
+                        tp["contamination"] = trial.suggest_float("contamination", 0.01, 0.25)
+                        tp["n_estimators"] = trial.suggest_int("n_estimators", 50, 200, step=25)
+                    elif aid == "lof":
+                        tp["n_neighbors"] = trial.suggest_int("n_neighbors", 5, max(6, min(35, len(X) // 3)))
+                        tp["contamination"] = trial.suggest_float("contamination", 0.01, 0.25)
+                    else:
+                        tp["nu"] = trial.suggest_float("nu", 0.01, 0.35)
+                        tp["gamma"] = trial.suggest_categorical("gamma", ["scale", "auto"])
+                    try:
+                        _, _, p_arr, s_arr = _fit_anom(aid, tp)
+                        sc, _ = _score_anom(p_arr, s_arr)
+                    except Exception:
+                        sc = -1.0
+                    optuna_history.append({"number": trial.number, "params": tp, "score": round(float(sc), 4), "metric": eff_metric})
+                    return sc
 
-        preds, scores = _fit_anom(aid, best_params)
-        obj_score, eval_metrics = _score_anom(preds, scores)
-        n_anom = int(np.sum(preds == -1))
-        entry: dict[str, Any] = {
-            "algorithmId": aid,
-            "name": SUPPORTED_ANOMALY_MODELS[aid],
-            "anomalies_detected": n_anom,
-            "anomaly_rate_pct": round((n_anom / max(1, len(preds))) * 100.0, 2),
-            "score_mean": round(float(np.mean(scores)), 4),
-            "score_p95": round(float(np.percentile(scores, 95)), 4),
-            "objective_score": round(float(obj_score), 4),
-            "optimization_metric": eff_metric,
-            "labeled_evaluation": y_true is not None,
-            "metrics": eval_metrics,
-            "hyperparameters": best_params,
-            "optunaTrials": optuna_history,
-            "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
-        }
-        results.append(entry)
-    results.sort(key=lambda r: r["objective_score"], reverse=True)
+                study.optimize(_an_obj, n_trials=int(optuna_trials))
+                best_params = dict(study.best_params or {})
+
+            supports_predict, fitted_model, preds, scores = _fit_anom(aid, best_params)
+            obj_score, eval_metrics = _score_anom(preds, scores)
+            n_anom = int(np.sum(preds == -1))
+
+            run_id = ""
+            pyfunc_uri = None
+            pyfunc_status = "not_logged" if not mlflow_tracking_uri else (
+                "not_applicable_transductive" if not supports_predict else "logged"
+            )
+            if mlflow_tracking_uri:
+                with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as ch_run:
+                    run_id = ch_run.info.run_id
+                    mlflow.log_metrics({
+                        "anomalies_detected": float(n_anom),
+                        "anomaly_rate_pct": float(round((n_anom / max(1, len(preds))) * 100.0, 2)),
+                        "score_mean": float(round(float(np.mean(scores)), 4)),
+                        "score_p95": float(round(float(np.percentile(scores, 95)), 4)),
+                        "objective_score": float(round(float(obj_score), 4)),
+                        **{k: float(v) for k, v in eval_metrics.items() if isinstance(v, (int, float)) and not isinstance(v, bool)},
+                    })
+                    mlflow.log_params({
+                        "supports_unseen_predict": supports_predict,
+                        "pyfunc_status": pyfunc_status,
+                        "optimization_metric": eff_metric,
+                        **{f"hp_{k}": v for k, v in best_params.items()},
+                    })
+                    if optuna_history:
+                        mlflow.log_dict(optuna_history, "diagnostics/optuna_trials.json")
+                    if supports_predict:
+                        pyfunc_uri = _log_anomaly_pyfunc(fitted_model, sample_in, aid)
+                        pyfunc_status = "logged"
+
+            entry: dict[str, Any] = {
+                "algorithmId": aid,
+                "name": SUPPORTED_ANOMALY_MODELS[aid],
+                "supports_unseen_predict": supports_predict,
+                "runId": run_id,
+                "pyfuncUri": pyfunc_uri,
+                "pyfuncStatus": pyfunc_status,
+                "anomalies_detected": n_anom,
+                "anomaly_rate_pct": round((n_anom / max(1, len(preds))) * 100.0, 2),
+                "score_mean": round(float(np.mean(scores)), 4),
+                "score_p95": round(float(np.percentile(scores, 95)), 4),
+                "objective_score": round(float(obj_score), 4),
+                "optimization_metric": eff_metric,
+                "labeled_evaluation": y_true is not None,
+                "metrics": eval_metrics,
+                "hyperparameters": best_params,
+                "optunaTrials": optuna_history,
+                "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
+            }
+            results.append(entry)
+        results.sort(key=lambda r: r["objective_score"], reverse=True)
+    finally:
+        if parent_ctx is not None:
+            parent_ctx.__exit__(None, None, None)
+
     return {
         "problem_type": "anomaly_detection",
         "engine": "scikit-learn",
         "library_versions": get_library_versions(),
+        "experiment_id": str(exp_id),
+        "parent_run_id": parent_run_id,
+        "mlflow_enabled": bool(mlflow_tracking_uri),
         "feature_columns": feature_cols,
         "rows": int(len(X)),
         "contamination": contamination,

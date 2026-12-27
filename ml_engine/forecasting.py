@@ -265,34 +265,39 @@ def train_forecasting_suite(
                             self.history = history
                             self.baseline_flag = baseline_flag
 
-                        def predict(self, context, model_input):
-                            steps = int(model_input["horizon"].iloc[0]) if "horizon" in model_input else 1
-                            buf = list(self.history)
-                            out = []
-                            for _ in range(max(1, steps)):
-                                if self.baseline_flag or self.model_obj is None:
-                                    nxt = float(buf[-1])
-                                else:
-                                    w = np.asarray(buf[-self.n_l:], dtype=float)
-                                    fv = np.asarray([list(w[::-1]) + [float(np.mean(w)), float(np.std(w))]], dtype=float)
-                                    nxt = float(self.model_obj.predict(fv)[0])
-                                out.append(round(nxt, 4))
-                                buf.append(nxt)
-                            return out
+                        def predict(self, context, model_input: pd.DataFrame, params=None) -> pd.DataFrame:
+                            rows = []
+                            for _, row in model_input.iterrows():
+                                steps = int(row["horizon"]) if "horizon" in model_input.columns else 1
+                                buf = list(self.history)
+                                out = []
+                                for _ in range(max(1, steps)):
+                                    if self.baseline_flag or self.model_obj is None:
+                                        nxt = float(buf[-1])
+                                    else:
+                                        w = np.asarray(buf[-self.n_l:], dtype=float)
+                                        fv = np.asarray([list(w[::-1]) + [float(np.mean(w)), float(np.std(w))]], dtype=float)
+                                        nxt = float(self.model_obj.predict(fv)[0])
+                                    out.append(round(nxt, 4))
+                                    buf.append(nxt)
+                                rows.append({"forecast": out})
+                            return pd.DataFrame(rows)
 
                     sample_in = pd.DataFrame({"horizon": [int(horizon)]})
-                    try:
-                        from mlflow.models.signature import infer_signature
-                        sig = infer_signature(sample_in, np.asarray(future_preds, dtype=float))
-                        info = mlflow.pyfunc.log_model(
-                            name="pyfunc_model",
-                            python_model=_ForecastPyfunc(None if is_base else est, eff_lags, tail_hist, is_base),
-                            signature=sig,
-                            input_example=sample_in,
-                        )
-                        pyfunc_uri = info.model_uri
-                    except Exception:
-                        pyfunc_uri = None
+                    sample_out = pd.DataFrame({"forecast": [future_preds]})
+                    from mlflow.models.signature import infer_signature
+                    sig = infer_signature(sample_in, sample_out)
+                    info = mlflow.pyfunc.log_model(
+                        name="pyfunc_model",
+                        python_model=_ForecastPyfunc(None if is_base else est, eff_lags, tail_hist, is_base),
+                        signature=sig,
+                        input_example=sample_in,
+                    )
+                    loaded = mlflow.pyfunc.load_model(info.model_uri)
+                    check = loaded.predict(sample_in)
+                    if len(check) != len(sample_in):
+                        raise ValueError(f"Forecasting PyFunc returned {len(check)} row(s) for {len(sample_in)} input row(s)")
+                    pyfunc_uri = info.model_uri
 
             results.append({
                 "algorithmId": aid,

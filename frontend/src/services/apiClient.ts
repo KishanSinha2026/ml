@@ -94,6 +94,15 @@ export interface ClassificationCandidate {
 }
 
 export interface MonitoringResponse {
+  problem_type?: string;
+  category_monitoring?: {
+    category: string;
+    status: string;
+    sample_size: number;
+    metrics: Record<string, number | null>;
+    alerts: Array<{ severity: string; metric: string; feature?: string; value: number; threshold: number; message: string }>;
+    [key: string]: unknown;
+  };
   config: { psi_threshold: number; ks_alpha: number; frequency: 'Manual' | 'Hourly' | 'Daily' | 'Weekly' };
   metrics: {
     prediction_volume: number;
@@ -504,11 +513,15 @@ export const api = {
     apiFetch<{
       problem_type: string;
       engine: string;
+      job_id?: string;
+      experiment_id?: string;
+      parent_run_id?: string;
+      mlflow_enabled?: boolean;
       dataset_snapshot_id?: string;
       optimization_metric?: string;
       rows: number;
       duration_ms: number;
-      models: Array<{ algorithmId: string; name: string; silhouette?: number | null; metrics?: Record<string, number | null>; hyperparameters?: Record<string, unknown>; optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric: string }>; durationMs: number }>;
+      models: Array<{ algorithmId: string; name: string; runId?: string; pyfuncUri?: string | null; pyfuncStatus?: string; silhouette?: number | null; metrics?: Record<string, number | null>; hyperparameters?: Record<string, unknown>; optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric: string }>; durationMs: number }>;
     }>('/automl/clustering/run', { method: 'POST', body: JSON.stringify(payload) }),
   runAnomaly: (payload: {
     connection_id: string;
@@ -528,12 +541,16 @@ export const api = {
     apiFetch<{
       problem_type: string;
       engine: string;
+      job_id?: string;
+      experiment_id?: string;
+      parent_run_id?: string;
+      mlflow_enabled?: boolean;
       dataset_snapshot_id?: string;
       optimization_metric?: string;
       labeled_evaluation?: boolean;
       rows: number;
       duration_ms: number;
-      models: Array<{ algorithmId: string; name: string; anomalies_detected: number; anomaly_rate_pct: number; score_mean: number; score_p95: number; objective_score?: number; hyperparameters?: Record<string, unknown>; optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric: string }>; durationMs: number }>;
+      models: Array<{ algorithmId: string; name: string; runId?: string; pyfuncUri?: string | null; pyfuncStatus?: string; anomalies_detected: number; anomaly_rate_pct: number; score_mean: number; score_p95: number; objective_score?: number; hyperparameters?: Record<string, unknown>; optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric: string }>; durationMs: number }>;
     }>('/automl/anomaly/run', { method: 'POST', body: JSON.stringify(payload) }),
   runForecasting: (payload: {
     connection_id: string;
@@ -555,6 +572,7 @@ export const api = {
     apiFetch<{
       problem_type: string;
       engine: string;
+      job_id?: string;
       experiment_id: string;
       parent_run_id: string;
       dataset_snapshot_id?: string;
@@ -583,6 +601,7 @@ export const api = {
     apiFetch<{
       problem_type: string;
       engine: string;
+      job_id?: string;
       experiment_id: string;
       parent_run_id: string;
       dataset_snapshot_id?: string;

@@ -97,36 +97,36 @@ def build_capability_registry() -> dict[str, Any]:
         _entry("svm", "Support Vector Classifier", ["classification"], "scikit-learn", sk_ok, sk_ver, sk_err, proba=True, explainability=["permutation"]),
         _entry("naive_bayes", "Gaussian Naive Bayes", ["classification"], "scikit-learn", sk_ok, sk_ver, sk_err, proba=True, explainability=["permutation"]),
         # --- Clustering (unsupervised) ---
-        _entry("kmeans", "K-Means", ["clustering"], "scikit-learn", sk_cl_ok, sk_ver, sk_cl_err, explainability=[], serving=False),
-        _entry("minibatch_kmeans", "MiniBatch K-Means", ["clustering"], "scikit-learn", sk_cl_ok, sk_ver, sk_cl_err, incremental=True, explainability=[], serving=False),
+        _entry("kmeans", "K-Means", ["clustering"], "scikit-learn", sk_cl_ok, sk_ver, sk_cl_err, explainability=[], serving=True),
+        _entry("minibatch_kmeans", "MiniBatch K-Means", ["clustering"], "scikit-learn", sk_cl_ok, sk_ver, sk_cl_err, incremental=True, explainability=[], serving=True),
         _entry("dbscan", "DBSCAN", ["clustering"], "scikit-learn", sk_cl_ok, sk_ver, sk_cl_err, explainability=[], serving=False),
         _entry("agglomerative", "Agglomerative Clustering", ["clustering"], "scikit-learn", sk_cl_ok, sk_ver, sk_cl_err, explainability=[], serving=False),
-        _entry("gmm", "Gaussian Mixture Model", ["clustering"], "scikit-learn", sk_cl_ok, sk_ver, sk_cl_err, explainability=[], serving=False),
+        _entry("gmm", "Gaussian Mixture Model", ["clustering"], "scikit-learn", sk_cl_ok, sk_ver, sk_cl_err, explainability=[], serving=True),
         # --- Anomaly Detection ---
-        _entry("isolation_forest", "Isolation Forest", ["anomaly_detection"], "scikit-learn", sk_ok, sk_ver, sk_err, explainability=[], serving=False),
+        _entry("isolation_forest", "Isolation Forest", ["anomaly_detection"], "scikit-learn", sk_ok, sk_ver, sk_err, explainability=[], serving=True),
         _entry("lof", "Local Outlier Factor", ["anomaly_detection"], "scikit-learn", sk_ok, sk_ver, sk_err, explainability=[], serving=False),
-        _entry("one_class_svm", "One-Class SVM", ["anomaly_detection"], "scikit-learn", sk_ok, sk_ver, sk_err, explainability=[], serving=False),
+        _entry("one_class_svm", "One-Class SVM", ["anomaly_detection"], "scikit-learn", sk_ok, sk_ver, sk_err, explainability=[], serving=True),
         # --- Association Rules ---
         _entry("apriori", "Apriori Rule Mining", ["association_rules"], "numpy/pandas", True, "builtin", explainability=[], serving=False),
         # --- Forecasting (chronological lag-based ML) ---
-        _entry("naive_last", "Naive Last-Value Baseline", ["forecasting"], "numpy/pandas", True, "builtin", explainability=[], serving=False, validation_strategies=["timeseries_split"]),
-        _entry("ridge_lag", "Ridge (Lag Features)", ["forecasting"], "scikit-learn", sk_lin_ok, sk_ver, sk_lin_err, explainability=[], serving=False, validation_strategies=["timeseries_split"]),
-        _entry("random_forest_lag", "Random Forest (Lag Features)", ["forecasting"], "scikit-learn", sk_ok, sk_ver, sk_err, explainability=[], serving=False, validation_strategies=["timeseries_split"]),
-        _entry("gradient_boosting_lag", "Gradient Boosting (Lag Features)", ["forecasting"], "scikit-learn", sk_ok, sk_ver, sk_err, explainability=[], serving=False, validation_strategies=["timeseries_split"]),
+        _entry("naive_last", "Naive Last-Value Baseline", ["forecasting"], "numpy/pandas", True, "builtin", explainability=[], serving=True, validation_strategies=["timeseries_split"]),
+        _entry("ridge_lag", "Ridge (Lag Features)", ["forecasting"], "scikit-learn", sk_lin_ok, sk_ver, sk_lin_err, explainability=[], serving=True, validation_strategies=["timeseries_split"]),
+        _entry("random_forest_lag", "Random Forest (Lag Features)", ["forecasting"], "scikit-learn", sk_ok, sk_ver, sk_err, explainability=[], serving=True, validation_strategies=["timeseries_split"]),
+        _entry("gradient_boosting_lag", "Gradient Boosting (Lag Features)", ["forecasting"], "scikit-learn", sk_ok, sk_ver, sk_err, explainability=[], serving=True, validation_strategies=["timeseries_split"]),
         # --- Recommendation (collaborative filtering & SVD) ---
-        _entry("popularity_baseline", "Popularity Baseline", ["recommendation"], "numpy/pandas", True, "builtin", explainability=[], serving=False, validation_strategies=["per_user_holdout"]),
-        _entry("item_knn_cosine", "Item-Based Cosine CF", ["recommendation"], "numpy/pandas", True, "builtin", explainability=[], serving=False, validation_strategies=["per_user_holdout"]),
-        _entry("svd_matrix_factorization", "SVD Matrix Factorization", ["recommendation"], "numpy/pandas", True, "builtin", explainability=[], serving=False, validation_strategies=["per_user_holdout"]),
+        _entry("popularity_baseline", "Popularity Baseline", ["recommendation"], "numpy/pandas", True, "builtin", explainability=[], serving=True, validation_strategies=["per_user_holdout"]),
+        _entry("item_knn_cosine", "Item-Based Cosine CF", ["recommendation"], "numpy/pandas", True, "builtin", explainability=[], serving=True, validation_strategies=["per_user_holdout"]),
+        _entry("svd_matrix_factorization", "SVD Matrix Factorization", ["recommendation"], "numpy/pandas", True, "builtin", explainability=[], serving=True, validation_strategies=["per_user_holdout"]),
     ]
 
     categories = {
         "regression": {"available": sk_lin_ok and sk_ok, "serving_supported": True, "optuna_supported": opt_ok, "optimization_metrics": ["r2", "rmse", "mae", "mape"], "reason": "" if sk_ok else sk_err},
         "classification": {"available": sk_lin_ok and sk_ok, "serving_supported": True, "optuna_supported": opt_ok, "optimization_metrics": ["f1_weighted"], "reason": "" if sk_ok else sk_err},
-        "clustering": {"available": sk_cl_ok, "serving_supported": False, "optuna_supported": opt_ok and sk_cl_ok, "optimization_metrics": ["silhouette"], "reason": "Analytical unsupervised segmentation; non-predictive endpoints disabled." if sk_cl_ok else sk_cl_err},
-        "anomaly_detection": {"available": sk_ok, "serving_supported": False, "optuna_supported": opt_ok and sk_ok, "optimization_metrics": ["f1", "pr_auc", "unsupervised_score_margin"], "reason": "Unsupervised anomaly scoring; f1/pr_auc require ground-truth label_column." if sk_ok else sk_err},
+        "clustering": {"available": sk_cl_ok, "serving_supported": sk_cl_ok, "optuna_supported": opt_ok and sk_cl_ok, "optimization_metrics": ["silhouette"], "reason": "MLflow PyFunc serving supported for inductive clusterers (kmeans, minibatch_kmeans, gmm); dbscan/agglomerative are transductive." if sk_cl_ok else sk_cl_err},
+        "anomaly_detection": {"available": sk_ok, "serving_supported": sk_ok, "optuna_supported": opt_ok and sk_ok, "optimization_metrics": ["f1", "pr_auc", "unsupervised_score_margin"], "reason": "MLflow PyFunc serving supported for isolation_forest & one_class_svm; lof is transductive. f1/pr_auc require binary label_column." if sk_ok else sk_err},
         "association_rules": {"available": True, "serving_supported": False, "optuna_supported": False, "optimization_metrics": [], "reason": "Analytical market-basket rule mining (non-predictive)."},
-        "forecasting": {"available": sk_lin_ok and sk_ok, "serving_supported": False, "optuna_supported": opt_ok and sk_ok, "optimization_metrics": ["rmse", "mae", "smape"], "reason": "Chronological lag-based ML forecasting (TimeSeriesSplit); batch/REST serving not yet enabled." if sk_ok else sk_err},
-        "recommendation": {"available": True, "serving_supported": False, "optuna_supported": opt_ok, "optimization_metrics": ["ndcg_at_k", "recall_at_k"], "reason": "User-item collaborative filtering & SVD matrix factorization; dedicated REST serving not yet enabled."},
+        "forecasting": {"available": sk_lin_ok and sk_ok, "serving_supported": sk_lin_ok and sk_ok, "optuna_supported": opt_ok and sk_ok, "optimization_metrics": ["rmse", "mae", "smape"], "reason": "MLflow PyFunc REST serving supported for all lag-based forecasters (returns multi-step forecast per input row)." if sk_ok else sk_err},
+        "recommendation": {"available": True, "serving_supported": True, "optuna_supported": opt_ok, "optimization_metrics": ["ndcg_at_k", "recall_at_k"], "reason": "MLflow PyFunc REST serving supported (returns Top-K recommendations with cold-start popularity fallback)."},
     }
 
     return {

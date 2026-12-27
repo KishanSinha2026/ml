@@ -653,13 +653,14 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         });
         set({
           isTraining: false,
+          activeJobId: res.job_id || '',
           activeJobStatus: 'completed',
           activeJobStage: 'Completed',
           activeJobProgress: 100,
           trainingRunComplete: true,
           workflowStatus: 'Evaluated',
           categoryRunResult: { category: 'clustering', data: res },
-          trainingLogs: [`Clustering completed: ${res.models.length} algorithm(s) across ${res.rows} rows (metric=${res.optimization_metric || 'silhouette'}, optuna=${s.optunaEnabled}, snapshot ${res.dataset_snapshot_id || 'auto'}).`],
+          trainingLogs: [`Clustering completed: job=${res.job_id || 'n/a'}, ${res.models.length} algorithm(s) across ${res.rows} rows (metric=${res.optimization_metric || 'silhouette'}, optuna=${s.optunaEnabled}, snapshot ${res.dataset_snapshot_id || 'auto'}).`],
         });
         return;
       }
@@ -682,13 +683,14 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         });
         set({
           isTraining: false,
+          activeJobId: res.job_id || '',
           activeJobStatus: 'completed',
           activeJobStage: 'Completed',
           activeJobProgress: 100,
           trainingRunComplete: true,
           workflowStatus: 'Evaluated',
           categoryRunResult: { category: 'anomaly_detection', data: res },
-          trainingLogs: [`Anomaly detection completed: ${res.models.length} algorithm(s) across ${res.rows} rows (metric=${res.optimization_metric || 'unsupervised_score_margin'}, labeled=${Boolean(res.labeled_evaluation)}, optuna=${s.optunaEnabled}).`],
+          trainingLogs: [`Anomaly detection completed: job=${res.job_id || 'n/a'}, ${res.models.length} algorithm(s) across ${res.rows} rows (metric=${res.optimization_metric || 'unsupervised_score_margin'}, labeled=${Boolean(res.labeled_evaluation)}, optuna=${s.optunaEnabled}).`],
         });
         return;
       }
@@ -716,13 +718,14 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         });
         set({
           isTraining: false,
+          activeJobId: res.job_id || '',
           activeJobStatus: 'completed',
           activeJobStage: 'Completed',
           activeJobProgress: 100,
           trainingRunComplete: true,
           workflowStatus: 'Evaluated',
           categoryRunResult: { category: 'forecasting', data: res },
-          trainingLogs: [`Forecasting completed: ${res.models.length} model(s), horizon=${res.horizon}, metric=${res.optimization_metric || fcMetric}, optuna=${s.optunaEnabled}, MLflow exp=${res.experiment_id}.`],
+          trainingLogs: [`Forecasting completed: job=${res.job_id || 'n/a'}, ${res.models.length} model(s), horizon=${res.horizon}, metric=${res.optimization_metric || fcMetric}, optuna=${s.optunaEnabled}, MLflow exp=${res.experiment_id}.`],
         });
         return;
       }
@@ -748,13 +751,14 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         });
         set({
           isTraining: false,
+          activeJobId: res.job_id || '',
           activeJobStatus: 'completed',
           activeJobStage: 'Completed',
           activeJobProgress: 100,
           trainingRunComplete: true,
           workflowStatus: 'Evaluated',
           categoryRunResult: { category: 'recommendation', data: res },
-          trainingLogs: [`Recommendation completed: ${res.models.length} model(s), top_k=${res.top_k}, metric=${res.optimization_metric || recMetric}, optuna=${s.optunaEnabled}, MLflow exp=${res.experiment_id}.`],
+          trainingLogs: [`Recommendation completed: job=${res.job_id || 'n/a'}, ${res.models.length} model(s), top_k=${res.top_k}, metric=${res.optimization_metric || recMetric}, optuna=${s.optunaEnabled}, MLflow exp=${res.experiment_id}.`],
         });
         return;
       }

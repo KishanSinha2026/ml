@@ -213,3 +213,238 @@ def compute_drift_report(
         "distribution_preview": dist_preview,
         "distributions_by_feature": dists_by_feature,
     }
+
+
+def compute_category_monitoring(
+    problem_type: str,
+    records: list[dict[str, Any]],
+    baseline_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Computes genuine category-specific live monitoring metrics and alerts
+    from actual inference records (never fabricating missing metrics).
+    Each record item has keys: 'input' (dict), 'prediction' (Any), 'actual' (Any|None).
+    """
+    meta = baseline_meta or {}
+    preds = [r.get("prediction") for r in records if r.get("prediction") is not None]
+    n = len(preds)
+    alerts: list[dict[str, Any]] = []
+
+    if n == 0:
+        return {
+            "category": problem_type,
+            "status": "insufficient_data",
+            "sample_size": 0,
+            "metrics": {},
+            "alerts": [],
+            "message": "No live inference predictions logged for this model version yet.",
+        }
+
+    if problem_type == "clustering":
+        counts: dict[str, int] = {}
+        for p in preds:
+            k = str(p)
+            counts[k] = counts.get(k, 0) + 1
+        probs = np.array([c / n for c in counts.values()], dtype=float)
+        entropy = float(-np.sum(probs * np.log(np.clip(probs, 1e-12, 1.0))))
+        max_share = round(float(np.max(probs) * 100.0), 2)
+        baseline_clusters = int(meta.get("clusters_found") or 0)
+        if n >= 10 and baseline_clusters >= 2 and max_share >= 90.0:
+            alerts.append({
+                "severity": "Medium",
+                "metric": "Cluster Collapse",
+                "feature": "cluster_id",
+                "value": max_share,
+                "threshold": 90.0,
+                "message": f"{max_share:.1f}% of {n} live records fell into a single cluster (expected ~{baseline_clusters}).",
+            })
+        return {
+            "category": "clustering",
+            "status": "computed",
+            "sample_size": n,
+            "metrics": {
+                "active_clusters": len(counts),
+                "baseline_clusters": baseline_clusters or None,
+                "max_cluster_share_pct": max_share,
+                "assignment_entropy": round(entropy, 4),
+            },
+            "cluster_distribution": counts,
+            "alerts": alerts,
+        }
+
+    if problem_type == "anomaly_detection":
+        flags = []
+        scores = []
+        for p in preds:
+            if isinstance(p, dict):
+                if "prediction" in p:
+                    flags.append(1 if int(p["prediction"]) == -1 else 0)
+                if "anomaly_score" in p and p["anomaly_score"] is not None:
+                    scores.append(float(p["anomaly_score"]))
+        anom_cnt = int(sum(flags))
+        live_rate = round((anom_cnt / max(1, len(flags))) * 100.0, 2) if flags else None
+        base_rate = meta.get("anomaly_rate_pct")
+        rate_delta = round(live_rate - float(base_rate), 2) if (live_rate is not None and base_rate is not None) else None
+        score_mean = round(float(np.mean(scores)), 4) if scores else None
+        score_p95 = round(float(np.percentile(scores, 95)), 4) if scores else None
+        score_max = round(float(np.max(scores)), 4) if scores else None
+
+        if n >= 10 and live_rate is not None and base_rate is not None:
+            thresh = max(float(base_rate) * 2.0, float(base_rate) + 10.0)
+            if live_rate > thresh:
+                alerts.append({
+                    "severity": "High",
+                    "metric": "Anomaly Rate Spike",
+                    "feature": "anomaly_flag",
+                    "value": live_rate,
+                    "threshold": round(thresh, 2),
+                    "message": f"Live anomaly rate ({live_rate:.1f}%) exceeded threshold ({thresh:.1f}%; baseline {float(base_rate):.1f}%).",
+                })
+
+        gt_metrics: dict[str, Any] = {}
+        gt_pairs = [(r["actual"], r["prediction"]) for r in records if r.get("actual") is not None and isinstance(r.get("prediction"), dict) and "prediction" in r["prediction"]]
+        if len(gt_pairs) >= 5:
+            from sklearn.metrics import f1_score, precision_score, recall_score
+            y_t = [1 if str(a).strip().lower() in ("1", "-1", "true", "yes", "anomaly", "outlier", "fraud") else 0 for a, _ in gt_pairs]
+            y_p = [1 if int(pr["prediction"]) == -1 else 0 for _, pr in gt_pairs]
+            gt_metrics = {
+                "labeled_ground_truth_count": len(gt_pairs),
+                "f1": round(float(f1_score(y_t, y_p, zero_division=0)), 4),
+                "precision": round(float(precision_score(y_t, y_p, zero_division=0)), 4),
+                "recall": round(float(recall_score(y_t, y_p, zero_division=0)), 4),
+            }
+        return {
+            "category": "anomaly_detection",
+            "status": "computed",
+            "sample_size": n,
+            "metrics": {
+                "live_anomaly_count": anom_cnt,
+                "live_anomaly_rate_pct": live_rate,
+                "baseline_anomaly_rate_pct": float(base_rate) if base_rate is not None else None,
+                "anomaly_rate_delta_pct": rate_delta,
+                "score_mean": score_mean,
+                "score_p95": score_p95,
+                "score_max": score_max,
+                **gt_metrics,
+            },
+            "alerts": alerts,
+        }
+
+    if problem_type == "forecasting":
+        horizons = []
+        flat_vals = []
+        latest_fc = None
+        for p in preds:
+            seq = p.get("forecast") if isinstance(p, dict) else (p if isinstance(p, list) else None)
+            if isinstance(seq, list) and seq:
+                horizons.append(len(seq))
+                nums = [float(v) for v in seq if isinstance(v, (int, float))]
+                flat_vals.extend(nums)
+                if latest_fc is None and nums:
+                    latest_fc = nums
+        metrics: dict[str, Any] = {
+            "horizon_mean": round(float(np.mean(horizons)), 2) if horizons else None,
+            "horizon_min": int(min(horizons)) if horizons else None,
+            "horizon_max": int(max(horizons)) if horizons else None,
+            "mean_forecast_value": round(float(np.mean(flat_vals)), 4) if flat_vals else None,
+            "forecast_std": round(float(np.std(flat_vals)), 4) if flat_vals else None,
+        }
+        gt_errs = []
+        for r in records:
+            a = r.get("actual")
+            p = r.get("prediction")
+            seq = p.get("forecast") if isinstance(p, dict) else (p if isinstance(p, list) else None)
+            if isinstance(a, (int, float)) and isinstance(seq, list) and seq and isinstance(seq[0], (int, float)):
+                gt_errs.append((float(a), float(seq[0])))
+        if len(gt_errs) >= 5:
+            ya = np.array([x[0] for x in gt_errs], dtype=float)
+            yp = np.array([x[1] for x in gt_errs], dtype=float)
+            denom = (np.abs(ya) + np.abs(yp)) / 2.0
+            sm = denom > 1e-8
+            metrics.update({
+                "ground_truth_count": len(gt_errs),
+                "step1_mae": round(float(np.mean(np.abs(ya - yp))), 4),
+                "step1_rmse": round(float(np.sqrt(np.mean((ya - yp) ** 2))), 4),
+                "step1_smape": round(float(np.mean(np.abs(ya[sm] - yp[sm]) / denom[sm]) * 100.0), 4) if np.any(sm) else None,
+            })
+        return {
+            "category": "forecasting",
+            "status": "computed",
+            "sample_size": n,
+            "metrics": metrics,
+            "latest_forecast": latest_fc,
+            "alerts": alerts,
+        }
+
+    if problem_type == "recommendation":
+        item_counts: dict[str, int] = {}
+        k_lens = []
+        users_seen: set[str] = set()
+        total_recs = 0
+        for r in records:
+            inp = r.get("input") or {}
+            if "user_id" in inp:
+                users_seen.add(str(inp["user_id"]))
+            p = r.get("prediction")
+            if isinstance(p, list):
+                k_lens.append(len(p))
+                for it in p:
+                    key = str(it)
+                    item_counts[key] = item_counts.get(key, 0) + 1
+                    total_recs += 1
+        top_share = round((max(item_counts.values()) / max(1, total_recs)) * 100.0, 2) if item_counts else 0.0
+        n_catalog = int(meta.get("n_items") or 0)
+        live_cov = round(len(item_counts) / n_catalog, 4) if n_catalog > 0 else None
+        if n >= 10 and n_catalog >= 5 and top_share >= 60.0:
+            alerts.append({
+                "severity": "Medium",
+                "metric": "Popularity Concentration",
+                "feature": "recommended_item",
+                "value": top_share,
+                "threshold": 60.0,
+                "message": f"Top recommended item accounts for {top_share:.1f}% of all live recommendations.",
+            })
+        return {
+            "category": "recommendation",
+            "status": "computed",
+            "sample_size": n,
+            "metrics": {
+                "unique_items_recommended": len(item_counts),
+                "distinct_users_served": len(users_seen),
+                "avg_k_returned": round(float(np.mean(k_lens)), 2) if k_lens else None,
+                "top_item_share_pct": top_share,
+                "live_catalog_coverage": live_cov,
+            },
+            "top_items": sorted(item_counts.items(), key=lambda x: x[1], reverse=True)[:10],
+            "alerts": alerts,
+        }
+
+    # Regression & Classification summary (complements performance_drift / prediction_drift)
+    if problem_type == "classification":
+        cls_counts: dict[str, int] = {}
+        for p in preds:
+            lbl = str(p["label"]) if isinstance(p, dict) and "label" in p else str(p)
+            cls_counts[lbl] = cls_counts.get(lbl, 0) + 1
+        top_cls_share = round((max(cls_counts.values()) / n) * 100.0, 2)
+        return {
+            "category": "classification",
+            "status": "computed",
+            "sample_size": n,
+            "metrics": {"predicted_classes": len(cls_counts), "dominant_class_share_pct": top_cls_share},
+            "class_distribution": cls_counts,
+            "alerts": alerts,
+        }
+
+    vals = [float(p) for p in preds if isinstance(p, (int, float))]
+    return {
+        "category": "regression",
+        "status": "computed",
+        "sample_size": len(vals),
+        "metrics": {
+            "prediction_mean": round(float(np.mean(vals)), 4) if vals else None,
+            "prediction_std": round(float(np.std(vals)), 4) if vals else None,
+            "prediction_min": round(float(np.min(vals)), 4) if vals else None,
+            "prediction_max": round(float(np.max(vals)), 4) if vals else None,
+        },
+        "alerts": alerts,
+    }

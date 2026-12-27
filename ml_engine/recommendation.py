@@ -264,18 +264,17 @@ def train_recommendation_suite(
                             return out
 
                     sample_in = pd.DataFrame({"user_id": [users[0]], "top_k": [int(top_k)]})
-                    try:
-                        from mlflow.models.signature import infer_signature
-                        sig = infer_signature(sample_in, [[items[0]]])
-                        info = mlflow.pyfunc.log_model(
-                            name="pyfunc_model",
-                            python_model=_RecPyfunc(u_index, items, train_mat, score_mat, pop_order, int(top_k)),
-                            signature=sig,
-                            input_example=sample_in,
-                        )
-                        pyfunc_uri = info.model_uri
-                    except Exception:
-                        pyfunc_uri = None
+                    from mlflow.models.signature import infer_signature
+                    sig = infer_signature(sample_in, [[items[0]]])
+                    info = mlflow.pyfunc.log_model(
+                        name="pyfunc_model",
+                        python_model=_RecPyfunc(u_index, items, train_mat, score_mat, pop_order, int(top_k)),
+                        signature=sig,
+                        input_example=sample_in,
+                    )
+                    loaded = mlflow.pyfunc.load_model(info.model_uri)
+                    _ = loaded.predict(sample_in)
+                    pyfunc_uri = info.model_uri
 
             results.append({
                 "algorithmId": aid,

@@ -24,13 +24,19 @@ def test_capability_registry_endpoint_and_honesty():
     assert r.status_code == 200
     data = r.json()
     assert data["serving_scope"] == "local_subprocess"
-    # Forecasting & Recommendation now have genuine local ML engines (no REST serving yet)
+    # All 6 predictive categories now support MLflow PyFunc serving (transductive algos remain False)
     assert data["categories"]["forecasting"]["available"] is True
-    assert data["categories"]["forecasting"]["serving_supported"] is False
+    assert data["categories"]["forecasting"]["serving_supported"] is True
     assert data["categories"]["recommendation"]["available"] is True
-    assert data["categories"]["recommendation"]["serving_supported"] is False
+    assert data["categories"]["recommendation"]["serving_supported"] is True
     assert data["categories"]["regression"]["serving_supported"] is True
-    assert data["categories"]["clustering"]["serving_supported"] is False
+    assert data["categories"]["anomaly_detection"]["serving_supported"] is True
+    assert data["categories"]["clustering"]["serving_supported"] == data["categories"]["clustering"]["available"]
+    assert data["categories"]["association_rules"]["serving_supported"] is False
+    by_id = {(a["id"], tuple(a["problem_types"])): a for a in data["algorithms"]}
+    assert by_id[("lof", ("anomaly_detection",))]["supports_model_serving"] is False
+    assert by_id[("dbscan", ("clustering",))]["supports_model_serving"] is False
+    assert by_id[("agglomerative", ("clustering",))]["supports_model_serving"] is False
     algos = {a["id"]: a for a in data["algorithms"] if "regression" in a["problem_types"]}
     assert algos["sgd_regressor"]["supports_incremental_training"] is True
     assert algos["random_forest"]["supports_incremental_training"] is False

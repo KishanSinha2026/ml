@@ -29,7 +29,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from ml_engine.association import mine_association_rules
-from ml_engine.drift import compute_drift_report
+from ml_engine.drift import compute_category_monitoring, compute_drift_report
 from ml_engine.profiler import profile_dataframe
 from ml_engine.recommendations import generate_rule_recommendations
 from ml_engine.trainer import (
@@ -1880,6 +1880,11 @@ def register_model(req: RegisterModelRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Training job not found.")
     m = next((x for x in json.loads(job.payload_json).get("models", []) if x.get("runId") == req.run_id), None)
     if not m or not m.get("pyfuncUri"):
+        if m and m.get("pyfuncStatus") == "not_applicable_transductive":
+            raise HTTPException(
+                400,
+                f"Algorithm '{m.get('name', m.get('algorithmId'))}' is transductive and cannot be packaged or registered for out-of-sample MLflow inference.",
+            )
         raise HTTPException(400, "No logged MLflow PyFunc for this candidate.")
     try:
         snapshot = db.get(DatasetSnapshot, job.dataset_snapshot_id)
@@ -1894,8 +1899,15 @@ def register_model(req: RegisterModelRequest, db: Session = Depends(get_db)):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"MLflow Model Registry registration failed: {exc}")
 
+    reg_metrics = m.get("metrics")
+    if not isinstance(reg_metrics, dict) or not reg_metrics:
+        reg_metrics = {
+            k: m[k]
+            for k in ("silhouette", "davies_bouldin", "calinski_harabasz", "clusters_found", "noise_pct", "anomalies_detected", "anomaly_rate_pct", "objective_score")
+            if k in m and m[k] is not None
+        }
     rid = f"reg_{uuid.uuid4().hex[:8]}"
-    db.add(RegisteredModelEntry(id=rid, training_job_id=job.id, problem_type=job.problem_type, target_column=job.target_column, metrics_json=json.dumps(m.get("metrics", {})), name=req.model_name, version=version_str, experiment_id=job.experiment_id, run_id=req.run_id, dataset_version=job.dataset_version, algorithm=m["name"], alias=req.alias, approval_status="Pending Approval", owner="workspace_operator", r2=m.get("r2"), rmse=m.get("rmse"), mae=m.get("mae"), artifact_path=m.get("artifactPath", ""), limitations=m.get("healthExplanation", ""), tags_json=json.dumps([m["algorithmId"], job.table_name, job.engine])))
+    db.add(RegisteredModelEntry(id=rid, training_job_id=job.id, problem_type=job.problem_type, target_column=job.target_column, metrics_json=json.dumps(reg_metrics), name=req.model_name, version=version_str, experiment_id=job.experiment_id, run_id=req.run_id, dataset_version=job.dataset_version, algorithm=m["name"], alias=req.alias, approval_status="Pending Approval", owner="workspace_operator", r2=m.get("r2"), rmse=m.get("rmse"), mae=m.get("mae"), artifact_path=m.get("artifactPath", ""), limitations=m.get("healthExplanation", ""), tags_json=json.dumps([m["algorithmId"], job.table_name, job.engine, job.problem_type])))
     _audit(db, "model_registered", "registered_model", rid, f"{req.model_name} {version_str}")
     db.commit()
     return {"id": rid, "name": req.model_name, "version": version_str, "alias": req.alias, "run_id": req.run_id}
@@ -1940,9 +1952,13 @@ def _check_production_eligibility(
     if not checks["holdout_evaluated"]:
         reasons.append("Finalized champion has not completed locked holdout evaluation.")
 
+    checks["serving_supported"] = rec.problem_type in ("regression", "classification")
+    if not checks["serving_supported"]:
+        reasons.append(f"Category '{rec.problem_type}' supports MLflow Model Registry versioning (Candidate/Champion) but does not yet support Production serving deployment.")
+
     # Configurable quality acceptance threshold checked against actual holdout results
     quality_ok = False
-    if checks["holdout_evaluated"] and champ:
+    if checks["serving_supported"] and checks["holdout_evaluated"] and champ:
         try:
             hm = json.loads(champ.holdout_metrics_json or "{}")
         except Exception:
@@ -2475,19 +2491,53 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
         features = list(ref_df.columns)
 
     cur_df = pd.DataFrame([json.loads(l.input_json) for l in logs if l.success]) if succ else pd.DataFrame()
+    active_problem_type = rm.problem_type if (dep_ref and rm) else "regression"
     prediction_drift = {"status": "insufficient_data", "reference_rows": len(reference_predictions), "current_rows": succ}
-    if dep_ref and rm and len(reference_predictions) >= 20 and succ >= 20:
+    if dep_ref and rm and active_problem_type in ("regression", "classification") and len(reference_predictions) >= 20 and succ >= 20:
         live = [json.loads(row.prediction_json) for row in logs if row.success]
-        if rm.problem_type == "classification":
+        if active_problem_type == "classification":
             live = [str(item["label"]) for item in live]
             reference_predictions = [str(value) for value in reference_predictions]
         prediction_drift = compute_drift_report(
             pd.DataFrame({"prediction": reference_predictions}), pd.DataFrame({"prediction": live}),
             ["prediction"], cfg.psi_threshold, cfg.ks_alpha,
         )
+    elif dep_ref and rm and active_problem_type not in ("regression", "classification"):
+        prediction_drift = {"status": "see_category_monitoring", "problem_type": active_problem_type, "current_rows": succ}
     drift = compute_drift_report(ref_df, cur_df, features, cfg.psi_threshold, cfg.ks_alpha) if len(cur_df) > 0 and len(ref_df) > 0 else {
         "status": "insufficient_data", "message": "No live inference requests logged yet.", "reference_rows": int(len(ref_df)), "current_rows": 0, "features": [], "alerts": [], "distribution_preview": [], "distributions_by_feature": {},
     }
+    # Category-specific live monitoring across ALL 6 ML categories
+    baseline_cat_meta: dict[str, Any] = {}
+    if dep_ref and rm:
+        try:
+            rm_metrics = json.loads(rm.metrics_json or "{}")
+            if isinstance(rm_metrics, dict):
+                baseline_cat_meta.update(rm_metrics)
+        except Exception:
+            pass
+        if job:
+            try:
+                j_payload = json.loads(job.payload_json or "{}")
+                for k in ("n_items", "n_users", "horizon", "n_lags"):
+                    if k in j_payload:
+                        baseline_cat_meta[k] = j_payload[k]
+                cand_entry = next((m for m in j_payload.get("models", []) if m.get("runId") == rm.run_id), None)
+                if cand_entry:
+                    for k in ("clusters_found", "anomaly_rate_pct", "score_p95"):
+                        if k in cand_entry and cand_entry[k] is not None:
+                            baseline_cat_meta[k] = cand_entry[k]
+            except Exception:
+                pass
+    cat_records = [
+        {
+            "input": json.loads(l.input_json or "{}"),
+            "prediction": json.loads(l.prediction_json) if l.prediction_json else None,
+            "actual": (json.loads(l.actual_json) if l.actual_json else l.actual_value),
+        }
+        for l in logs if l.success
+    ]
+    category_monitoring = compute_category_monitoring(active_problem_type, cat_records, baseline_cat_meta)
     if not deployment_id and not connection_id:
         drift.update(message="Select a deployment to compare live requests with its training data.", current_rows=succ)
     alerts_query = db.query(MonitoringAlertEntry)
@@ -2547,6 +2597,7 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
 
     return {
         "deployment_id": deployment_id,
+        "problem_type": active_problem_type,
         "config": {"psi_threshold": cfg.psi_threshold, "ks_alpha": cfg.ks_alpha, "frequency": cfg.frequency,
                    "last_status": cfg.last_status, "next_run_at": cfg.next_run_at, "last_run_at": cfg.last_run_at,
                    "duration_ms": cfg.duration_ms, "last_error": cfg.last_error},
@@ -2568,6 +2619,7 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
         },
         "performance_drift": perf_drift,
         "prediction_drift": prediction_drift,
+        "category_monitoring": category_monitoring,
         "mlflow": mlflow_info,
         "recent_requests": recent_requests,
         "drift": drift,
@@ -2605,7 +2657,8 @@ def run_monitoring_check(deployment_id: str = "", db: Session = Depends(get_db))
                 "monitoring_run_ids": [check["monitoring_run_id"] for check in checks]}
     res = get_monitoring(deployment_id=deployment_id, db=db)
     created = 0
-    for a in res["drift"].get("alerts", []):
+    all_alerts = [*res["drift"].get("alerts", []), *(res.get("category_monitoring") or {}).get("alerts", [])]
+    for a in all_alerts:
         if db.query(MonitoringAlertEntry).filter_by(deployment_id=deployment_id, metric=a["metric"],
                                                     feature=a.get("feature", ""), status="Open").first():
             continue
@@ -2625,6 +2678,11 @@ def run_monitoring_check(deployment_id: str = "", db: Session = Depends(get_db))
             with mlflow.start_run(log_system_metrics=False, experiment_id=mon_exp.experiment_id, run_name=f"mon_{deployment_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}") as mrun:
                 monitoring_run_id = mrun.info.run_id
                 mlflow.log_dict(res["prediction_drift"], "prediction_drift.json")
+                if res.get("category_monitoring"):
+                    mlflow.log_dict(res["category_monitoring"], "category_monitoring.json")
+                    for mk, mv in (res["category_monitoring"].get("metrics") or {}).items():
+                        if isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                            mlflow.log_metric(f"cat_{mk}", float(mv))
                 mlflow.set_tags({
                     "provai.run_type": "monitoring",
                     "deployment_id": deployment_id,
@@ -3020,6 +3078,58 @@ def train_classification_endpoint(req: ClassificationRequest, db: Session = Depe
     return train_models_sync(req, db)
 
 
+def _persist_category_training_job(
+    db: Session,
+    *,
+    problem_type: str,
+    connection_id: str,
+    schema_name: str,
+    table_name: str,
+    snap_id: str,
+    target_column: str,
+    feature_count: int,
+    res: dict[str, Any],
+    best_metric_name: str,
+    optuna_enabled: bool,
+    excluded_columns: list[str] | None = None,
+) -> str:
+    job_id = f"job_{uuid.uuid4().hex[:10]}"
+    res["job_id"] = job_id
+    models = res.get("models") or []
+    best_model_name = models[0].get("name", problem_type) if models else problem_type
+    optuna_trials_all = [
+        {"algorithmId": m.get("algorithmId"), "trials": m.get("optunaTrials", [])}
+        for m in models
+        if m.get("optunaTrials")
+    ]
+    db.add(TrainingRunRecord(
+        id=job_id,
+        label=f"{problem_type}_{table_name}",
+        status="completed",
+        problem_type=problem_type,
+        target_column=target_column,
+        optimization_metric=best_metric_name,
+        training_mode="optuna" if optuna_enabled else "comparison",
+        optuna_enabled=1 if optuna_enabled else 0,
+        optuna_trials_json=json.dumps(optuna_trials_all),
+        experiment_id=str(res.get("experiment_id") or ""),
+        parent_run_id=str(res.get("parent_run_id") or ""),
+        connection_id=connection_id,
+        dataset_snapshot_id=snap_id,
+        schema_name=schema_name,
+        table_name=table_name,
+        feature_count=int(feature_count),
+        excluded_columns_json=json.dumps(excluded_columns or []),
+        duration_ms=int(res.get("duration_ms") or 0),
+        best_model=best_model_name,
+        best_metric_name=best_metric_name,
+        engine=str(res.get("engine") or "scikit-learn"),
+        mlflow_enabled=1 if res.get("mlflow_enabled") else 0,
+        payload_json=json.dumps(res),
+    ))
+    return job_id
+
+
 class ClusteringRequest(BaseModel):
     connection_id: str
     schema_name: str = "main"
@@ -3053,9 +3163,18 @@ def run_clustering_endpoint(req: ClusteringRequest, db: Session = Depends(get_db
             random_seed=req.random_seed,
             optuna_enabled=req.optuna_enabled,
             optuna_trials=req.optuna_trials,
+            mlflow_tracking_uri=settings.mlflow_tracking_uri,
+            mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_clustering_{req.table_name}",
         )
-        res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
-        _audit(db, "clustering_completed", "dataset", req.table_name, f"snap={snap_id}, k={req.n_clusters}, optuna={req.optuna_enabled}, models={len(res['models'])}")
+        _tag_training_snapshot(res, snap_id, snap_sha)
+        job_id = _persist_category_training_job(
+            db, problem_type="clustering", connection_id=req.connection_id,
+            schema_name=req.schema_name, table_name=req.table_name, snap_id=snap_id,
+            target_column="", feature_count=len(res.get("feature_columns", [])),
+            res=res, best_metric_name="silhouette", optuna_enabled=req.optuna_enabled,
+            excluded_columns=req.excluded_columns,
+        )
+        _audit(db, "clustering_completed", "dataset", req.table_name, f"job={job_id}, snap={snap_id}, k={req.n_clusters}, optuna={req.optuna_enabled}, models={len(res['models'])}")
         db.commit()
         return res
     except Exception as exc:
@@ -3099,9 +3218,18 @@ def run_anomaly_endpoint(req: AnomalyRequest, db: Session = Depends(get_db)):
             optuna_trials=req.optuna_trials,
             label_column=req.label_column,
             optimization_metric=req.optimization_metric,
+            mlflow_tracking_uri=settings.mlflow_tracking_uri,
+            mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_anomaly_{req.table_name}",
         )
-        res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
-        _audit(db, "anomaly_detection_completed", "dataset", req.table_name, f"snap={snap_id}, metric={res['optimization_metric']}, optuna={req.optuna_enabled}")
+        _tag_training_snapshot(res, snap_id, snap_sha)
+        job_id = _persist_category_training_job(
+            db, problem_type="anomaly_detection", connection_id=req.connection_id,
+            schema_name=req.schema_name, table_name=req.table_name, snap_id=snap_id,
+            target_column=req.label_column or "", feature_count=len(res.get("feature_columns", [])),
+            res=res, best_metric_name=str(res.get("optimization_metric") or "unsupervised_score_margin"),
+            optuna_enabled=req.optuna_enabled, excluded_columns=req.excluded_columns,
+        )
+        _audit(db, "anomaly_detection_completed", "dataset", req.table_name, f"job={job_id}, snap={snap_id}, metric={res['optimization_metric']}, optuna={req.optuna_enabled}")
         db.commit()
         return res
     except Exception as exc:
@@ -3153,8 +3281,15 @@ def run_forecasting_endpoint(req: ForecastingRequest, db: Session = Depends(get_
             mlflow_tracking_uri=settings.mlflow_tracking_uri,
             mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_forecasting_{req.table_name}",
         )
-        res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
-        _audit(db, "forecasting_completed", "dataset", req.table_name, f"snap={snap_id}, target={req.target_column}, metric={req.optimization_metric}, optuna={req.optuna_enabled}")
+        _tag_training_snapshot(res, snap_id, snap_sha)
+        job_id = _persist_category_training_job(
+            db, problem_type="forecasting", connection_id=req.connection_id,
+            schema_name=req.schema_name, table_name=req.table_name, snap_id=snap_id,
+            target_column=req.target_column, feature_count=int(res.get("n_lags") or 0) + 2,
+            res=res, best_metric_name=str(res.get("optimization_metric") or "rmse"),
+            optuna_enabled=req.optuna_enabled,
+        )
+        _audit(db, "forecasting_completed", "dataset", req.table_name, f"job={job_id}, snap={snap_id}, target={req.target_column}, metric={req.optimization_metric}, optuna={req.optuna_enabled}")
         db.commit()
         return res
     except Exception as exc:
@@ -3204,8 +3339,15 @@ def run_recommendation_endpoint(req: RecommendationRequest, db: Session = Depend
             mlflow_tracking_uri=settings.mlflow_tracking_uri,
             mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_recommendation_{req.table_name}",
         )
-        res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
-        _audit(db, "recommendation_completed", "dataset", req.table_name, f"snap={snap_id}, metric={req.optimization_metric}, optuna={req.optuna_enabled}")
+        _tag_training_snapshot(res, snap_id, snap_sha)
+        job_id = _persist_category_training_job(
+            db, problem_type="recommendation", connection_id=req.connection_id,
+            schema_name=req.schema_name, table_name=req.table_name, snap_id=snap_id,
+            target_column=req.rating_column or req.item_column, feature_count=2 + (1 if req.rating_column else 0),
+            res=res, best_metric_name=str(res.get("optimization_metric") or "ndcg_at_k"),
+            optuna_enabled=req.optuna_enabled,
+        )
+        _audit(db, "recommendation_completed", "dataset", req.table_name, f"job={job_id}, snap={snap_id}, metric={req.optimization_metric}, optuna={req.optuna_enabled}")
         db.commit()
         return res
     except Exception as exc:
