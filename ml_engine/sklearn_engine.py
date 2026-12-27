@@ -203,6 +203,7 @@ def train_classification_suite(
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_classification",
     feature_engineering=None, prep_configs=None, cancelled=None, progress=None,
+    artifact_dir: Path | None = None,
 ) -> dict[str, Any]:
     require_sklearn()
     t0 = time.perf_counter()
@@ -237,11 +238,42 @@ def train_classification_suite(
     #   - X_holdout: LOCKED final holdout — NEVER accessed during candidate evaluation!
     X_dev, X_holdout, y_dev, y_holdout = train_test_split(X, y, test_size=test_size, stratify=y, random_state=random_seed)
     val_ratio = min(0.35, max(0.15, 0.2 / max(0.2, 1.0 - test_size)))
-    if len(X_dev) >= 20 and int(y_dev.value_counts().min()) >= 2:
-        X_train, X_val, y_train, y_val = train_test_split(X_dev, y_dev, test_size=val_ratio, stratify=y_dev, random_state=random_seed + 17)
-    else:
-        X_train, X_val, y_train, y_val = X_dev, X_dev, y_dev, y_dev
+    if len(X_dev) < 20 or int(y_dev.value_counts().min()) < 2:
+        raise ValueError(
+            "Dataset cannot form valid independent stratified train, validation, and holdout partitions "
+            f"(dev_rows={len(X_dev)}, min_class_count={int(y_dev.value_counts().min())})."
+        )
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_dev, y_dev, test_size=val_ratio, stratify=y_dev, random_state=random_seed + 17
+    )
+    if len(X_train) < 4 or len(X_val) < 2 or int(y_train.value_counts().min()) < 2:
+        raise ValueError(
+            "Stratified split left insufficient rows or minority-class samples for independent train/validation evaluation."
+        )
     X_exp_bg, X_exp_val, y_exp_val = X_train, X_val, y_val
+
+    # Persist restricted holdout evaluation artifact & training-partition drift reference separately from serving artifacts
+    eval_holdout_path = ""
+    train_ref_path = ""
+    if artifact_dir is not None:
+        import pickle
+        art_dir = Path(artifact_dir)
+        eval_dir = art_dir / "eval"
+        ref_dir = art_dir / "reference"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        ehp = eval_dir / "holdout.pkl"
+        with open(ehp, "wb") as f:
+            pickle.dump({
+                "holdout_df": X_holdout.reset_index(drop=True),
+                "holdout_y": np.asarray(y_holdout),
+                "problem_type": "classification",
+                "target_column": target_column,
+            }, f)
+        eval_holdout_path = str(ehp)
+        trp = ref_dir / "train_ref.csv.gz"
+        X_train[feature_cols].to_csv(trp, index=False, compression="gzip")
+        train_ref_path = str(trp)
     requested = algorithms or ["logistic_regression", "decision_tree", "random_forest", "gradient_boosting"]
     unsupported = [a for a in requested if a not in SUPPORTED_CLASSIFIERS]
     if unsupported:
@@ -345,12 +377,28 @@ def train_classification_suite(
                 random_seed=random_seed + 999,
             )
         run_id = model_uri = None
+        cand_artifact_path = ""
+        if artifact_dir is not None:
+            import pickle
+            cand_file = Path(artifact_dir) / f"clf_{aid}.pkl"
+            with open(cand_file, "wb") as f:
+                pickle.dump({
+                    "model": pipe.named_steps["model"],
+                    "preprocessor": pipe.named_steps["prep"],
+                    "feature_columns": feature_cols,
+                    "target_column": target_column,
+                    "problem_type": "classification",
+                    "classes": pipe.classes_.tolist(),
+                }, f)
+            cand_artifact_path = str(cand_file)
         if mlflow_tracking_uri:
             with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as child:
                 run_id = child.info.run_id
                 mlflow.log_metrics({k: v for k, v in metrics.items() if v is not None})
                 mlflow.log_dict({"matrix": cm, "classes": pipe.classes_.tolist()}, "evaluation/confusion.json")
                 mlflow.log_dict(settings, "features/configuration.json")
+                if train_ref_path:
+                    mlflow.log_artifact(train_ref_path, artifact_path="reference")
                 if explain_report:
                     mlflow.log_dict(explain_report, "diagnostics/explainability.json")
                     if explain_report["methods"].get("shap", {}).get("status") == "available":
@@ -364,6 +412,8 @@ def train_classification_suite(
         results.append({
             "algorithmId": aid,
             "runId": run_id, "pyfuncUri": model_uri,
+            "artifactPath": cand_artifact_path,
+            "trainReferencePath": train_ref_path,
             "explainability": explain_report,
             "featureImportances": explain_report["feature_importances"] if explain_report else [],
             "name": "Majority Class Baseline" if is_base else SUPPORTED_CLASSIFIERS[aid],
@@ -390,6 +440,9 @@ def train_classification_suite(
         "holdout_rows": int(len(X_holdout)),
         "evaluation_partition": "validation",
         "holdout_locked": True,
+        "artifact_dir": str(artifact_dir) if artifact_dir is not None else "",
+        "eval_holdout_path": eval_holdout_path,
+        "train_reference_path": train_ref_path,
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
         "models": results,
     }

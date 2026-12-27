@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     rate_limit_rpm: int = 120
     ssrf_block_metadata: bool = True
     serving_deployment_mode: Literal["mlflow_models_serve"] = "mlflow_models_serve"
+    min_production_r2: float = 0.0
+    min_production_f1: float = 0.5
 
     class Config:
         env_file = str(ROOT_DIR / ".env")

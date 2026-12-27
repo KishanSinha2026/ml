@@ -94,6 +94,7 @@ class TrainingRunRecord(Base):
     notes = Column(Text, default="")
     mlflow_enabled = Column(Integer, default=0)
     logs_json = Column(Text, default="[]")
+    config_json = Column(Text, default="{}")
     payload_json = Column(Text, nullable=False)
     artifact_dir = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.utcnow)

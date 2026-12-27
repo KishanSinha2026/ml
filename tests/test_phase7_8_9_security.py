@@ -94,7 +94,7 @@ def test_mcp_invoke_honest_execution_mode_and_no_latest_fallback():
                 })
             assert resp.status_code == 200
             body = resp.json()
-            assert body["execution_mode"] == "deterministic_analysis"
+            assert body["execution_mode"] == "deterministic_service"
             assert body["result"]["parameters"]["split_strategy"] == "kfold"
             assert body["result"]["parameters"]["batch_enabled"] is False
         finally:

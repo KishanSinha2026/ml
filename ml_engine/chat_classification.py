@@ -14,7 +14,7 @@ def train_classifiers(df, req, directory, tracking_uri, progress, cancelled):
             df, req.target_column, req.selected_columns, req.excluded_columns,
             req.algorithms, req.cv_folds, req.test_size, req.random_seed,
             tracking_uri, experiment.name, req.feature_engineering, req.prep_configs,
-            cancelled, progress,
+            cancelled, progress, artifact_dir=directory,
         )
         winner = results["models"][0]
         results.update(parent_run_id=parent.info.run_id, mlflow_enabled=True, classification={

@@ -363,5 +363,38 @@ def auto_select_training_parameters(
     }
 
 
+@mcp.tool()
+def check_deployment_readiness(registered_model_id: str) -> dict[str, Any]:
+    """Check server-side production eligibility gates for a registered model version."""
+    from backend.app.main import _check_production_eligibility
+    from backend.app.models.entities import RegisteredModelEntry
+
+    with SessionLocal() as db:
+        rec = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == registered_model_id).first()
+        if not rec:
+            raise ValueError(f"Registered model '{registered_model_id}' not found.")
+        return _check_production_eligibility(db, rec, require_approved=True)
+
+
+@mcp.tool()
+def analyze_model_drift(deployment_id: str) -> dict[str, Any]:
+    """Analyze real training-partition drift, latency, and alert evidence for a specific deployment_id."""
+    from backend.app.main import get_monitoring
+
+    with SessionLocal() as db:
+        mon = get_monitoring(deployment_id=deployment_id, db=db)
+        drifted = [f["feature"] for f in mon["drift"].get("features", []) if f.get("status") == "Drift Detected"]
+        return {
+            "source": "deterministic_service",
+            "deployment_id": deployment_id,
+            "reference_scope": mon["mlflow"].get("reference_scope", ""),
+            "drift_status": mon["drift"].get("status"),
+            "drifted_features": drifted,
+            "max_psi": mon["metrics"].get("max_psi"),
+            "open_alerts": sum(1 for a in mon["alerts"] if a.get("status") == "Open"),
+            "retraining_recommended": bool(drifted),
+        }
+
+
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")

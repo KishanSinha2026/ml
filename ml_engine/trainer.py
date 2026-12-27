@@ -566,24 +566,75 @@ def evaluate_artifact_on_holdout(artifact_path: str) -> dict[str, Any]:
         with open(eval_path, "rb") as f:
             eval_bundle = pickle.load(f)
         df_test: pd.DataFrame = eval_bundle["holdout_df"]
-        y_test: np.ndarray = eval_bundle["holdout_y"]
+        y_test = eval_bundle["holdout_y"]
+        problem_type = eval_bundle.get("problem_type") or bundle.get("problem_type") or "regression"
     elif "holdout_df" in bundle and "holdout_y" in bundle:
         # Backwards compatibility for pre-remediation legacy artifacts only
         df_test = bundle["holdout_df"]
         y_test = bundle["holdout_y"]
+        problem_type = bundle.get("problem_type") or "regression"
     else:
         raise ValueError("Locked holdout evaluation file not found for this model artifact.")
 
     X_t = prep.transform(df_test[feature_cols])
     y_pred = model.predict(X_t)
-    r2_v = _r2(y_test, y_pred)
+
+    if problem_type == "classification":
+        from sklearn.metrics import (
+            accuracy_score,
+            average_precision_score,
+            balanced_accuracy_score,
+            confusion_matrix,
+            f1_score,
+            log_loss,
+            matthews_corrcoef,
+            precision_score,
+            recall_score,
+            roc_auc_score,
+        )
+        y_true = np.asarray(y_test)
+        classes = list(getattr(model, "classes_", bundle.get("classes") or []))
+        is_binary = len(classes) == 2 or len(np.unique(y_true)) == 2
+        res: dict[str, Any] = {
+            "problem_type": "classification",
+            "accuracy": round(float(accuracy_score(y_true, y_pred)), 4),
+            "balanced_accuracy": round(float(balanced_accuracy_score(y_true, y_pred)), 4),
+            "precision": round(float(precision_score(y_true, y_pred, average="weighted", zero_division=0)), 4),
+            "recall": round(float(recall_score(y_true, y_pred, average="weighted", zero_division=0)), 4),
+            "f1": round(float(f1_score(y_true, y_pred, average="weighted", zero_division=0)), 4),
+            "mcc": round(float(matthews_corrcoef(y_true, y_pred)), 4),
+            "confusion_matrix": confusion_matrix(y_true, y_pred, labels=classes if classes else None).tolist(),
+            "classes": [c.item() if hasattr(c, "item") else c for c in classes],
+            "log_loss": None,
+            "roc_auc": None,
+            "pr_auc": None,
+            "n_rows": int(len(y_true)),
+            "note": "Evaluated on the untouched locked stratified holdout split (stored separately from the serving artifact).",
+        }
+        if hasattr(model, "predict_proba"):
+            try:
+                y_prob = model.predict_proba(X_t)
+                res["log_loss"] = round(float(log_loss(y_true, y_prob, labels=classes if classes else None)), 4)
+                if is_binary and y_prob.shape[1] >= 2:
+                    res["roc_auc"] = round(float(roc_auc_score(y_true, y_prob[:, 1])), 4)
+                    pos_label = classes[1] if len(classes) >= 2 else np.unique(y_true)[1]
+                    res["pr_auc"] = round(float(average_precision_score((y_true == pos_label).astype(int), y_prob[:, 1])), 4)
+                elif y_prob.shape[1] > 2:
+                    res["roc_auc"] = round(float(roc_auc_score(y_true, y_prob, multi_class="ovr")), 4)
+            except Exception:
+                pass
+        return res
+
+    y_test_arr = np.asarray(y_test, dtype=float)
+    r2_v = _r2(y_test_arr, y_pred)
     return {
+        "problem_type": "regression",
         "r2": round(r2_v, 4),
-        "adjusted_r2": round(_adjusted_r2(r2_v, len(y_test), X_t.shape[1]), 4),
-        "mse": round(_mse(y_test, y_pred), 3),
-        "rmse": round(_rmse(y_test, y_pred), 3),
-        "mae": round(_mae(y_test, y_pred), 3),
-        "n_rows": int(len(y_test)),
+        "adjusted_r2": round(_adjusted_r2(r2_v, len(y_test_arr), X_t.shape[1]), 4),
+        "mse": round(_mse(y_test_arr, y_pred), 3),
+        "rmse": round(_rmse(y_test_arr, y_pred), 3),
+        "mae": round(_mae(y_test_arr, y_pred), 3),
+        "n_rows": int(len(y_test_arr)),
         "note": "Evaluated on the untouched locked holdout test split (stored separately from the serving artifact).",
     }
 
@@ -773,6 +824,10 @@ def run_real_training_suite(
     artifact_dir: Path | None = None,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[str, int, str], None] | None = None,
+    validation_strategy: str = "kfold",
+    group_column: str = "",
+    time_column: str = "",
+    n_repeats: int = 2,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     deadline = t0 + max(15, int(timeout_sec))
@@ -836,20 +891,42 @@ def run_real_training_suite(
     num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(work_df[c])]
     cat_cols = [c for c in feature_cols if c not in num_cols]
 
-    emit("Split Dataset", 6, f"Splitting {len(work_df)} rows (fingerprint {fingerprint}, seed={random_seed})")
+    strategy = str(validation_strategy or "kfold").lower()
+    allowed_strategies = ("kfold", "stratified_kfold", "group_kfold", "repeated_kfold", "timeseries_split")
+    if strategy not in allowed_strategies:
+        raise ValueError(f"Unsupported validation_strategy '{strategy}'. Supported: {', '.join(allowed_strategies)}")
+    if strategy == "group_kfold" and (not group_column or group_column not in work_df.columns):
+        raise ValueError("group_kfold requires an explicit valid group_column present in the dataset.")
+    if strategy == "timeseries_split":
+        if not time_column or time_column not in work_df.columns:
+            raise ValueError("timeseries_split requires an explicit valid time_column present in the dataset.")
+        parsed_t = pd.to_datetime(work_df[time_column], errors="coerce")
+        if parsed_t.isna().any():
+            raise ValueError(f"time_column '{time_column}' contains unparseable datetime values.")
+        work_df = work_df.assign(__provai_sort_t__=parsed_t).sort_values("__provai_sort_t__", kind="mergesort").drop(columns=["__provai_sort_t__"]).reset_index(drop=True)
+        shuffle_split = False
+
+    emit("Split Dataset", 6, f"Splitting {len(work_df)} rows (strategy={strategy}, fingerprint={fingerprint}, seed={random_seed})")
     rng_split = np.random.default_rng(random_seed)
     idx = np.arange(len(work_df))
-    if shuffle_split:
+    if shuffle_split and strategy != "timeseries_split":
         rng_split.shuffle(idx)
     n_test = max(4, int(round(len(work_df) * test_size)))
     n_val = max(4, int(round(len(work_df) * val_size)))
     if n_test + n_val >= len(work_df) - 6:
         n_test = max(2, len(work_df) // 6)
         n_val = max(2, len(work_df) // 6)
-    test_idx = idx[:n_test]
-    dev_idx = idx[n_test:]
-    val_idx = dev_idx[:n_val]
-    train_idx = dev_idx[n_val:]
+    if strategy == "timeseries_split":
+        # Strictly chronological: oldest rows train, middle validate, newest rows locked holdout
+        train_idx = idx[: len(work_df) - n_val - n_test]
+        val_idx = idx[len(work_df) - n_val - n_test : len(work_df) - n_test]
+        test_idx = idx[len(work_df) - n_test :]
+        dev_idx = idx[: len(work_df) - n_test]
+    else:
+        test_idx = idx[:n_test]
+        dev_idx = idx[n_test:]
+        val_idx = dev_idx[:n_val]
+        train_idx = dev_idx[n_val:]
 
     df_test = work_df.iloc[test_idx].reset_index(drop=True)
     y_test = pd.to_numeric(df_test[target_column], errors="coerce").to_numpy(dtype=float)
@@ -896,14 +973,27 @@ def run_real_training_suite(
         y_dev_cv = y_dev
         eff_cv_folds = cv_folds
 
-    fold_sizes = np.full(eff_cv_folds, len(df_dev_cv) // eff_cv_folds, dtype=int)
-    fold_sizes[: len(df_dev_cv) % eff_cv_folds] += 1
-    folds: list[tuple[np.ndarray, np.ndarray]] = []
-    cur = 0
-    dev_order = np.arange(len(df_dev_cv))
-    for fs in fold_sizes:
-        folds.append((np.concatenate([dev_order[:cur], dev_order[cur + fs :]]), dev_order[cur : cur + fs]))
-        cur += fs
+    from sklearn.model_selection import GroupKFold, KFold, RepeatedKFold, StratifiedKFold, TimeSeriesSplit
+    if strategy == "group_kfold":
+        groups_dev = work_df.iloc[dev_idx][group_column].iloc[: len(df_dev_cv)].to_numpy()
+        n_groups = int(len(np.unique(groups_dev)))
+        if n_groups < eff_cv_folds:
+            raise ValueError(f"group_kfold requires at least {eff_cv_folds} distinct groups in '{group_column}' (found {n_groups}).")
+        folds = [(tr, va) for tr, va in GroupKFold(n_splits=eff_cv_folds).split(df_dev_cv, y_dev_cv, groups_dev)]
+    elif strategy == "timeseries_split":
+        folds = [(tr, va) for tr, va in TimeSeriesSplit(n_splits=eff_cv_folds).split(df_dev_cv)]
+    elif strategy == "repeated_kfold":
+        reps = max(2, min(5, int(n_repeats or 2)))
+        folds = [(tr, va) for tr, va in RepeatedKFold(n_splits=eff_cv_folds, n_repeats=reps, random_state=random_seed).split(df_dev_cv)]
+    elif strategy == "stratified_kfold":
+        n_bins = max(2, min(5, len(np.unique(y_dev_cv))))
+        bins = pd.qcut(pd.Series(y_dev_cv), q=n_bins, labels=False, duplicates="drop").to_numpy()
+        min_cnt = int(pd.Series(bins).value_counts().min())
+        if min_cnt < eff_cv_folds:
+            raise ValueError(f"stratified_kfold bin has only {min_cnt} samples for {eff_cv_folds} folds.")
+        folds = [(tr, va) for tr, va in StratifiedKFold(n_splits=eff_cv_folds, shuffle=True, random_state=random_seed).split(df_dev_cv, bins)]
+    else:
+        folds = [(tr, va) for tr, va in KFold(n_splits=eff_cv_folds, shuffle=shuffle_split, random_state=random_seed if shuffle_split else None).split(df_dev_cv)]
 
     mlflow_enabled = False
     experiment_id = ""
@@ -924,10 +1014,14 @@ def run_real_training_suite(
     if artifact_dir is None:
         artifact_dir = Path("data/artifacts") / f"run_{int(time.time() * 1000)}"
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    # Persist locked holdout evaluation data SEPARATELY from serving model artifacts!
+    # Persist locked holdout evaluation data & training-partition reference SEPARATELY from serving artifacts!
     eval_dir = artifact_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
-    save_artifact({"holdout_df": df_test[feature_cols], "holdout_y": y_test}, eval_dir / "holdout.pkl")
+    save_artifact({"holdout_df": df_test[feature_cols], "holdout_y": y_test, "problem_type": "regression"}, eval_dir / "holdout.pkl")
+    ref_dir = artifact_dir / "reference"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    train_ref_path = str(ref_dir / "train_ref.csv.gz")
+    df_train[feature_cols].to_csv(train_ref_path, index=False, compression="gzip")
 
     emit("Prepare Features", 14, f"Fitting leakage-safe pipeline on {len(df_train)} train rows (removed {rows_before - len(work_df)} dups, trimmed {trimmed_train_rows} outliers)")
     prep_hold = _fold_features(num_cols, cat_cols, prep_cfgs)
@@ -1218,7 +1312,8 @@ def run_real_training_suite(
                     try:
                         from .sklearn_engine import log_mlflow_pyfunc_model
                         pyfunc_uri = log_mlflow_pyfunc_model(serving_bundle, df_val[feature_cols].head(3).reset_index(drop=True), artifact_path="pyfunc_model")
-                        mlflow.log_dict({"predictions": y_val_pred.tolist(), "split": "validation"},
+                        mlflow.log_artifact(train_ref_path, artifact_path="reference")
+                        mlflow.log_dict({"predictions": main_est.predict(X_tr_hold).tolist(), "split": "training"},
                                         "reference_predictions.json")
                     except Exception as exc:
                         raise RuntimeError(f"MLflow packaging failed for {algo_id}: {exc}") from exc
@@ -1306,6 +1401,7 @@ def run_real_training_suite(
                     "featureImportances": importances,
                     "explainability": explain_report,
                     "artifactPath": artifact_path,
+                    "trainReferencePath": train_ref_path,
                     "artifactSha256": artifact_sha256,
                     "pyfuncUri": pyfunc_uri,
                     "engine": engine_name,

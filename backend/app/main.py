@@ -260,6 +260,9 @@ def _ensure_schema_columns() -> None:
             ("holdout_fingerprint", "VARCHAR(64) DEFAULT ''"),
             ("holdout_evaluated_at", "TIMESTAMP"),
         ],
+        "training_jobs": [
+            ("config_json", "TEXT DEFAULT '{}'"),
+        ],
     }
     with engine.begin() as conn:
         if conn.dialect.name == "postgresql":
@@ -307,6 +310,16 @@ def _ensure_schema_columns() -> None:
                         conn.execute(text(f"ALTER TABLE champion_selections ADD COLUMN {cname} {ctype}"))
             conn.execute(text("INSERT INTO automl_schema_versions (revision, applied_at) VALUES (:rev, :at)"),
                          {"rev": rev_002, "at": datetime.utcnow()})
+
+        rev_003 = "003_local_job_reliability"
+        if rev_003 not in applied:
+            if "training_jobs" in existing_tables:
+                present = {c["name"] for c in insp.get_columns("training_jobs")}
+                for cname, ctype in additions["training_jobs"]:
+                    if cname not in present:
+                        conn.execute(text(f"ALTER TABLE training_jobs ADD COLUMN {cname} {ctype}"))
+            conn.execute(text("INSERT INTO automl_schema_versions (revision, applied_at) VALUES (:rev, :at)"),
+                         {"rev": rev_003, "at": datetime.utcnow()})
 
 
 def _create_immutable_snapshot(
@@ -409,6 +422,10 @@ def on_startup():
                 dep.last_error = "Runtime not verified after restart; explicit restart required."
                 dep.serving_pid = dep.serving_port = None
                 dep.serving_uri = ""
+        # Local job reliability: accurately flag interrupted in-flight training jobs after backend restart
+        for j in db.query(TrainingRunRecord).filter(TrainingRunRecord.status.in_(("queued", "running"))).all():
+            j.status = "interrupted"
+            j.status_reason = "Backend restarted before training finished. Use POST /automl/train/{job_id}/retry to re-run from the saved snapshot and configuration."
         db.commit()
 
 
@@ -489,6 +506,10 @@ class TrainRequest(BaseModel):
     training_mode: str = "guided"
     classification: bool = False
     cv_folds: int = Field(5, ge=2, le=10)
+    validation_strategy: str = "kfold"
+    group_column: str = ""
+    time_column: str = ""
+    n_repeats: int = Field(2, ge=2, le=5)
     test_size: float = Field(0.15, ge=0.05, le=0.4)
     val_size: float = Field(0.15, ge=0.05, le=0.4)
     random_seed: int = 42
@@ -1196,6 +1217,10 @@ def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
                 artifact_dir=ARTIFACTS_DIR / job_id,
                 cancel_event=cancel_event,
                 progress_cb=progress_cb,
+                validation_strategy=req.validation_strategy,
+                group_column=req.group_column,
+                time_column=req.time_column,
+                n_repeats=req.n_repeats,
             )
             _tag_training_snapshot(result, snap_id, snap_sha)
             result["source_schema"] = req.schema_name
@@ -1270,11 +1295,27 @@ def start_training_async(req: TrainRequest, db: Session = Depends(get_db)):
         raise HTTPException(400, str(exc)) from exc
     if SKLEARN_ERROR:
         raise HTTPException(503, SKLEARN_ERROR)
+    # Prevent duplicate active training on identical immutable snapshot + target
+    dup_active = (
+        db.query(TrainingRunRecord)
+        .filter(
+            TrainingRunRecord.dataset_snapshot_id == req.snapshot_id,
+            TrainingRunRecord.target_column == req.target_column,
+            TrainingRunRecord.status.in_(("queued", "running")),
+        )
+        .first()
+    )
+    if dup_active:
+        raise HTTPException(
+            status_code=409,
+            detail=f"An active training job ('{dup_active.id}') is already running on snapshot '{req.snapshot_id}' for target '{req.target_column}'.",
+        )
     db.add(TrainingRunRecord(
         id=job_id, label=req.run_label, status="queued", dataset_snapshot_id=req.snapshot_id,
         connection_id=req.connection_id, schema_name=req.schema_name, table_name=req.table_name,
         target_column=req.target_column, problem_type="classification" if req.classification else "regression",
         experiment_id="", parent_run_id="", best_model="", engine="",
+        config_json=req.model_dump_json(),
         payload_json=json.dumps({"dataset_snapshot_id": req.snapshot_id, "dataset_snapshot_sha256": checksum}),
     ))
     _audit(db, "training_queued", "training_job", job_id, json.dumps({
@@ -1324,6 +1365,24 @@ def cancel_training_job(job_id: str):
         return {"job_id": job_id, "status": "cancelling"}
 
 
+@app.post(f"{settings.api_prefix}/automl/train/{{job_id}}/retry")
+def retry_training_job(job_id: str, db: Session = Depends(get_db)):
+    rec = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == job_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Training job not found.")
+    if rec.status in ("queued", "running"):
+        raise HTTPException(status_code=409, detail="Cannot retry a job that is still active.")
+    if not rec.config_json or rec.config_json.strip() in ("", "{}"):
+        raise HTTPException(status_code=400, detail="Original training configuration was not persisted for this job.")
+    try:
+        orig_req = TrainRequest.model_validate_json(rec.config_json)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Persisted training configuration is invalid: {exc}") from exc
+    _audit(db, "training_retried", "training_job", job_id, f"Retry requested from snapshot {orig_req.snapshot_id}")
+    db.commit()
+    return start_training_async(orig_req, db)
+
+
 @app.post(f"{settings.api_prefix}/automl/train")
 def train_models_sync(req: TrainRequest, db: Session = Depends(get_db)):
     try:
@@ -1350,6 +1409,8 @@ def train_models_sync(req: TrainRequest, db: Session = Depends(get_db)):
             dataset_name=req.dataset_name or req.table_name, dataset_version=req.dataset_version,
             run_label=req.run_label, artifact_dir=ARTIFACTS_DIR / job_id,
             batch_size=req.batch_size, max_batches=req.max_batches,
+            validation_strategy=req.validation_strategy, group_column=req.group_column,
+            time_column=req.time_column, n_repeats=req.n_repeats,
         )
         _tag_training_snapshot(result, snap_id, snap_sha)
     except ValueError as exc:
@@ -1655,13 +1716,43 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
             db.commit()
             raise HTTPException(status_code=400, detail="Persisted model artifact not found.")
 
-        champ.holdout_status = "evaluating"
-        champ.holdout_error = ""
+        # Atomic DB-level state transition prevents duplicate evaluation across sessions/processes
+        updated_rows = (
+            db.query(ChampionSelection)
+            .filter(
+                ChampionSelection.id == champ.id,
+                ChampionSelection.holdout_evaluated == 0,
+                ChampionSelection.holdout_status != "evaluating",
+            )
+            .update({"holdout_status": "evaluating", "holdout_error": ""}, synchronize_session="fetch")
+        )
         db.commit()
+        if updated_rows == 0:
+            db.expire_all()
+            fresh = db.get(ChampionSelection, champ.id)
+            if fresh and fresh.holdout_evaluated and fresh.holdout_status == "completed":
+                persisted = json.loads(fresh.holdout_metrics_json or "{}")
+                return {**persisted, "holdout_status": "completed", "holdout_consumed": True, "idempotent_replay": True}
+            raise HTTPException(status_code=409, detail="Holdout evaluation is already in progress for this champion.")
 
         try:
             eval_path = Path(m["artifactPath"]).parent / "eval" / "holdout.pkl"
             holdout_fp = compute_file_sha256(eval_path) if eval_path.exists() else compute_file_sha256(Path(m["artifactPath"]))
+            # Prevent reusing the exact same reserved holdout partition across separate jobs
+            prior_consumed = (
+                db.query(ChampionSelection)
+                .filter(
+                    ChampionSelection.holdout_fingerprint == holdout_fp,
+                    ChampionSelection.holdout_evaluated == 1,
+                    ChampionSelection.training_job_id != training_job_id,
+                )
+                .first()
+            )
+            if prior_consumed:
+                raise ValueError(
+                    f"Reserved holdout split (sha256:{holdout_fp[:12]}) was already consumed by job '{prior_consumed.training_job_id}'. "
+                    "Provide an independently reserved evaluation dataset for a new unbiased final assessment."
+                )
             res = evaluate_artifact_on_holdout(m["artifactPath"])
             now = datetime.utcnow()
             mlflow_logged = _log_holdout_metrics_to_mlflow(
@@ -1713,6 +1804,13 @@ def list_models(db: Session = Depends(get_db)):
 
 @app.post(f"{settings.api_prefix}/models/register")
 def register_model(req: RegisterModelRequest, db: Session = Depends(get_db)):
+    if str(req.alias or "").strip() == "Production":
+        raise HTTPException(
+            status_code=400,
+            detail="Direct registration under the 'Production' alias is prohibited. Register as 'Candidate' or 'Champion', obtain explicit approval, then promote.",
+        )
+    if req.alias not in ("Candidate", "Champion"):
+        raise HTTPException(status_code=400, detail="Registration alias must be 'Candidate' or 'Champion'.")
     job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Training job not found.")
@@ -1739,8 +1837,14 @@ def register_model(req: RegisterModelRequest, db: Session = Depends(get_db)):
     return {"id": rid, "name": req.model_name, "version": version_str, "alias": req.alias, "run_id": req.run_id}
 
 
-def _check_production_eligibility(db: Session, rec: RegisteredModelEntry) -> dict[str, Any]:
-    """Server-side production eligibility gate enforcing completed job, lineage, finalized champion & locked holdout."""
+def _check_production_eligibility(
+    db: Session,
+    rec: RegisteredModelEntry,
+    *,
+    require_approved: bool = True,
+    verify_mlflow_alias: bool = False,
+) -> dict[str, Any]:
+    """Server-side production eligibility gate enforcing completed job, lineage, finalized champion, holdout quality & explicit approval."""
     reasons: list[str] = []
     checks: dict[str, bool] = {}
 
@@ -1772,9 +1876,46 @@ def _check_production_eligibility(db: Session, rec: RegisteredModelEntry) -> dic
     if not checks["holdout_evaluated"]:
         reasons.append("Finalized champion has not completed locked holdout evaluation.")
 
+    # Configurable quality acceptance threshold checked against actual holdout results
+    quality_ok = False
+    if checks["holdout_evaluated"] and champ:
+        try:
+            hm = json.loads(champ.holdout_metrics_json or "{}")
+        except Exception:
+            hm = {}
+        if rec.problem_type == "classification":
+            f1_val = hm.get("f1")
+            quality_ok = f1_val is not None and float(f1_val) >= float(settings.min_production_f1)
+            if not quality_ok:
+                reasons.append(f"Holdout F1 ({f1_val}) is below min_production_f1 ({settings.min_production_f1}).")
+        else:
+            r2_val = hm.get("r2", champ.holdout_r2)
+            quality_ok = r2_val is not None and float(r2_val) >= float(settings.min_production_r2)
+            if not quality_ok:
+                reasons.append(f"Holdout R² ({r2_val}) is below min_production_r2 ({settings.min_production_r2}).")
+    checks["meets_quality_threshold"] = quality_ok
+
     checks["not_rejected"] = str(rec.approval_status or "") != "Rejected"
     if not checks["not_rejected"]:
         reasons.append("Model approval status is Rejected.")
+
+    if require_approved:
+        checks["explicitly_approved"] = str(rec.approval_status or "") == "Approved"
+        if not checks["explicitly_approved"]:
+            reasons.append("Model version requires explicit approval via POST /models/{id}/approve before Production promotion.")
+
+    if verify_mlflow_alias:
+        try:
+            mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+            rm_mlf = MlflowClient(tracking_uri=settings.mlflow_tracking_uri).get_registered_model(rec.name)
+            live_aliases = getattr(rm_mlf, "aliases", {}) or {}
+            expected_ver = rec.version.lstrip("v")
+            checks["mlflow_alias_matches"] = str(live_aliases.get("Production", "")) == expected_ver
+            if not checks["mlflow_alias_matches"]:
+                reasons.append(f"Live MLflow 'Production' alias does not point to {rec.name} {rec.version}.")
+        except Exception as exc:
+            checks["mlflow_alias_matches"] = False
+            reasons.append(f"Could not verify live MLflow alias: {exc}")
 
     return {
         "model_id": rec.id,
@@ -1784,6 +1925,29 @@ def _check_production_eligibility(db: Session, rec: RegisteredModelEntry) -> dic
         "checks": checks,
         "reasons": reasons,
     }
+
+
+@app.post(f"{settings.api_prefix}/models/{{model_id}}/approve")
+def approve_model(model_id: str, req: PromoteModelRequest, db: Session = Depends(get_db)):
+    """Explicit human approval decision separated from MLflow alias promotion."""
+    rec = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == model_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Registered model not found.")
+    decision = req.alias if req.alias in ("Approved", "Rejected") else "Approved"
+    rec.approval_status = decision
+    rec.approved_by = "workspace_operator"
+    db.add(ApprovalRequest(
+        id=f"apr_{uuid.uuid4().hex[:8]}",
+        entity_type="registered_model",
+        entity_id=rec.id,
+        requested_action="model_approval",
+        actor="workspace_operator",
+        decision=decision,
+        notes=req.notes,
+    ))
+    _audit(db, f"model_{decision.lower()}", "registered_model", rec.id, f"{rec.name} {rec.version}: {req.notes}")
+    db.commit()
+    return {"id": rec.id, "approval_status": rec.approval_status, "approved_by": rec.approved_by}
 
 
 @app.get(f"{settings.api_prefix}/models/{{model_id}}/eligibility")
@@ -1802,7 +1966,7 @@ def promote_model(model_id: str, req: PromoteModelRequest, db: Session = Depends
     if not rec:
         raise HTTPException(status_code=404, detail="Registered model not found.")
     if req.alias == "Production":
-        elig = _check_production_eligibility(db, rec)
+        elig = _check_production_eligibility(db, rec, require_approved=True)
         if not elig["eligible"]:
             raise HTTPException(
                 status_code=409,
@@ -1814,7 +1978,6 @@ def promote_model(model_id: str, req: PromoteModelRequest, db: Session = Depends
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"MLflow alias update failed: {exc}")
     rec.alias = req.alias
-    rec.approval_status = "Approved" if req.alias in ("Champion", "Production") else "Pending Approval"
     db.add(ApprovalRequest(id=f"apr_{uuid.uuid4().hex[:8]}", entity_type="registered_model", entity_id=rec.id, requested_action=f"promote_to_{req.alias}", actor="workspace_operator", decision=rec.approval_status, notes=req.notes))
     _audit(db, "model_promoted", "registered_model", rec.id, f"{rec.name} {rec.version} -> {req.alias}")
     db.commit()
@@ -1862,7 +2025,7 @@ def create_deployment(req: CreateDeploymentRequest, db: Session = Depends(get_db
     if not rm:
         raise HTTPException(status_code=404, detail="Registered model not found.")
     if str(req.environment or "").lower() == "production":
-        elig = _check_production_eligibility(db, rm)
+        elig = _check_production_eligibility(db, rm, require_approved=True, verify_mlflow_alias=True)
         if not elig["eligible"]:
             raise HTTPException(
                 status_code=409,
@@ -1953,6 +2116,10 @@ def update_deployment_status(dep_id: str, status: str, db: Session = Depends(get
         if dep.status in ("Starting", "Stopping"):
             raise HTTPException(409, "Deployment transition already in progress")
         rm = db.get(RegisteredModelEntry, dep.registered_model_id)
+        if str(dep.environment or "").lower() == "production" and rm:
+            elig = _check_production_eligibility(db, rm, require_approved=True, verify_mlflow_alias=True)
+            if not elig["eligible"]:
+                raise HTTPException(409, f"Production restart blocked: {'; '.join(elig['reasons'])}")
         _activate_model(db, dep, rm)
         return {"id": dep_id, "status": dep.status, "serving_uri": dep.serving_uri, "serving_port": dep.serving_port}
 
@@ -1970,7 +2137,7 @@ def rollback_deployment(dep_id: str, req: RollbackDeploymentRequest, db: Session
         if target_rm.name != dep.model_name:
             raise HTTPException(400, "Rollback requires a version of the same registered model.")
         if str(dep.environment or "").lower() == "production":
-            elig = _check_production_eligibility(db, target_rm)
+            elig = _check_production_eligibility(db, target_rm, require_approved=True, verify_mlflow_alias=True)
             if not elig["eligible"]:
                 raise HTTPException(409, f"Production rollback target ineligible: {'; '.join(elig['reasons'])}")
         _activate_model(db, dep, target_rm)
@@ -2185,12 +2352,29 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
         if rm:
             job = next((run for run in db.query(TrainingRunRecord).filter_by(experiment_id=rm.experiment_id)
                         if any(m.get("runId") == rm.run_id for m in json.loads(run.payload_json).get("models", []))), None)
-            if job and job.dataset_snapshot_id:
+            cand_ref = next(
+                (m for m in json.loads(job.payload_json).get("models", []) if m.get("runId") == rm.run_id),
+                None,
+            ) if job else None
+            train_ref_file = (cand_ref or {}).get("trainReferencePath") or ""
+            if train_ref_file and Path(train_ref_file).exists():
                 try:
-                    # STRICT immutable reference snapshot — never silently reload mutable source tables!
+                    ref_df = pd.read_csv(train_ref_file, compression="gzip")
+                    mlflow_info["reference_scope"] = "training_partition"
+                    mlflow_info["snapshot_id"] = job.dataset_snapshot_id if job else ""
+                    if job and job.dataset_snapshot_id:
+                        snap_obj = db.get(DatasetSnapshot, job.dataset_snapshot_id)
+                        mlflow_info["snapshot_sha256"] = snap_obj.fingerprint_sha256 if snap_obj else ""
+                except Exception as exc:
+                    mlflow_info["reference_error"] = str(exc)
+            elif job and job.dataset_snapshot_id:
+                try:
+                    # Legacy fallback when model artifact predates training-partition reference persistence
                     ref_df = _load_df_from_snapshot(db, job.dataset_snapshot_id)
+                    mlflow_info["reference_scope"] = "full_snapshot_legacy"
                     mlflow_info["snapshot_id"] = job.dataset_snapshot_id
-                    mlflow_info["snapshot_sha256"] = db.get(DatasetSnapshot, job.dataset_snapshot_id).fingerprint_sha256
+                    snap_obj = db.get(DatasetSnapshot, job.dataset_snapshot_id)
+                    mlflow_info["snapshot_sha256"] = snap_obj.fingerprint_sha256 if snap_obj else ""
                 except Exception as exc:
                     mlflow_info["reference_error"] = str(exc)
             elif job and job.connection_id and job.table_name:
@@ -2438,9 +2622,12 @@ def ack_alert(alert_id: str, db: Session = Depends(get_db)):
 
 @app.get(f"{settings.api_prefix}/mcp/tools")
 def list_mcp_tools():
+    from .services.mcp_client import check_mcp_server_health
     llm_st = get_llm_status()
+    mcp_st = check_mcp_server_health()
     return {
         "llm": llm_st,
+        "mcp_server": mcp_st,
         "tools": [
             {"name": "resolve_training_goal", "module": "model_configuration", "mode": "deterministic", "requires_job": False, "description": "Resolve a prediction request to a dataset column."},
             {"name": "analyze_dataset_metadata", "module": "data_profiling", "mode": "deterministic", "requires_job": False, "description": "Profile rows, missingness, duplicates, skewness, and transparent quality score."},
@@ -2451,6 +2638,8 @@ def list_mcp_tools():
             {"name": "diagnose_overfitting", "module": "model_diagnostics", "mode": "deterministic", "requires_job": True, "description": "Diagnose overfitting/underfitting strictly for the selected training job."},
             {"name": "compare_models_and_select_champion", "module": "model_evaluation", "mode": "deterministic", "requires_job": True, "description": "Rank candidates using balanced priority (R² minus generalization gap penalty)."},
             {"name": "recommend_regularization_plan", "module": "model_improvement", "mode": "deterministic", "requires_job": True, "description": "Propose L2, max_depth, and min_samples_leaf settings from measured gap."},
+            {"name": "check_deployment_readiness", "module": "deployment", "mode": "deterministic", "requires_job": False, "description": "Evaluate production eligibility gates (lineage, finalized champion, holdout threshold, explicit approval)."},
+            {"name": "analyze_model_drift", "module": "monitoring", "mode": "deterministic", "requires_job": False, "description": "Summarize real data/prediction drift and alerts for a specific deployment_id."},
             {"name": "llm_explain_and_advise", "module": "ai_copilot", "mode": llm_st["provider"] if llm_st["configured"] else "unconfigured", "requires_job": False, "description": f"Live AI advisor via {llm_st['provider']}:{llm_st['model']} (metadata & metrics only)." if llm_st["configured"] else "Configure API_KEY in .env to enable live LLM advice."},
         ],
     }
@@ -2466,9 +2655,48 @@ def get_mcp_traces(db: Session = Depends(get_db)):
 def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
     t0 = time.perf_counter()
     args = req.arguments
-    exec_mode = "deterministic_analysis"
+    exec_mode = "deterministic_service"
+    # Attempt real local MCP Streamable HTTP transport first when server is reachable
+    if req.tool_name not in ("resolve_training_goal", "llm_explain_and_advise", "check_deployment_readiness", "analyze_model_drift"):
+        from .services.mcp_client import invoke_mcp_tool_remote
+        ok_mcp, remote_data, _ = invoke_mcp_tool_remote(req.tool_name, args)
+        if ok_mcp and remote_data is not None:
+            lat = max(1, round((time.perf_counter() - t0) * 1000))
+            exec_id = f"mcp_{uuid.uuid4().hex[:8]}"
+            summary = f"MCP transport invoked {req.tool_name} ({lat} ms)"
+            db.add(McpExecutionLog(id=exec_id, tool_name=req.tool_name, module="mcp_transport", execution_mode="mcp_transport", status="completed", latency_ms=lat, arguments_json=json.dumps(args), summary=summary))
+            db.commit()
+            return {"summary": summary, "execution_id": exec_id, "execution_mode": "mcp_transport", "tool_name": req.tool_name, "latency_ms": lat, "result": remote_data}
     try:
-        if req.tool_name == "resolve_training_goal":
+        if req.tool_name == "check_deployment_readiness":
+            model_id = args.get("registered_model_id") or args.get("model_id")
+            if not model_id:
+                raise HTTPException(status_code=400, detail="registered_model_id is required.")
+            rec = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == model_id).first()
+            if not rec:
+                raise HTTPException(status_code=404, detail="Registered model not found.")
+            elig = _check_production_eligibility(db, rec, require_approved=True)
+            result = elig
+            module = "deployment"
+            summary = f"{rec.name} {rec.version} production eligible={elig['eligible']}"
+        elif req.tool_name == "analyze_model_drift":
+            dep_id = args.get("deployment_id")
+            if not dep_id:
+                raise HTTPException(status_code=400, detail="deployment_id is required.")
+            mon = get_monitoring(deployment_id=dep_id, db=db)
+            drifted = [f["feature"] for f in mon["drift"].get("features", []) if f.get("status") == "Drift Detected"]
+            result = {
+                "deployment_id": dep_id,
+                "reference_scope": mon["mlflow"].get("reference_scope", ""),
+                "drift_status": mon["drift"].get("status"),
+                "drifted_features": drifted,
+                "max_psi": mon["metrics"].get("max_psi"),
+                "open_alerts": sum(1 for a in mon["alerts"] if a.get("status") == "Open"),
+                "retraining_recommended": bool(drifted),
+            }
+            module = "monitoring"
+            summary = f"Deployment {dep_id}: drift={result['drift_status']}, drifted={len(drifted)}, open_alerts={result['open_alerts']}"
+        elif req.tool_name == "resolve_training_goal":
             columns = args.get("selected_columns") or []
             goal = str(args.get("goal", "")).strip()
             if not goal or not columns:
