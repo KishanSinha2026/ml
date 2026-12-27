@@ -3714,12 +3714,26 @@ def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
     else:
         t_series = df[inferred_target]
         t_is_num = bool(pd.api.types.is_numeric_dtype(t_series))
+        t_is_int = bool(pd.api.types.is_integer_dtype(t_series))
         t_uniq = int(t_series.nunique(dropna=True))
-        if wants_classif or (not t_is_num or t_uniq <= 2):
+        t_lower = str(inferred_target or "").lower()
+        looks_like_code = any(
+            t_lower.endswith(suf)
+            for suf in ("_code", "_class", "_category", "_cat", "_type", "_flag", "_label", "_status", "_tier", "_grade", "_group")
+        )
+        is_low_card_discrete = t_is_int and t_uniq <= 20 and (t_uniq / max(1, n_rows)) < 0.05
+        is_code_class = t_is_num and looks_like_code and t_uniq <= 50
+        wants_forecast = bool(re.search(r"\b(forecast|forecasting|arima|sarima|prophet|time[\s_-]*series)\b", req.question.lower()))
+        if wants_classif or (not t_is_num or t_uniq <= 2 or is_code_class or is_low_card_discrete):
             problem_type = "classification"
             paradigm = "supervised"
             algos = ["logistic_regression", "random_forest", "gradient_boosting"]
-            reason = f"Target '{inferred_target}' is categorical/binary ({t_uniq} unique values) across {n_rows:,} rows."
+            if is_code_class:
+                reason = f"Target '{inferred_target}' is a discrete code/category ({t_uniq} unique values across {n_rows:,} rows) → classification, not continuous regression."
+            elif is_low_card_discrete:
+                reason = f"Target '{inferred_target}' has {t_uniq} discrete integer classes across {n_rows:,} rows → classification."
+            else:
+                reason = f"Target '{inferred_target}' is categorical/binary ({t_uniq} unique values) across {n_rows:,} rows."
         else:
             problem_type = "regression"
             paradigm = "supervised"
@@ -3729,10 +3743,17 @@ def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
                 algos = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"]
             else:
                 algos = ["linear_regression", "ridge", "lasso", "decision_tree"]
-            reason = f"Target '{inferred_target}' is continuous numeric ({t_uniq:,} unique values) across {n_rows:,} rows."
+            if wants_forecast:
+                reason = (
+                    f"Dedicated forecasting (ARIMA/SARIMA/Prophet) is not yet available in this runtime. "
+                    f"For continuous target '{inferred_target}' ({t_uniq:,} unique values), use supervised regression with `validation_strategy='timeseries_split'` and an explicit chronological time column."
+                )
+            else:
+                reason = f"Target '{inferred_target}' is continuous numeric ({t_uniq:,} unique values) across {n_rows:,} rows."
 
-    batch_enabled = bool(paradigm == "supervised" and n_rows >= 5000)
-    batch_size = 10000 if n_rows >= 50000 else (2000 if n_rows >= 5000 else 5000)
+    # Never enable batch mode for non-incremental algorithms (only sgd_regressor supports partial_fit)
+    batch_enabled = False
+    batch_size = 0
     cv_folds = 3 if n_rows >= 50000 else 4
     optuna_enabled = bool(problem_type == "regression" and n_rows < 50000)
     optuna_trials = 6 if n_rows >= 5000 else 8

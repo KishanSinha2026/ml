@@ -111,3 +111,57 @@ def test_no_sensitive_runtime_files_tracked_in_git():
         if line in forbidden or line.endswith(".db") or line.endswith(".pkl") or line.startswith("mlruns/") or "serving_logs/" in line
     ]
     assert bad == [], f"Sensitive/runtime files tracked in git: {bad}"
+
+
+def test_provai_chat_classifies_code_targets_and_disables_unsupported_batch():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.app.core.database import Base, get_db
+    import backend.app.main as main_mod
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        eng = create_engine(f"sqlite:///{Path(td) / 'chat.db'}", connect_args={"check_same_thread": False})
+        SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+        Base.metadata.create_all(bind=eng)
+
+        def override_db():
+            db = SessionLocal()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        main_mod.app.dependency_overrides[get_db] = override_db
+        client = TestClient(main_mod.app)
+        n = 6000
+        fake_df = pd.DataFrame({
+            "year": [2007 + (i % 19) for i in range(n)],
+            "inst_sector_code": [100 + (i % 19) for i in range(n)],
+            "amount": [float(i) * 1.3 for i in range(n)],
+        })
+        try:
+            with patch("backend.app.main._load_df_from_connection", return_value=fake_df), \
+                 patch("backend.app.main.get_llm_status", return_value={"configured": False, "provider": "none", "model": "", "base_url": ""}):
+                r_code = client.post("/api/v1/provai/chat", json={
+                    "connection_id": "c1", "table_name": "annual_balance_sheets",
+                    "target_column": "inst_sector_code", "question": "Predict inst_sector_code",
+                })
+                assert r_code.status_code == 200
+                sug = r_code.json()["suggestion"]
+                assert sug["problem_type"] == "classification"
+                assert sug["batch_enabled"] is False
+                assert sug["batch_size"] == 0
+
+                r_fc = client.post("/api/v1/provai/chat", json={
+                    "connection_id": "c1", "table_name": "annual_balance_sheets",
+                    "target_column": "amount", "question": "Forecast amount next year",
+                })
+                assert r_fc.status_code == 200
+                sug_fc = r_fc.json()["suggestion"]
+                assert "timeseries_split" in sug_fc["reason"]
+                assert "not yet available" in sug_fc["reason"]
+                assert sug_fc["batch_enabled"] is False
+        finally:
+            main_mod.app.dependency_overrides.clear()
+            eng.dispose()
