@@ -50,6 +50,31 @@ export function getSupportedAlgorithmsForCategory(
 
 export type DataIntelligenceTab = 'eda' | 'correlation' | 'preprocessing' | 'feature-engineering';
 export type ModelInspectTab = 'performance' | 'health' | 'explainability' | 'diagnostics' | 'improvement' | 'run-details';
+export type ConfigSource = 'mcp' | 'manual' | 'default';
+
+export interface ConfigFieldMeta<T = unknown> {
+  value: T;
+  source: ConfigSource;
+  reason: string;
+  contextFingerprint: string;
+}
+
+export interface McpCacheEntry {
+  result: Record<string, unknown>;
+  mode: string;
+  latencyMs: number;
+  summary: string;
+  tool: string;
+  fingerprint: string;
+  cachedAt: number;
+}
+
+export const DISTANCE_OR_LINEAR_ALGORITHMS = new Set([
+  'linear_regression', 'ridge', 'lasso', 'elastic_net', 'sgd_regressor',
+  'logistic_regression', 'knn', 'svm',
+  'kmeans', 'minibatch_kmeans', 'gmm', 'dbscan', 'agglomerative',
+  'one_class_svm', 'lof', 'ridge_lag',
+]);
 
 export interface AutoMLStore {
   backendConnected: boolean;
@@ -144,6 +169,35 @@ export interface AutoMLStore {
     message: string;
     autoExcluded: string[];
     warnings: string[];
+  } | null;
+  mcpStepAppliedKeys: Partial<Record<number, string>>;
+  mcpStepStatuses: Partial<Record<number, {
+    key: string;
+    tool: string;
+    mode: string;
+    latencyMs: number;
+    summary: string;
+    reasons: string[];
+    warnings: string[];
+  }>>;
+  mcpRecommendedCandidate: {
+    jobId: string;
+    runId: string;
+    name: string;
+    metric: string;
+    value: number;
+    reason?: string;
+  } | null;
+  mcpAutoMode: boolean;
+  configProvenance: Record<string, ConfigFieldMeta>;
+  mcpRecommendationCache: Record<string, McpCacheEntry>;
+  mcpGovernanceStatus: {
+    modelId: string;
+    modelName: string;
+    version: string;
+    eligible: boolean;
+    reasons: string[];
+    checks?: Record<string, boolean>;
   } | null;
   classificationRun?: { id: string; models: ClassificationCandidate[] };
   categoryRunResult?: { category: string; data: unknown } | null;
@@ -288,6 +342,21 @@ export interface AutoMLStore {
   setImbalanceMethod: (m: ImbalanceMethod) => void;
   setFeatureSettings: (patch: Partial<Pick<AutoMLStore, 'featureSelectionMethod' | 'featureSelectionPreset' | 'pcaEnabled' | 'pcaComponents' | 'selectionK' | 'selectionThreshold'>>) => void;
   applyMcpPreprocessingConfig: (result: Record<string, unknown>, contextKey?: string, mode?: string) => void;
+  setMcpAutoMode: (enabled: boolean) => void;
+  recordConfigProvenance: (field: string, value: unknown, source: ConfigSource, reason?: string, fingerprint?: string) => void;
+  cacheMcpResult: (cacheKey: string, entry: McpCacheEntry) => void;
+  clearManualProvenance: (fields?: string[]) => void;
+  applyMcpConfiguration: (
+    step: WorkflowStageId,
+    mlCategory: MLCategory,
+    result: Record<string, unknown>,
+    contextKey: string,
+    mode?: string,
+    latencyMs?: number,
+    summary?: string,
+    tool?: string,
+    options?: { force?: boolean },
+  ) => void;
   toggleEngineeredFeature: (id: string) => void;
   addEngineeredFeature: (feat: EngineeredFeature) => void;
 
@@ -335,6 +404,8 @@ const resetEvaluationContext = () => ({
   activeJobStatus: 'idle' as const,
   lastTrainError: null,
   workflowStatus: 'Draft' as const,
+  mcpRecommendedCandidate: null,
+  mcpGovernanceStatus: null,
 });
 
 const resetDatasetContext = () => ({
@@ -350,6 +421,10 @@ const resetDatasetContext = () => ({
   fittedFeatures: undefined,
   mcpPrepAppliedKey: null,
   mcpPrepStatus: null,
+  mcpStepAppliedKeys: {},
+  mcpStepStatuses: {},
+  mcpRecommendationCache: {},
+  configProvenance: {},
   ...resetEvaluationContext(),
 });
 
@@ -385,6 +460,22 @@ export function buildDatasetConfig(
   };
 }
 
+export function buildConfigFingerprint(
+  s: Pick<AutoMLStore, 'uploadedSnapshot' | 'selectedConnectionId' | 'selectedSchema' | 'selectedTable' | 'mlCategory' | 'targetColumn' | 'selectedDatasetColumns' | 'excludedColumns' | 'globalPrep' | 'featureEng' | 'selectedAlgorithms' | 'rowFilterSql' | 'customSqlMode' | 'samplingStrategy'>,
+): string {
+  const snap = getActiveSnapshotId(s) || '';
+  return JSON.stringify({
+    snap,
+    cat: s.mlCategory,
+    target: s.targetColumn,
+    cols: [...s.selectedDatasetColumns].sort(),
+    excl: [...s.excludedColumns].sort(),
+    gp: s.globalPrep,
+    fe: s.featureEng,
+    algos: [...s.selectedAlgorithms].sort(),
+  });
+}
+
 function getActiveSnapshotId(s: Pick<AutoMLStore, 'uploadedSnapshot' | 'selectedConnectionId' | 'selectedSchema' | 'selectedTable' | 'rowFilterSql' | 'customSqlMode' | 'samplingStrategy'>): string | undefined {
   const snap = s.uploadedSnapshot;
   if (
@@ -404,6 +495,7 @@ function getActiveSnapshotId(s: Pick<AutoMLStore, 'uploadedSnapshot' | 'selected
 let pollTimer: number | null = null;
 let activePollGeneration = 0;
 let onlineReconnectHandler: (() => void) | null = null;
+let _isApplyingMcp = false;
 
 function stopJobPolling() {
   activePollGeneration += 1;
@@ -526,6 +618,13 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   imbalanceMethod: 'none',
   mcpPrepAppliedKey: null,
   mcpPrepStatus: null,
+  mcpStepAppliedKeys: {},
+  mcpStepStatuses: {},
+  mcpAutoMode: true,
+  configProvenance: {},
+  mcpRecommendationCache: {},
+  mcpRecommendedCandidate: null,
+  mcpGovernanceStatus: null,
   featureSelectionMethod: 'manual',
   featureSelectionPreset: 'balanced',
   pcaEnabled: false,
@@ -1020,25 +1119,27 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       }
 
       const supported = getSupportedAlgorithmsForCategory(s.mlCategory, s.backendCapabilities, health);
-      let validAlgos: string[] = supported.length
-        ? s.selectedAlgorithms.filter((a) => supported.includes(a))
-        : [...s.selectedAlgorithms];
-      if (supported.length && !validAlgos.length) {
-        const defaults = DEFAULT_ALGORITHMS_BY_CATEGORY[s.mlCategory] || [];
-        validAlgos = defaults.filter((a) => supported.includes(a));
-        if (!validAlgos.length) validAlgos = supported.slice(0, 3);
-        if (!validAlgos.length) {
-          set({
-            isTraining: false,
-            activeJobStatus: 'failed',
-            lastTrainError: `Unsupported or empty algorithm selection. Available: ${supported.join(', ')}`,
-          });
-          return;
-        }
-        set({ selectedAlgorithms: validAlgos as AlgorithmId[] });
+      const unsupportedSelected = supported.length
+        ? s.selectedAlgorithms.filter((a) => !supported.includes(a))
+        : [];
+      if (unsupportedSelected.length > 0) {
+        throw new Error(
+          `Unsupported algorithm(s) for '${s.mlCategory}': ${unsupportedSelected.join(', ')}. Supported: ${supported.join(', ')}.`
+        );
+      }
+      const validAlgos: string[] = [...s.selectedAlgorithms];
+      if (!validAlgos.length) {
+        throw new Error(
+          `No algorithms selected for '${s.mlCategory}'.${supported.length ? ` Choose from: ${supported.join(', ')}.` : ''}`
+        );
       }
 
       const optMetric = getSupportedMetricOrDefault(s.mlCategory, s.optimizationMetric, Boolean(s.targetColumn));
+
+      // Forward existing category-specific settings when configured in algoParams (no hardcoded literals)
+      const firstAlgoId = validAlgos[0] || '';
+      const ap = (firstAlgoId && s.algoParams[firstAlgoId]) || {};
+      const numOrUndef = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 
       // Single unified async training lifecycle across all 6 ML categories!
       const startRes = await api.startTraining({
@@ -1059,6 +1160,12 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         item_column: s.mlCategory === 'recommendation' ? s.itemColumn : '',
         rating_column: s.mlCategory === 'recommendation' ? (s.targetColumn || undefined) : undefined,
         time_column: s.timeColumn || '',
+        n_clusters: numOrUndef(ap.n_clusters ?? ap.n_components),
+        contamination: numOrUndef(ap.contamination ?? ap.nu),
+        n_lags: numOrUndef(ap.n_lags ?? ap.lags),
+        horizon: numOrUndef(ap.horizon),
+        top_k: numOrUndef(ap.top_k ?? ap.k),
+        n_factors: numOrUndef(ap.n_factors ?? ap.factors),
         test_size: s.testPct / 100,
         val_size: s.valPct / 100,
         shuffle_split: s.shuffleSplit,
@@ -1482,20 +1589,39 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       const inferred = inferSchemaFromRows(s.datasetRows);
       const kindMap = new Map(inferred.map((c) => [c.name, c.kind]));
       const nextPrep = { ...s.prepConfigs };
+      const isColManual = (col: string, field: string) => s.configProvenance[`prepConfigs.${col}.${field}`]?.source === 'manual';
       Object.keys(nextPrep).forEach((col) => {
         const cur = nextPrep[col];
         const isNum = kindMap.has(col)
           ? kindMap.get(col) === 'numeric'
           : cur.issue.toLowerCase().includes('numeric') || cur.scaling !== 'none';
+        // Protect individual manual column overrides from global configuration changes!
         nextPrep[col] = {
           ...cur,
-          imputation: isNum ? nextGlobal.numericImputation : nextGlobal.categoricalImputation,
-          encoding: isNum ? 'none' : nextGlobal.categoricalEncoding,
-          scaling: isNum ? nextGlobal.scaling : 'none',
-          outlierTreatment: isNum ? nextGlobal.outlierHandling : 'keep',
+          imputation: isColManual(col, 'imputation') ? cur.imputation : (isNum ? nextGlobal.numericImputation : nextGlobal.categoricalImputation),
+          encoding: isColManual(col, 'encoding') ? cur.encoding : (isNum ? 'none' : nextGlobal.categoricalEncoding),
+          scaling: isColManual(col, 'scaling') ? cur.scaling : (isNum ? nextGlobal.scaling : 'none'),
+          outlierTreatment: isColManual(col, 'outlierTreatment') ? cur.outlierTreatment : (isNum ? nextGlobal.outlierHandling : 'keep'),
         };
       });
-      return { globalPrep: nextGlobal, prepConfigs: nextPrep, fittedFeatures: undefined };
+      return {
+        globalPrep: nextGlobal,
+        prepConfigs: nextPrep,
+        fittedFeatures: undefined,
+        ...(!_isApplyingMcp
+          ? {
+              configProvenance: {
+                ...s.configProvenance,
+                ...Object.fromEntries(
+                  Object.keys(patch).map((k) => [
+                    `globalPrep.${k}`,
+                    { value: nextGlobal[k as keyof GlobalPreprocessingSettings], source: 'manual' as ConfigSource, reason: 'User override', contextFingerprint: buildConfigFingerprint(s) },
+                  ]),
+                ),
+              },
+            }
+          : {}),
+      };
     }),
   setFeatureEng: (patch) =>
     set((s) => {
@@ -1513,14 +1639,48 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           const isNum = kindMap.has(col)
             ? kindMap.get(col) === 'numeric'
             : cur.issue.toLowerCase().includes('numeric') || cur.scaling !== 'none';
-          if (isNum) nextPrep[col] = { ...cur, transform: tx };
+          if (isNum && s.configProvenance[`prepConfigs.${col}.transform`]?.source !== 'manual') {
+            nextPrep[col] = { ...cur, transform: tx };
+          }
         });
       }
-      return { featureEng: nextFe, prepConfigs: nextPrep, fittedFeatures: undefined };
+      return {
+        featureEng: nextFe,
+        prepConfigs: nextPrep,
+        fittedFeatures: undefined,
+        ...(!_isApplyingMcp
+          ? {
+              configProvenance: {
+                ...s.configProvenance,
+                ...Object.fromEntries(
+                  Object.keys(patch).map((k) => [
+                    `featureEng.${k}`,
+                    { value: nextFe[k as keyof FeatureEngineeringSettings], source: 'manual' as ConfigSource, reason: 'User override', contextFingerprint: buildConfigFingerprint(s) },
+                  ]),
+                ),
+              },
+            }
+          : {}),
+      };
     }),
   setCorrSettings: (patch) => set(patch),
   updateColumnPrep: (col, patch) =>
-    set((s) => ({ prepConfigs: { ...s.prepConfigs, [col]: { ...s.prepConfigs[col], ...patch } } })),
+    set((s) => ({
+      prepConfigs: { ...s.prepConfigs, [col]: { ...s.prepConfigs[col], ...patch } },
+      ...(!_isApplyingMcp
+        ? {
+            configProvenance: {
+              ...s.configProvenance,
+              ...Object.fromEntries(
+                Object.keys(patch).map((k) => [
+                  `prepConfigs.${col}.${k}`,
+                  { value: patch[k as keyof ColumnPrepConfig], source: 'manual' as ConfigSource, reason: 'User column override', contextFingerprint: buildConfigFingerprint(s) },
+                ]),
+              ),
+            },
+          }
+        : {}),
+    })),
   applyAllPrepRecommendations: () =>
     set((s) => {
       const idCols = Object.keys(s.columnRoles).filter((k) => {
@@ -1530,10 +1690,52 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       return { excludedColumns: Array.from(new Set([...s.excludedColumns, ...idCols])) };
     }),
   resetPrepConfigs: () => set({ prepConfigs: DEFAULT_PREP_CONFIGS }),
-  setRemoveDuplicates: (removeDuplicates) => set({ removeDuplicates }),
-  setImbalanceMethod: (imbalanceMethod) => set({ imbalanceMethod }),
-  setFeatureSettings: (patch) => set({ ...patch, fittedFeatures: undefined }),
+  setRemoveDuplicates: (removeDuplicates) =>
+    set((s) => ({
+      removeDuplicates,
+      ...(!_isApplyingMcp
+        ? {
+            configProvenance: {
+              ...s.configProvenance,
+              removeDuplicates: { value: removeDuplicates, source: 'manual' as ConfigSource, reason: 'User override', contextFingerprint: buildConfigFingerprint(s) },
+            },
+          }
+        : {}),
+    })),
+  setImbalanceMethod: (imbalanceMethod) =>
+    set((s) => ({
+      imbalanceMethod,
+      ...(!_isApplyingMcp
+        ? {
+            configProvenance: {
+              ...s.configProvenance,
+              imbalanceMethod: { value: imbalanceMethod, source: 'manual' as ConfigSource, reason: 'User override', contextFingerprint: buildConfigFingerprint(s) },
+            },
+          }
+        : {}),
+    })),
+  setFeatureSettings: (patch) =>
+    set((s) => ({
+      ...patch,
+      fittedFeatures: undefined,
+      ...(!_isApplyingMcp
+        ? {
+            configProvenance: {
+              ...s.configProvenance,
+              ...Object.fromEntries(
+                Object.keys(patch).map((k) => [
+                  k,
+                  { value: patch[k as keyof typeof patch], source: 'manual' as ConfigSource, reason: 'User override', contextFingerprint: buildConfigFingerprint(s) },
+                ]),
+              ),
+            },
+          }
+        : {}),
+    })),
   applyMcpPreprocessingConfig: (result, contextKey, mode = 'deterministic_service') => {
+    const prevFlag = _isApplyingMcp;
+    _isApplyingMcp = true;
+    try {
     const rawCfg = (
       result && typeof result === 'object' && 'preprocessing_config' in result && result.preprocessing_config && typeof result.preprocessing_config === 'object'
         ? result.preprocessing_config
@@ -1558,99 +1760,123 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
     const VALID_DOMAIN = new Set(['none', 'missing_count', 'row_stats', 'custom_ratio']);
     const VALID_SEL_METHOD = new Set(['manual', 'variance_threshold', 'select_k_best', 'mutual_info', 'rfe', 'lasso', 'tree_based', 'correlation_filter']);
 
+    const prov = get().configProvenance;
+    const isFieldManual = (field: string) => prov[field]?.source === 'manual';
+    const fp = buildConfigFingerprint(get());
+    const mcpMarks: Record<string, ConfigFieldMeta> = {};
+    let updatedCount = 0;
+
     const gpPatch: Partial<GlobalPreprocessingSettings> = {};
-    if (typeof gp.numericImputation === 'string' && VALID_NUM_IMP.has(gp.numericImputation)) {
+    if (!isFieldManual('globalPrep.numericImputation') && typeof gp.numericImputation === 'string' && VALID_NUM_IMP.has(gp.numericImputation)) {
       gpPatch.numericImputation = gp.numericImputation as GlobalPreprocessingSettings['numericImputation'];
+      mcpMarks['globalPrep.numericImputation'] = { value: gpPatch.numericImputation, source: 'mcp', reason: 'MCP preprocessing config', contextFingerprint: fp };
     }
-    if (typeof gp.categoricalImputation === 'string' && VALID_CAT_IMP.has(gp.categoricalImputation)) {
+    if (!isFieldManual('globalPrep.categoricalImputation') && typeof gp.categoricalImputation === 'string' && VALID_CAT_IMP.has(gp.categoricalImputation)) {
       gpPatch.categoricalImputation = gp.categoricalImputation as GlobalPreprocessingSettings['categoricalImputation'];
+      mcpMarks['globalPrep.categoricalImputation'] = { value: gpPatch.categoricalImputation, source: 'mcp', reason: 'MCP preprocessing config', contextFingerprint: fp };
     }
-    if (typeof gp.categoricalEncoding === 'string' && VALID_ENC.has(gp.categoricalEncoding)) {
+    if (!isFieldManual('globalPrep.categoricalEncoding') && typeof gp.categoricalEncoding === 'string' && VALID_ENC.has(gp.categoricalEncoding)) {
       gpPatch.categoricalEncoding = gp.categoricalEncoding as GlobalPreprocessingSettings['categoricalEncoding'];
+      mcpMarks['globalPrep.categoricalEncoding'] = { value: gpPatch.categoricalEncoding, source: 'mcp', reason: 'MCP preprocessing config', contextFingerprint: fp };
     }
-    if (typeof gp.scaling === 'string' && VALID_SCALE.has(gp.scaling)) {
+    if (!isFieldManual('globalPrep.scaling') && typeof gp.scaling === 'string' && VALID_SCALE.has(gp.scaling)) {
       gpPatch.scaling = gp.scaling as GlobalPreprocessingSettings['scaling'];
+      mcpMarks['globalPrep.scaling'] = { value: gpPatch.scaling, source: 'mcp', reason: 'Algorithm-aware MCP scaling', contextFingerprint: fp };
     }
-    if (typeof gp.outlierHandling === 'string' && VALID_OUT.has(gp.outlierHandling)) {
+    if (!isFieldManual('globalPrep.outlierHandling') && typeof gp.outlierHandling === 'string' && VALID_OUT.has(gp.outlierHandling)) {
       gpPatch.outlierHandling = gp.outlierHandling as GlobalPreprocessingSettings['outlierHandling'];
+      mcpMarks['globalPrep.outlierHandling'] = { value: gpPatch.outlierHandling, source: 'mcp', reason: 'Category-aware MCP outlier policy', contextFingerprint: fp };
     }
     if (Object.keys(gpPatch).length > 0) {
       get().setGlobalPrep(gpPatch);
+      updatedCount += Object.keys(gpPatch).length;
     }
 
     const fePatch: Partial<FeatureEngineeringSettings> = {};
-    if (typeof fe.numericalTransformsMethod === 'string' && VALID_TX.has(fe.numericalTransformsMethod)) {
+    if (!isFieldManual('featureEng.numericalTransformsMethod') && typeof fe.numericalTransformsMethod === 'string' && VALID_TX.has(fe.numericalTransformsMethod)) {
       fePatch.numericalTransformsMethod = fe.numericalTransformsMethod as FeatureEngineeringSettings['numericalTransformsMethod'];
       fePatch.numericalTransformsEnabled = Boolean(fe.numericalTransformsEnabled) && fePatch.numericalTransformsMethod !== 'none';
+      mcpMarks['featureEng.numericalTransformsMethod'] = { value: fePatch.numericalTransformsMethod, source: 'mcp', reason: 'MCP feature engineering', contextFingerprint: fp };
     }
-    if (typeof fe.featureInteractionsMethod === 'string' && VALID_INTER.has(fe.featureInteractionsMethod)) {
+    if (!isFieldManual('featureEng.featureInteractionsMethod') && typeof fe.featureInteractionsMethod === 'string' && VALID_INTER.has(fe.featureInteractionsMethod)) {
       fePatch.featureInteractionsMethod = fe.featureInteractionsMethod as FeatureEngineeringSettings['featureInteractionsMethod'];
       fePatch.featureInteractionsEnabled = Boolean(fe.featureInteractionsEnabled) && fePatch.featureInteractionsMethod !== 'none';
+      mcpMarks['featureEng.featureInteractionsMethod'] = { value: fePatch.featureInteractionsMethod, source: 'mcp', reason: 'MCP feature engineering', contextFingerprint: fp };
     }
-    if (typeof fe.dateExtractionMethod === 'string' && VALID_DATE.has(fe.dateExtractionMethod)) {
+    if (!isFieldManual('featureEng.dateExtractionMethod') && typeof fe.dateExtractionMethod === 'string' && VALID_DATE.has(fe.dateExtractionMethod)) {
       fePatch.dateExtractionMethod = fe.dateExtractionMethod as FeatureEngineeringSettings['dateExtractionMethod'];
       fePatch.dateExtractionEnabled = Boolean(fe.dateExtractionEnabled) && fePatch.dateExtractionMethod !== 'none';
+      mcpMarks['featureEng.dateExtractionMethod'] = { value: fePatch.dateExtractionMethod, source: 'mcp', reason: 'MCP feature engineering', contextFingerprint: fp };
     }
-    if (typeof fe.featureSelectionMethod === 'string' && VALID_FE_SEL.has(fe.featureSelectionMethod)) {
+    if (!isFieldManual('featureEng.featureSelectionMethod') && typeof fe.featureSelectionMethod === 'string' && VALID_FE_SEL.has(fe.featureSelectionMethod)) {
       fePatch.featureSelectionMethod = fe.featureSelectionMethod as FeatureEngineeringSettings['featureSelectionMethod'];
       fePatch.featureSelectionEnabled = Boolean(fe.featureSelectionEnabled) && fePatch.featureSelectionMethod !== 'none';
+      mcpMarks['featureEng.featureSelectionMethod'] = { value: fePatch.featureSelectionMethod, source: 'mcp', reason: 'MCP feature selection', contextFingerprint: fp };
     }
-    if (typeof fe.domainDerivedMethod === 'string' && VALID_DOMAIN.has(fe.domainDerivedMethod)) {
+    if (!isFieldManual('featureEng.domainDerivedMethod') && typeof fe.domainDerivedMethod === 'string' && VALID_DOMAIN.has(fe.domainDerivedMethod)) {
       fePatch.domainDerivedMethod = fe.domainDerivedMethod as FeatureEngineeringSettings['domainDerivedMethod'];
       fePatch.domainDerivedEnabled = Boolean(fe.domainDerivedEnabled) && fePatch.domainDerivedMethod !== 'none';
+      mcpMarks['featureEng.domainDerivedMethod'] = { value: fePatch.domainDerivedMethod, source: 'mcp', reason: 'MCP feature engineering', contextFingerprint: fp };
     }
     if (Object.keys(fePatch).length > 0) {
       get().setFeatureEng(fePatch);
+      updatedCount += Object.keys(fePatch).length;
     }
 
     const fsPatch: Partial<Pick<AutoMLStore, 'featureSelectionMethod' | 'pcaEnabled' | 'pcaComponents' | 'selectionK' | 'selectionThreshold'>> = {};
-    if (typeof fs.method === 'string' && VALID_SEL_METHOD.has(fs.method)) {
+    if (!isFieldManual('featureSelectionMethod') && typeof fs.method === 'string' && VALID_SEL_METHOD.has(fs.method)) {
       fsPatch.featureSelectionMethod = fs.method;
+      mcpMarks['featureSelectionMethod'] = { value: fs.method, source: 'mcp', reason: 'MCP feature selection', contextFingerprint: fp };
     }
-    if (typeof fs.selection_k === 'number' && Number.isFinite(fs.selection_k) && fs.selection_k >= 1) {
+    if (!isFieldManual('selectionK') && typeof fs.selection_k === 'number' && Number.isFinite(fs.selection_k) && fs.selection_k >= 1) {
       fsPatch.selectionK = Math.floor(fs.selection_k);
-    } else if (fs.selection_k === null) {
+    } else if (!isFieldManual('selectionK') && fs.selection_k === null) {
       fsPatch.selectionK = undefined;
     }
-    if (typeof fs.selection_threshold === 'number' && Number.isFinite(fs.selection_threshold)) {
+    if (!isFieldManual('selectionThreshold') && typeof fs.selection_threshold === 'number' && Number.isFinite(fs.selection_threshold)) {
       fsPatch.selectionThreshold = Math.max(0, fs.selection_threshold);
     }
-    if (typeof pca.enabled === 'boolean') {
+    if (!isFieldManual('pcaEnabled') && typeof pca.enabled === 'boolean') {
       fsPatch.pcaEnabled = pca.enabled;
+      mcpMarks['pcaEnabled'] = { value: pca.enabled, source: 'mcp', reason: 'MCP dimensionality reduction', contextFingerprint: fp };
     }
-    if (typeof pca.components === 'number' && Number.isFinite(pca.components)) {
+    if (!isFieldManual('pcaComponents') && typeof pca.components === 'number' && Number.isFinite(pca.components)) {
       fsPatch.pcaComponents = Math.min(5, Math.max(2, Math.round(pca.components)));
     }
     if (Object.keys(fsPatch).length > 0) {
       get().setFeatureSettings(fsPatch);
+      updatedCount += Object.keys(fsPatch).length;
     }
 
-    if (typeof rawCfg.remove_duplicates === 'boolean') {
+    if (!isFieldManual('removeDuplicates') && typeof rawCfg.remove_duplicates === 'boolean') {
       get().setRemoveDuplicates(rawCfg.remove_duplicates);
+      mcpMarks['removeDuplicates'] = { value: rawCfg.remove_duplicates, source: 'mcp', reason: 'Measured duplicates', contextFingerprint: fp };
+      updatedCount += 1;
     }
 
-    // Apply validated per-column overrides without discarding column metadata
+    // Apply validated per-column overrides ONLY where not manually modified
     const curPreps = get().prepConfigs;
     Object.entries(colOverrides).forEach(([col, ov]) => {
       if (!ov || !curPreps[col]) return;
       const patch: Partial<ColumnPrepConfig> = {};
-      if (typeof ov.imputation === 'string' && ['none', 'mean', 'median', 'mode', 'constant', 'knn', 'ffill', 'bfill', 'drop_rows', 'drop_column', 'missing_indicator'].includes(ov.imputation)) {
+      if (!isFieldManual(`prepConfigs.${col}.imputation`) && typeof ov.imputation === 'string' && ['none', 'mean', 'median', 'mode', 'constant', 'knn', 'ffill', 'bfill', 'drop_rows', 'drop_column', 'missing_indicator'].includes(ov.imputation)) {
         patch.imputation = ov.imputation as ColumnPrepConfig['imputation'];
       }
-      if (typeof ov.outlierTreatment === 'string' && ['keep', 'trim', 'cap', 'winsorize', 'transform', 'mark'].includes(ov.outlierTreatment)) {
+      if (!isFieldManual(`prepConfigs.${col}.outlierTreatment`) && typeof ov.outlierTreatment === 'string' && ['keep', 'trim', 'cap', 'winsorize', 'transform', 'mark'].includes(ov.outlierTreatment)) {
         patch.outlierTreatment = ov.outlierTreatment as ColumnPrepConfig['outlierTreatment'];
       }
-      if (typeof ov.encoding === 'string' && ['none', 'onehot', 'ordinal', 'frequency', 'target_oof', 'binary'].includes(ov.encoding)) {
+      if (!isFieldManual(`prepConfigs.${col}.encoding`) && typeof ov.encoding === 'string' && ['none', 'onehot', 'ordinal', 'frequency', 'target_oof', 'binary'].includes(ov.encoding)) {
         patch.encoding = ov.encoding as ColumnPrepConfig['encoding'];
       }
-      if (typeof ov.scaling === 'string' && ['none', 'standard', 'minmax', 'robust', 'maxabs'].includes(ov.scaling)) {
+      if (!isFieldManual(`prepConfigs.${col}.scaling`) && typeof ov.scaling === 'string' && ['none', 'standard', 'minmax', 'robust', 'maxabs'].includes(ov.scaling)) {
         patch.scaling = ov.scaling as ColumnPrepConfig['scaling'];
       }
-      if (typeof ov.transform === 'string' && ['none', 'log1p', 'power', 'yeo_johnson', 'box_cox'].includes(ov.transform)) {
+      if (!isFieldManual(`prepConfigs.${col}.transform`) && typeof ov.transform === 'string' && ['none', 'log1p', 'power', 'yeo_johnson', 'box_cox'].includes(ov.transform)) {
         patch.transform = ov.transform as ColumnPrepConfig['transform'];
       }
       if (Object.keys(patch).length > 0) {
         get().updateColumnPrep(col, patch);
+        updatedCount += 1;
       }
     });
 
@@ -1677,29 +1903,409 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       });
     }
 
-    set({
+    set((prev) => ({
+      configProvenance: { ...prev.configProvenance, ...mcpMarks },
       mcpPrepAppliedKey: contextKey || 'applied',
       mcpPrepStatus: {
         key: contextKey || 'applied',
         mode,
-        message: 'MCP recommended configuration applied.',
+        message: updatedCount > 0 ? 'MCP recommended configuration applied.' : 'Manual overrides preserved; no fields overwritten.',
         autoExcluded: rawAutoExclude,
         warnings,
       },
       fittedFeatures: undefined,
-    });
+    }));
+    } finally {
+      _isApplyingMcp = prevFlag;
+    }
+  },
+  setMcpAutoMode: (mcpAutoMode) => set({ mcpAutoMode }),
+  recordConfigProvenance: (field, value, source, reason = '', fingerprint = '') =>
+    set((s) => ({
+      configProvenance: {
+        ...s.configProvenance,
+        [field]: { value, source, reason, contextFingerprint: fingerprint },
+      },
+    })),
+  cacheMcpResult: (cacheKey, entry) =>
+    set((s) => ({
+      mcpRecommendationCache: { ...s.mcpRecommendationCache, [cacheKey]: entry },
+    })),
+  clearManualProvenance: (fields) =>
+    set((s) => {
+      if (!fields || fields.length === 0) return { configProvenance: {} };
+      const next = { ...s.configProvenance };
+      for (const f of fields) delete next[f];
+      return { configProvenance: next };
+    }),
+  applyMcpConfiguration: (
+    step,
+    mlCategory,
+    result,
+    contextKey,
+    mode = 'deterministic_service',
+    latencyMs = 0,
+    summary = 'MCP configuration applied.',
+    tool = '',
+    options,
+  ) => {
+    const s = get();
+    const prevFlag = _isApplyingMcp;
+    _isApplyingMcp = true;
+    try {
+    const force = Boolean(options?.force);
+    const fp = buildConfigFingerprint(s);
+    const isManual = (field: string) => !force && s.configProvenance[field]?.source === 'manual';
+    if (!s.mcpAutoMode && !force) {
+      set((prev) => ({
+        mcpStepAppliedKeys: { ...prev.mcpStepAppliedKeys, [step]: contextKey },
+        mcpStepStatuses: {
+          ...prev.mcpStepStatuses,
+          [step]: { key: contextKey, tool, mode, latencyMs, summary: 'Manual mode active — MCP suggestions cached without overwriting fields.', reasons: [], warnings: [] },
+        },
+      }));
+      return;
+    }
+    const reasons: string[] = [];
+    const warnings: string[] = [];
+    const VALID_STRATEGIES = new Set<SplitStrategy>(['kfold', 'stratified_kfold', 'group_kfold', 'repeated_kfold', 'timeseries_split']);
+    const VALID_CATEGORIES = new Set<MLCategory>(['regression', 'classification', 'clustering', 'anomaly_detection', 'forecasting', 'recommendation']);
+    const markMcp = (field: string, value: unknown, reason: string) => {
+      set((prev) => ({
+        configProvenance: {
+          ...prev.configProvenance,
+          [field]: { value, source: 'mcp', reason, contextFingerprint: fp },
+        },
+      }));
+    };
+
+    const recordStatus = () => {
+      set((prev) => ({
+        mcpStepAppliedKeys: { ...prev.mcpStepAppliedKeys, [step]: contextKey },
+        mcpStepStatuses: {
+          ...prev.mcpStepStatuses,
+          [step]: {
+            key: contextKey,
+            tool,
+            mode,
+            latencyMs,
+            summary,
+            reasons,
+            warnings,
+          },
+        },
+      }));
+    };
+
+    if (step === 1) {
+      const recCat = typeof result.ml_category === 'string' && VALID_CATEGORIES.has(result.ml_category as MLCategory)
+        ? (result.ml_category as MLCategory)
+        : undefined;
+      if (recCat && !s.categoryLockedFromGeneric && !isManual('mlCategory') && recCat !== s.mlCategory) {
+        get().setMLCategory(recCat);
+        markMcp('mlCategory', recCat, 'MCP problem-type detection');
+        reasons.push(`Selected ML category '${recCat.replace('_', ' ')}'.`);
+      } else if (recCat) {
+        reasons.push(isManual('mlCategory') ? `Preserved manual ML category '${s.mlCategory.replace('_', ' ')}'.` : `Confirmed ML category '${recCat.replace('_', ' ')}'.`);
+      }
+      if (Array.isArray(result.reasons)) {
+        reasons.push(...result.reasons.filter((x): x is string => typeof x === 'string').slice(0, 3));
+      }
+      recordStatus();
+      return;
+    }
+
+    if (step === 2) {
+      const constCols = Array.isArray(result.constant_columns)
+        ? result.constant_columns.filter((c): c is string => typeof c === 'string')
+        : [];
+      const rowCols = Object.keys(s.datasetRows[0] || {});
+      if (s.selectedDatasetColumns.length === 0 && rowCols.length > 0) {
+        const compatible = rowCols.filter((c) => !constCols.includes(c));
+        set({ selectedDatasetColumns: compatible });
+        reasons.push(`Selected ${compatible.length} compatible column(s).`);
+      }
+      if (typeof result.rows === 'number' && typeof result.columns === 'number') {
+        reasons.push(`${result.rows.toLocaleString()} rows × ${result.columns} cols · ${Number(result.missing_cells || 0)} missing cells.`);
+      }
+      if (constCols.length > 0) warnings.push(`Constant column(s): ${constCols.join(', ')}`);
+      recordStatus();
+      return;
+    }
+
+    if (step === 3) {
+      const strat = typeof result.recommended_strategy === 'string' && VALID_STRATEGIES.has(result.recommended_strategy as SplitStrategy)
+        ? (result.recommended_strategy as SplitStrategy)
+        : undefined;
+      const folds = typeof result.recommended_cv_folds === 'number' && Number.isFinite(result.recommended_cv_folds)
+        ? Math.max(2, Math.min(10, Math.round(result.recommended_cv_folds)))
+        : undefined;
+      const split = (result.recommended_split && typeof result.recommended_split === 'object' ? result.recommended_split : null) as Record<string, unknown> | null;
+      const patch: Parameters<AutoMLStore['setTrainingSettings']>[0] = {};
+      if (strat && !isManual('splitStrategy')) {
+        patch.splitStrategy = mlCategory === 'forecasting' ? 'timeseries_split' : strat;
+        markMcp('splitStrategy', patch.splitStrategy, String(result.reason || 'MCP validation strategy'));
+      }
+      if (folds && !isManual('cvFolds')) {
+        patch.cvFolds = folds;
+        markMcp('cvFolds', folds, 'MCP fold recommendation');
+      }
+      if (split && !isManual('splitRatios') && typeof split.train_pct === 'number' && typeof split.val_pct === 'number' && typeof split.test_pct === 'number') {
+        patch.trainPct = split.train_pct;
+        patch.valPct = split.val_pct;
+        patch.testPct = split.test_pct;
+        markMcp('splitRatios', split, 'MCP split ratios');
+      }
+      if (Object.keys(patch).length > 0) {
+        get().setTrainingSettings(patch);
+        reasons.push(`Applied ${patch.splitStrategy || s.splitStrategy} (${patch.cvFolds || s.cvFolds}-fold).`);
+      }
+      if (typeof result.reason === 'string') reasons.push(result.reason);
+      recordStatus();
+      return;
+    }
+
+    if (step === 4) {
+      // Auto-exclude ONLY confirmed leakage / identifier / constant columns — NEVER correlation alone!
+      const findings = Array.isArray(result.leakage_findings)
+        ? (result.leakage_findings as Array<Record<string, unknown>>)
+        : [];
+      const autoExcluded: string[] = [];
+      for (const f of findings) {
+        const feat = String(f.feature || '');
+        if (!feat || feat === s.targetColumn) continue;
+        const ftype = String(f.type || '').toLowerCase();
+        const sev = String(f.severity || '').toLowerCase();
+        const metric = Number(f.metric || 0);
+        const confirmed =
+          ftype.includes('identifier') ||
+          ftype.includes('id_column') ||
+          ftype.includes('constant') ||
+          ftype.includes('duplicate_target') ||
+          ftype.includes('direct_leakage') ||
+          ftype.includes('perfect') ||
+          (ftype.includes('leakage') && metric >= 0.98 && sev === 'high');
+        if (confirmed) {
+          get().setColumnRole(feat, 'Excluded');
+          autoExcluded.push(feat);
+        } else {
+          warnings.push(`Review '${feat}' (${String(f.type || 'association')}): ${String(f.message || 'domain check required')}`);
+        }
+      }
+      const corrPairs = Array.isArray(result.high_correlation_pairs) ? result.high_correlation_pairs : [];
+      if (corrPairs.length > 0) {
+        warnings.push(`${corrPairs.length} high-correlation pair(s) flagged for review (not auto-excluded).`);
+      }
+      if (autoExcluded.length > 0) {
+        reasons.push(`Auto-excluded confirmed leakage/invalid column(s): ${autoExcluded.join(', ')}.`);
+      } else {
+        reasons.push('No confirmed leakage or invalid columns auto-excluded.');
+      }
+      if (Array.isArray(result.recommended_algorithms) && result.recommended_algorithms.length > 0) {
+        reasons.push(`Recommended for ${mlCategory.replace('_', ' ')}: ${(result.recommended_algorithms as string[]).join(', ')}.`);
+      }
+      recordStatus();
+      return;
+    }
+
+    if (step === 5) {
+      get().applyMcpPreprocessingConfig(result, contextKey, mode);
+      const prepSt = get().mcpPrepStatus;
+      if (prepSt?.autoExcluded.length) {
+        reasons.push(`Auto-excluded confirmed invalid/leakage: ${prepSt.autoExcluded.join(', ')}.`);
+      } else {
+        reasons.push('Global preprocessing, transforms, feature selection & PCA configured.');
+      }
+      if (prepSt?.warnings.length) warnings.push(...prepSt.warnings);
+      recordStatus();
+      return;
+    }
+
+    if (step === 6) {
+      const p = (result.parameters && typeof result.parameters === 'object' ? result.parameters : {}) as Record<string, unknown>;
+      const supported = getSupportedAlgorithmsForCategory(mlCategory, s.backendCapabilities, s.backendHealth);
+      const rawAlgos = Array.isArray(p.algorithms) ? p.algorithms.filter((x): x is string => typeof x === 'string') : [];
+      const safeAlgos = rawAlgos.filter((id) => (supported.length ? supported.includes(id) : true));
+      const hasLabel = Boolean(s.targetColumn && !s.excludedColumns.includes(s.targetColumn));
+      const safeMetric = typeof p.optimization_metric === 'string'
+        ? getSupportedMetricOrDefault(mlCategory, p.optimization_metric as OptimizationMetricId, hasLabel)
+        : s.optimizationMetric;
+      const patch: Parameters<AutoMLStore['setTrainingSettings']>[0] = {};
+      if (!isManual('optimizationMetric')) {
+        patch.optimizationMetric = safeMetric;
+        markMcp('optimizationMetric', safeMetric, 'MCP category metric');
+      }
+      if (typeof p.split_strategy === 'string' && VALID_STRATEGIES.has(p.split_strategy as SplitStrategy) && !isManual('splitStrategy')) {
+        patch.splitStrategy = mlCategory === 'forecasting' ? 'timeseries_split' : (p.split_strategy as SplitStrategy);
+        markMcp('splitStrategy', patch.splitStrategy, 'MCP split strategy');
+      }
+      if (typeof p.cv_folds === 'number' && Number.isFinite(p.cv_folds) && !isManual('cvFolds')) {
+        patch.cvFolds = Math.max(2, Math.min(10, Math.round(p.cv_folds)));
+        markMcp('cvFolds', patch.cvFolds, 'Resource-aware CV folds');
+      }
+      if (!isManual('splitRatios') && typeof p.train_pct === 'number' && typeof p.val_pct === 'number' && typeof p.test_pct === 'number') {
+        patch.trainPct = p.train_pct;
+        patch.valPct = p.val_pct;
+        patch.testPct = p.test_pct;
+      }
+      if (typeof p.optuna_enabled === 'boolean' && !isManual('optunaEnabled')) {
+        patch.optunaEnabled = p.optuna_enabled && Boolean(s.backendHealth?.optuna_available ?? true);
+        markMcp('optunaEnabled', patch.optunaEnabled, 'Resource-aware Optuna toggle');
+      }
+      if (typeof p.optuna_trials === 'number' && Number.isFinite(p.optuna_trials) && !isManual('optunaTrials')) {
+        patch.optunaTrials = Math.max(2, Math.round(p.optuna_trials));
+      }
+      if (typeof p.timeout_sec === 'number' && Number.isFinite(p.timeout_sec) && !isManual('timeoutSec')) {
+        patch.timeoutSec = Math.max(30, Math.round(p.timeout_sec));
+      }
+      if (Object.keys(patch).length > 0) get().setTrainingSettings(patch);
+      if (
+        !isManual('regularization') &&
+        (typeof p.tree_max_depth === 'number' ||
+          typeof p.tree_min_samples_leaf === 'number' ||
+          typeof p.reg_l2_lambda === 'number' ||
+          typeof p.tree_subsample === 'number')
+      ) {
+        get().setRegularization({
+          regPreset: 'custom',
+          ...(typeof p.tree_max_depth === 'number' ? { treeMaxDepth: p.tree_max_depth } : {}),
+          ...(typeof p.tree_min_samples_leaf === 'number' ? { treeMinSamplesLeaf: p.tree_min_samples_leaf } : {}),
+          ...(typeof p.reg_l2_lambda === 'number' ? { regL2Lambda: p.reg_l2_lambda } : {}),
+          ...(typeof p.tree_subsample === 'number' ? { treeSubsample: p.tree_subsample } : {}),
+        });
+        markMcp('regularization', { depth: p.tree_max_depth, min_leaf: p.tree_min_samples_leaf, l2: p.reg_l2_lambda }, 'MCP regularization plan');
+      }
+      if (mlCategory === 'classification' && typeof p.imbalance_method === 'string' && !isManual('imbalanceMethod')) {
+        const VALID_IMB = new Set<ImbalanceMethod>(['none', 'class_weight', 'oversample', 'undersample', 'smote', 'threshold']);
+        if (VALID_IMB.has(p.imbalance_method as ImbalanceMethod)) {
+          get().setImbalanceMethod(p.imbalance_method as ImbalanceMethod);
+          markMcp('imbalanceMethod', p.imbalance_method, 'MCP class imbalance check');
+        }
+      }
+      // Dependency-aware scaling check for selected algorithms
+      if (!isManual('globalPrep.scaling') && safeAlgos.some((a) => DISTANCE_OR_LINEAR_ALGORITHMS.has(a)) && get().globalPrep.scaling === 'none') {
+        get().setGlobalPrep({ scaling: 'standard' });
+        markMcp('globalPrep.scaling', 'standard', 'Required for linear/distance/kernel candidates');
+        reasons.push('Enabled standard scaling for linear/distance/kernel algorithms.');
+      }
+      if (safeAlgos.length > 0 && !isManual('selectedAlgorithms')) {
+        set({ selectedAlgorithms: safeAlgos as AlgorithmId[], lastTrainError: null });
+        markMcp('selectedAlgorithms', safeAlgos, 'MCP category algorithms');
+        reasons.push(`Selected ${safeAlgos.length} algorithm(s): ${safeAlgos.join(', ')}.`);
+      } else if (isManual('selectedAlgorithms')) {
+        reasons.push(`Preserved manual algorithm selection (${s.selectedAlgorithms.join(', ')}).`);
+      }
+      if (Array.isArray(result.reasons)) {
+        reasons.push(...result.reasons.filter((x): x is string => typeof x === 'string').slice(0, 3));
+      }
+      recordStatus();
+      return;
+    }
+
+    if (step === 7) {
+      // Highlight recommended candidate ONLY — never finalize champion or consume holdout automatically!
+      const rec = (result.recommended_champion && typeof result.recommended_champion === 'object'
+        ? result.recommended_champion
+        : null) as Record<string, unknown> | null;
+      if (rec && typeof rec.name === 'string') {
+        const runId = String(rec.run_id || rec.model_run_id || '');
+        const metric = String(rec.metric || '');
+        const value = Number(rec.value);
+        set({
+          mcpRecommendedCandidate: {
+            jobId: s.activeJobId || '',
+            runId,
+            name: rec.name,
+            metric,
+            value: Number.isFinite(value) ? value : 0,
+            reason: typeof result.reason === 'string' ? result.reason : undefined,
+          },
+        });
+        if (mlCategory === 'regression') {
+          const match = s.leaderboardModels.find((m) => (runId && m.runId === runId) || m.name === rec.name);
+          if (match) get().setSelectedModelId(match.id);
+        }
+        reasons.push(`Highlighted best candidate: ${rec.name}${metric && Number.isFinite(value) ? ` (${metric}=${value.toFixed(4)})` : ''}.`);
+      }
+      if (typeof result.health === 'string') {
+        reasons.push(`Health: ${result.health}${result.explanation ? ` — ${String(result.explanation)}` : ''}`);
+      }
+      recordStatus();
+      return;
+    }
+
+    if (step === 8) {
+      // Populate eligibility status ONLY — never auto-approve or auto-deploy!
+      const eligible = Boolean(result.eligible);
+      const rs = Array.isArray(result.reasons) ? result.reasons.filter((x): x is string => typeof x === 'string') : [];
+      const modelId = String(result.registered_model_id || '');
+      const modelName = String(result.model_name || '');
+      const version = String(result.version || '');
+      set({
+        mcpGovernanceStatus: {
+          modelId,
+          modelName,
+          version,
+          eligible,
+          reasons: rs,
+          checks: result.checks && typeof result.checks === 'object' ? (result.checks as Record<string, boolean>) : undefined,
+        },
+      });
+      reasons.push(eligible ? 'Eligible for Production deployment.' : 'Not yet eligible for Production.');
+      if (!eligible && rs.length > 0) warnings.push(...rs);
+      recordStatus();
+      return;
+    }
+
+    // Step 9 — Review
+    if (typeof result.answer === 'string' && result.answer.trim()) {
+      reasons.push(result.answer.trim().slice(0, 320));
+    } else if (summary) {
+      reasons.push(summary);
+    }
+    recordStatus();
+    } finally {
+      _isApplyingMcp = prevFlag;
+    }
   },
   toggleEngineeredFeature: (id) =>
     set((s) => ({ engineeredFeatures: s.engineeredFeatures.map((f) => (f.id === id ? { ...f, enabled: !f.enabled } : f)), fittedFeatures: undefined })),
   addEngineeredFeature: (feat) => set((s) => ({ engineeredFeatures: [...s.engineeredFeatures, feat], fittedFeatures: undefined })),
 
-  setTrainingSettings: (patch) => set(patch),
-  toggleAlgorithm: (id) =>
+  setTrainingSettings: (patch) =>
     set((s) => ({
-      selectedAlgorithms: s.selectedAlgorithms.includes(id)
-        ? s.selectedAlgorithms.length > 1 ? s.selectedAlgorithms.filter((a) => a !== id) : s.selectedAlgorithms
-        : [...s.selectedAlgorithms, id],
+      ...patch,
+      ...(!_isApplyingMcp
+        ? {
+            configProvenance: {
+              ...s.configProvenance,
+              ...Object.fromEntries(
+                Object.keys(patch).map((k) => {
+                  const key = k === 'trainPct' || k === 'valPct' || k === 'testPct' ? 'splitRatios' : k;
+                  return [key, { value: patch[k as keyof typeof patch], source: 'manual' as ConfigSource, reason: 'User override', contextFingerprint: buildConfigFingerprint(s) }];
+                }),
+              ),
+            },
+          }
+        : {}),
     })),
+  toggleAlgorithm: (id) =>
+    set((s) => {
+      const nextAlgos = s.selectedAlgorithms.includes(id)
+        ? s.selectedAlgorithms.length > 1 ? s.selectedAlgorithms.filter((a) => a !== id) : s.selectedAlgorithms
+        : [...s.selectedAlgorithms, id];
+      return {
+        selectedAlgorithms: nextAlgos,
+        ...(!_isApplyingMcp
+          ? {
+              configProvenance: {
+                ...s.configProvenance,
+                selectedAlgorithms: { value: nextAlgos, source: 'manual' as ConfigSource, reason: 'User override', contextFingerprint: buildConfigFingerprint(s) },
+              },
+            }
+          : {}),
+      };
+    }),
   updateAlgoParam: (id, param, value) =>
     set((s) => ({ algoParams: { ...s.algoParams, [id]: { ...(s.algoParams[id] || {}), [param]: value } } })),
 

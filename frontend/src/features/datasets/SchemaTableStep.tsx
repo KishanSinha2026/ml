@@ -31,6 +31,8 @@ export function SchemaTableStep({ onContinue }: { onContinue: () => void }) {
     customSqlText,
     samplingStrategy,
     sampleSize,
+    targetColumn,
+    randomSeed,
     datasetName,
     datasetDescription,
     datasetVersion,
@@ -120,6 +122,8 @@ export function SchemaTableStep({ onContinue }: { onContinue: () => void }) {
         custom_sql: customSqlMode ? customSqlText : '',
         sampling_strategy: samplingStrategy,
         sample_size: sampleSize,
+        target_column: targetColumn || '',
+        random_seed: randomSeed,
       });
       useAutoMLStore.setState({
         datasetVersion: res.version,

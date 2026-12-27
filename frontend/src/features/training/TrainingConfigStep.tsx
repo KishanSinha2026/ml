@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { Lock, Play, Cpu, Sparkles, Check, Shield, Loader2 } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
 import {
@@ -257,20 +257,6 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
       setMcpAutoLoading(false);
     }
   };
-
-  // Automatically invoke MCP auto-select once per dataset/category when selection is empty or stale
-  const autoKeyRef = useRef<string>('');
-  useEffect(() => {
-    if (!backendConnected || !selectedTable || mlCategory === 'association_rules') return;
-    const key = `${selectedConnectionId}:${selectedTable}:${targetColumn}:${mlCategory}`;
-    const validForCat = supportedList.length
-      ? selectedAlgorithms.filter((id) => supportedList.includes(id))
-      : selectedAlgorithms.filter((id) => algorithms.some((a) => a.id === id));
-    if (validForCat.length === 0 && autoKeyRef.current !== key) {
-      autoKeyRef.current = key;
-      void handleMcpAutoConfigure();
-    }
-  }, [backendConnected, selectedConnectionId, selectedTable, targetColumn, mlCategory, supportedList.join(','), selectedAlgorithms.join(',')]);
 
   if (mlCategory === 'association_rules') {
     return (

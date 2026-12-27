@@ -136,14 +136,22 @@ def recommend_preprocessing_config_logic(
     *,
     ml_category: str = "regression",
     target_column: str = "",
+    selected_algorithms: list[str] | None = None,
+    protected_columns: list[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Derives validated, structured preprocessing & feature-engineering configuration values
-    strictly from measured profile statistics. Never auto-excludes columns based on
-    correlation alone; only confirmed leakage or invalid (constant) columns are auto-excluded.
+    Derives validated, structured, algorithm-aware preprocessing & feature-engineering
+    configuration strictly from measured profile statistics.
+    - Does NOT auto-cap anomalies for anomaly_detection.
+    - Does NOT apply generic transforms to forecasting timestamps or recommendation IDs.
+    - NEVER auto-excludes features based solely on statistical correlation or metric >= 0.98.
     """
+    protected = {c for c in (protected_columns or []) if c}
+    if target_column:
+        protected.add(target_column)
+
     col_profiles = list(profile_report.get("column_profiles") or [])
-    feat_profiles = [c for c in col_profiles if c.get("name") != target_column]
+    feat_profiles = [c for c in col_profiles if c.get("name") not in protected]
     num_profiles = [c for c in feat_profiles if c.get("kind") == "numeric"]
     cat_profiles = [c for c in feat_profiles if c.get("kind") == "categorical"]
     date_profiles = [
@@ -160,60 +168,67 @@ def recommend_preprocessing_config_logic(
     has_outliers = any(float(c.get("outlier_pct") or 0.0) >= 1.5 for c in num_profiles)
     high_card_cat = any(int(c.get("unique_count") or c.get("nunique") or 0) > 20 for c in cat_profiles)
 
+    # Algorithm-aware scaling: only recommend scaling when selected algorithms require it
+    scaling_algos = {
+        "linear_regression", "ridge", "lasso", "elastic_net", "sgd_regressor",
+        "logistic_regression", "knn", "svm", "kmeans", "minibatch_kmeans",
+        "gmm", "dbscan", "agglomerative", "one_class_svm", "lof", "ridge_lag",
+    }
+    algos_list = [str(a) for a in (selected_algorithms or [])]
+    requires_scaling = (not algos_list) or any(a in scaling_algos for a in algos_list)
+
     num_imp = "median" if (has_skewed_num or has_outliers or not num_missing) else "mean"
     cat_imp = "mode"
     cat_enc = "none" if not cat_profiles else ("frequency" if high_card_cat else "onehot")
-    scaling = "none" if not num_profiles else ("robust" if has_outliers else "standard")
-    outlier_handling = "cap" if has_outliers else "keep"
+    scaling = "none" if (not num_profiles or not requires_scaling) else ("robust" if has_outliers else "standard")
+    # Never auto-cap outliers when the task IS anomaly detection!
+    outlier_handling = "keep" if ml_category == "anomaly_detection" else ("cap" if has_outliers else "keep")
 
     high_corr_pairs = list(profile_report.get("high_correlation_pairs") or [])
-    constant_cols = [str(c) for c in (profile_report.get("constant_columns") or []) if c != target_column]
-    near_const_cols = [str(c) for c in (profile_report.get("near_constant_columns") or []) if c != target_column]
+    constant_cols = [str(c) for c in (profile_report.get("constant_columns") or []) if c not in protected]
+    near_const_cols = [str(c) for c in (profile_report.get("near_constant_columns") or []) if c not in protected]
 
     # Feature selection (exact backend SUPPORTED_SELECTION_METHODS identifiers)
-    if high_corr_pairs:
+    if ml_category in ("forecasting", "recommendation"):
+        fe_sel_enabled, fe_sel_method, sel_method = False, "none", "manual"
+    elif high_corr_pairs:
         fe_sel_enabled, fe_sel_method, sel_method = True, "correlation_filter", "correlation_filter"
     elif constant_cols or near_const_cols:
         fe_sel_enabled, fe_sel_method, sel_method = True, "variance", "variance_threshold"
     else:
         fe_sel_enabled, fe_sel_method, sel_method = False, "none", "manual"
 
-    # Numerical transform
-    num_tx_enabled = bool(has_strong_skew_pos)
+    # Never apply generic numeric transforms to recommendation IDs or forecasting timestamps
+    num_tx_enabled = bool(has_strong_skew_pos and ml_category not in ("recommendation",))
     num_tx_method = "log1p" if num_tx_enabled else "none"
 
-    # Date extraction
-    date_enabled = bool(date_profiles)
+    date_enabled = bool(date_profiles and ml_category not in ("forecasting", "recommendation"))
     date_method = "ymd" if date_enabled else "none"
 
     # PCA only for wide, correlated numeric datasets (keeps explainability by default)
     pca_enabled = bool(len(num_profiles) >= 10 and len(high_corr_pairs) >= 2 and ml_category not in ("forecasting", "recommendation"))
     pca_components = int(min(5, max(2, len(num_profiles) // 2))) if pca_enabled else 3
 
-    # Auto-exclude ONLY confirmed leakage or invalid (constant) columns — NEVER correlation alone!
+    # Auto-exclude ONLY genuinely confirmed invalid features (constant columns) or explicit identifier/duplicate_target leakage.
+    # NEVER auto-exclude based solely on statistical association ("perfect" correlation or metric >= 0.98)!
     auto_exclude: list[str] = list(dict.fromkeys(constant_cols))
     review_warnings: list[str] = []
     for finding in (profile_report.get("leakage_findings") or []):
         feat = str(finding.get("feature") or "")
-        if not feat or feat == target_column:
+        if not feat or feat in protected:
             continue
         ftype = str(finding.get("type") or "").lower()
-        sev = str(finding.get("severity") or "").lower()
-        metric = float(finding.get("metric") or 0.0)
         is_confirmed_invalid_or_leak = (
             "identifier" in ftype
             or "id_column" in ftype
             or "constant" in ftype
             or "duplicate_target" in ftype
-            or "direct_leakage" in ftype
-            or "perfect" in ftype
-            or ("leakage" in ftype and metric >= 0.98 and sev == "high")
         )
         if is_confirmed_invalid_or_leak:
             if feat not in auto_exclude:
                 auto_exclude.append(feat)
         else:
-            review_warnings.append(f"Review '{feat}' ({finding.get('type', 'association')}): {finding.get('message', 'requires domain review')}")
+            review_warnings.append(f"Review '{feat}' ({finding.get('type', 'association')}): {finding.get('message', 'statistical association alone does not prove leakage')}")
 
     if high_corr_pairs:
         review_warnings.append(
@@ -224,7 +239,7 @@ def recommend_preprocessing_config_logic(
     col_overrides: dict[str, dict[str, Any]] = {}
     for col in feat_profiles:
         cname = str(col.get("name") or "")
-        if not cname:
+        if not cname or cname in protected:
             continue
         is_num = col.get("kind") == "numeric"
         c_miss = int(col.get("missing_count") or 0)
@@ -235,10 +250,10 @@ def recommend_preprocessing_config_logic(
         if is_num:
             col_overrides[cname] = {
                 "imputation": ("median" if (abs(c_skew) >= 1.0 or c_out >= 1.5) else "mean") if c_miss > 0 else num_imp,
-                "outlierTreatment": "cap" if c_out >= 1.5 else "keep",
+                "outlierTreatment": "keep" if ml_category == "anomaly_detection" else ("cap" if c_out >= 1.5 else "keep"),
                 "scaling": scaling,
                 "encoding": "none",
-                "transform": "log1p" if (abs(c_skew) >= 1.5 and c_min >= 0.0) else "none",
+                "transform": "log1p" if (ml_category != "recommendation" and abs(c_skew) >= 1.5 and c_min >= 0.0) else "none",
             }
         elif col.get("kind") == "categorical":
             col_overrides[cname] = {
@@ -250,13 +265,15 @@ def recommend_preprocessing_config_logic(
             }
 
     reasons = [
-        f"Numeric imputation={num_imp}, categorical imputation={cat_imp}, encoding={cat_enc}, scaling={scaling}, outliers={outlier_handling}.",
+        f"Numeric imputation={num_imp}, categorical imputation={cat_imp}, encoding={cat_enc}, scaling={scaling} ({'needed by selected algorithms' if requires_scaling else 'optional for tree-only candidates'}), outliers={outlier_handling}.",
         f"Feature selection={sel_method}, numerical transform={num_tx_method}, date extraction={date_method}, PCA={'on (' + str(pca_components) + ')' if pca_enabled else 'off'}.",
     ]
+    if ml_category == "anomaly_detection":
+        reasons.append("Outlier capping disabled automatically to preserve true anomaly signals.")
     if auto_exclude:
-        reasons.append(f"Auto-excluded confirmed invalid/leakage column(s): {', '.join(auto_exclude)}.")
+        reasons.append(f"Auto-excluded confirmed invalid/identifier column(s): {', '.join(auto_exclude)}.")
     if review_warnings:
-        reasons.append(f"{len(review_warnings)} correlation/review warning(s) retained for manual review.")
+        reasons.append(f"{len(review_warnings)} statistical review warning(s) retained for manual review.")
 
     return {
         "global_prep": {
@@ -379,6 +396,28 @@ def auto_select_params_for_dataset(
         depth, min_leaf, l2, subsample = 4, 4, 5.0, 0.9
         optuna_enabled, optuna_trials, timeout_sec = True, 8, 120
 
+    # Real hardware/resource detection (never fabricated!)
+    import os as _os
+    cpu_count = _os.cpu_count()
+    avail_ram_gb: float | None = None
+    try:
+        import psutil as _ps
+        avail_ram_gb = round(float(_ps.virtual_memory().available) / (1024 ** 3), 2)
+    except Exception:
+        avail_ram_gb = None
+    if cpu_count is not None and cpu_count <= 2:
+        optuna_trials = min(optuna_trials, 4)
+        cv_folds = min(cv_folds, 3)
+    if avail_ram_gb is not None and avail_ram_gb < 1.5:
+        optuna_enabled = False
+        timeout_sec = min(timeout_sec, 120)
+
+    imbalance_method = "none"
+    if chosen_cat == "classification" and has_target and target_nunique >= 2:
+        vc = df[target_column].value_counts(dropna=True)
+        if len(vc) >= 2 and float(vc.min()) / max(1.0, float(vc.sum())) < 0.25:
+            imbalance_method = "class_weight"
+
     if chosen_cat == "classification":
         strategy = "timeseries_split" if is_ordered_time else "stratified_kfold"
         opt_metric = "f1_weighted"
@@ -415,13 +454,29 @@ def auto_select_params_for_dataset(
         else:
             algorithms = ["linear_regression", "ridge", "lasso", "decision_tree"]
 
+    # Dependency-aware scaling guidance based on selected algorithm families
+    needs_scaling_algos = {"linear_regression", "ridge", "lasso", "elastic_net", "sgd_regressor", "logistic_regression", "knn", "svm", "kmeans", "minibatch_kmeans", "gmm", "dbscan", "agglomerative", "one_class_svm", "lof", "ridge_lag"}
+    scaling_needed = any(a in needs_scaling_algos for a in algorithms)
+    scaling_recommendation = "standard" if scaling_needed else "none"
+
     reasons = [
         f"Category '{chosen_cat}' {'auto-detected' if auto_detected_cat else 'kept as selected'} from {n_rows:,} rows × {n_cols} cols"
         + (f" (target '{target_column}': {target_nunique} unique {'numeric' if target_is_numeric else 'categorical'} values)." if has_target else " (no target column)."),
         f"Selected algorithms: {', '.join(algorithms)} (all valid for '{chosen_cat}').",
         f"Validation '{strategy}' with {cv_folds}-fold CV ({split['train_pct']}/{split['val_pct']}/{split['test_pct']}).",
-        f"Optimization metric '{opt_metric}'; Optuna {'enabled (' + str(optuna_trials) + ' trials)' if optuna_enabled else 'disabled for 50k+ row speed'}.",
+        f"Optimization metric '{opt_metric}'; Optuna {'enabled (' + str(optuna_trials) + ' trials)' if optuna_enabled else 'disabled'}.",
     ]
+    if imbalance_method != "none":
+        reasons.append(f"Class imbalance detected (minority ratio < 25%); recommended imbalance_method='{imbalance_method}'.")
+    if scaling_needed:
+        reasons.append("Scaling recommended because distance/linear/kernel estimators are included in the candidate set.")
+    if cpu_count is not None or avail_ram_gb is not None:
+        hw_parts = []
+        if cpu_count is not None:
+            hw_parts.append(f"{cpu_count} CPU(s)")
+        if avail_ram_gb is not None:
+            hw_parts.append(f"{avail_ram_gb} GB free RAM")
+        reasons.append(f"Resource-aware budget tuned for {' · '.join(hw_parts)}.")
     if chosen_cat in ("regression", "classification"):
         reasons.append(f"Regularization set to depth={depth}, min_leaf={min_leaf}, L2={l2}, subsample={subsample}.")
     if prior_generalization_gap is not None and float(prior_generalization_gap) >= 0.18:
@@ -436,6 +491,10 @@ def auto_select_params_for_dataset(
         "columns": n_cols,
         "ml_category": chosen_cat,
         "classification": chosen_cat == "classification",
+        "hardware_profile": {
+            "cpu_count": cpu_count,
+            "available_ram_gb": avail_ram_gb,
+        },
         "context": {
             "connection_id": connection_id,
             "table_name": table_name,
@@ -462,6 +521,8 @@ def auto_select_params_for_dataset(
             "optuna_trials": optuna_trials,
             "timeout_sec": timeout_sec,
             "optimization_metric": opt_metric,
+            "imbalance_method": imbalance_method,
+            "scaling_recommendation": scaling_recommendation,
         },
         "reasons": reasons,
         "editable_by_user": True,

@@ -35,6 +35,26 @@ export function MonitoringView({
   const [feedbackDraft, setFeedbackDraft] = useState<Record<string, string>>({});
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const requestIdRef = useRef(0);
+  const mcpDriftRef = useRef<string>('');
+
+  // Auto-invoke existing analyze_model_drift MCP tool once per selected deployment to surface concise status
+  useEffect(() => {
+    if (!backendConnected || !selectedDepId || mcpDriftRef.current === selectedDepId) return;
+    mcpDriftRef.current = selectedDepId;
+    let cancelled = false;
+    api
+      .invokeTool('analyze_model_drift', { deployment_id: selectedDepId })
+      .then((res) => {
+        if (cancelled) return;
+        setSaveMsg(`MCP drift check (${res.execution_mode}): ${res.summary}`);
+      })
+      .catch(() => {
+        // Non-blocking
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [backendConnected, selectedDepId]);
 
   const load = async (depId = selectedDepId) => {
     if (!backendConnected) return;

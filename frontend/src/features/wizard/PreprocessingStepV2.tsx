@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { ChevronDown, ChevronUp, Loader2, Play } from 'lucide-react';
 import { Button } from '../../components/ui/primitives';
 import { api } from '../../services/apiClient';
@@ -33,10 +33,8 @@ export function PreprocessingStepV2() {
     selectedDatasetColumns,
     targetColumn,
     excludedColumns,
-    mlCategory,
     removeDuplicates,
     backendConnected,
-    mcpPrepAppliedKey,
     mcpPrepStatus,
     addStepLogs,
     clearStepLogs,
@@ -44,14 +42,10 @@ export function PreprocessingStepV2() {
     setFeatureEng,
     setFeatureSettings,
     setRemoveDuplicates,
-    applyMcpPreprocessingConfig,
-    refreshMcpTraces,
   } = useAutoMLStore();
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [running, setRunning] = useState(false);
-  const [mcpLoading, setMcpLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const autoAppliedRef = useRef<string | null>(null);
   const [previewResult, setPreviewResult] = useState<{
     duration_ms: number;
     before: { rows: number; columns: number; missing_cells: number; duplicates: number };
@@ -67,47 +61,6 @@ export function PreprocessingStepV2() {
     uploadedSnapshot.table === selectedTable
       ? uploadedSnapshot.id
       : undefined;
-
-  const prepContextKey = `${selectedConnectionId}|${selectedSchema}|${selectedTable}|${activeSnapshotId || ''}|${mlCategory}|${targetColumn || ''}`;
-
-  // Automatically invoke recommend_preprocessing_and_algorithms ONCE per dataset context when entering Step 5.
-  // Never overwrites manual user overrides on re-render!
-  useEffect(() => {
-    if (!backendConnected || !selectedTable) return;
-    if (mcpPrepAppliedKey === prepContextKey || autoAppliedRef.current === prepContextKey) return;
-    autoAppliedRef.current = prepContextKey;
-    let cancelled = false;
-    setMcpLoading(true);
-    api
-      .invokeTool('recommend_preprocessing_and_algorithms', {
-        connection_id: selectedConnectionId,
-        schema_name: selectedSchema,
-        table_name: selectedTable,
-        snapshot_id: activeSnapshotId,
-        selected_columns: selectedDatasetColumns,
-        excluded_columns: excludedColumns,
-        target_column: targetColumn || '',
-        ml_category: mlCategory,
-      })
-      .then((res) => {
-        if (cancelled) return;
-        applyMcpPreprocessingConfig(res.result as Record<string, unknown>, prepContextKey, res.execution_mode);
-        addStepLogs([{ stage: 'Preprocessing', level: 'OK', message: `MCP recommended configuration applied. (${res.execution_mode})` }]);
-        void refreshMcpTraces();
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        autoAppliedRef.current = null;
-        addStepLogs([{ stage: 'Preprocessing', level: 'WARN', message: `Auto MCP preprocessing skipped: ${err instanceof Error ? err.message : String(err)}` }]);
-      })
-      .finally(() => {
-        if (!cancelled) setMcpLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [backendConnected, selectedTable, prepContextKey, mcpPrepAppliedKey]);
 
   const runPreview = async () => {
     if (!backendConnected || !selectedTable) return;
@@ -316,17 +269,10 @@ export function PreprocessingStepV2() {
           </Button>
         </div>
 
-        {mcpLoading && (
-          <div className="mb-3 rounded-[9px] border border-blue-200 bg-blue-50/70 px-3.5 py-2 text-[12px] text-blue-900 flex items-center gap-2">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
-            Fetching recommended preprocessing configuration from MCP...
-          </div>
-        )}
-
-        {!mcpLoading && mcpPrepStatus && (
+        {mcpPrepStatus && (
           <div className="mb-3 rounded-[9px] border border-emerald-200 bg-emerald-50/60 px-3.5 py-2 text-[12px] text-emerald-900 space-y-1">
             <div className="font-semibold">
-              MCP recommended configuration applied.
+              {mcpPrepStatus.message || 'MCP recommended configuration applied.'}
               <span className="font-normal text-emerald-700 ml-1.5">All selections remain editable.</span>
             </div>
             {mcpPrepStatus.autoExcluded.length > 0 && (

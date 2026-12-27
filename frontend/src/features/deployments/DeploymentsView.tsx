@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Rocket, Play, Square, Send, Plus, RotateCcw, Trash2, X } from 'lucide-react';
 import { Badge, Button, Card, Drawer, InfoBanner } from '../../components/ui/primitives';
 import { api } from '../../services/apiClient';
@@ -19,6 +19,33 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [busyDepId, setBusyDepId] = useState<string | null>(null);
+  const checkedModelRef = useRef<string>('');
+
+  // Auto-populate deployment eligibility & safe environment default via existing MCP tool when selecting a model.
+  // Never auto-deploys!
+  useEffect(() => {
+    if (!backendConnected || !selectedModelId || checkedModelRef.current === selectedModelId) return;
+    checkedModelRef.current = selectedModelId;
+    let cancelled = false;
+    api
+      .invokeTool('check_deployment_readiness', { registered_model_id: selectedModelId })
+      .then((res) => {
+        if (cancelled) return;
+        const r = res.result as { eligible?: boolean; reasons?: string[] };
+        if (r.eligible) {
+          setFeedback({ ok: true, msg: `MCP (${res.execution_mode}): Model is eligible for Production deployment.` });
+        } else {
+          setSelectedEnv('Staging');
+          setFeedback({ ok: true, msg: `MCP (${res.execution_mode}): Defaulted to Staging (${(r.reasons || []).join('; ') || 'not yet eligible for Production'}).` });
+        }
+      })
+      .catch(() => {
+        // Keep user control silently if check unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [backendConnected, selectedModelId]);
 
   const buildPayloadForDeployment = (dep: DeploymentRecord, isBatch = false) => {
     const example = dep.inputExample;

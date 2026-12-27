@@ -576,6 +576,8 @@ class DatasetSnapshotRequest(BaseModel):
     custom_sql: str = ""
     sampling_strategy: str = "none"
     sample_size: int = 0
+    target_column: str = ""
+    random_seed: int = 42
 
 
 class ProfileRequest(BaseModel):
@@ -2449,7 +2451,21 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
             )
             db.commit()
             return {**res_payload, "holdout_status": holdout_status, "holdout_consumed": True}
-        except HTTPException:
+        except HTTPException as exc:
+            db.rollback()
+            # Reuse cleanup: mark unfinished evaluation & unconsumed reservation as failed,
+            # NEVER reset completed evaluations or release consumed observations!
+            if "reservation" in locals() and reservation is not None:
+                res_err = db.get(HoldoutReservation, reservation.id)
+                if res_err and not res_err.consumed:
+                    res_err.status = "failed"
+                    res_err.error_message = str(exc.detail)
+            champ_err = db.get(ChampionSelection, champ.id)
+            if champ_err and not champ_err.holdout_evaluated:
+                champ_err.holdout_status = "failed"
+                champ_err.holdout_error = str(exc.detail)
+            _audit(db, "holdout_evaluation_failed", "model_run", model_run_id, str(exc.detail)[:240])
+            db.commit()
             raise
         except Exception as exc:
             db.rollback()
@@ -2767,18 +2783,23 @@ def _check_production_eligibility(
             eval_scope = "unsupervised_internal_validation"
         elif rec.problem_type == "anomaly_detection":
             labeled = bool((cand_entry or {}).get("labeled_evaluation"))
-            if labeled:
+            declared_scope = str((cand_entry or {}).get("evaluation_scope") or "")
+            if declared_scope == "insufficient_for_independent_eval":
+                eval_ok = False
+                eval_scope = "insufficient_for_independent_eval"
+                reasons.append("Anomaly dataset had insufficient labeled observations for independent evaluation; cannot approve as independently evaluated.")
+            elif labeled:
                 f1_v = rm_metrics.get("f1")
                 eval_ok = f1_v is not None and float(f1_v) >= float(settings.min_production_f1)
                 if not eval_ok:
                     reasons.append(f"Labeled anomaly F1 ({f1_v}) is below min_production_f1 ({settings.min_production_f1}).")
-                eval_scope = "labeled_evaluation"
+                eval_scope = declared_scope or "labeled_evaluation"
             else:
                 obj_v = (cand_entry or {}).get("objective_score", rm_metrics.get("unsupervised_score_margin"))
                 eval_ok = obj_v is not None and np.isfinite(float(obj_v))
                 if not eval_ok:
                     reasons.append("Anomaly model lacks a valid unsupervised separation score.")
-                eval_scope = "unsupervised_internal_validation"
+                eval_scope = declared_scope or "unsupervised_internal_validation"
             checks["holdout_evaluated"] = bool(eval_ok)
             checks["meets_quality_threshold"] = bool(eval_ok)
         else:
@@ -4133,13 +4154,20 @@ def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
                 auto_res = auto_select_params_for_dataset(
                     df, connection_id=conn_id, table_name=tbl,
                     target_column=target, ml_category=args.get("ml_category") or None,
+                    time_column=args.get("time_column") or None,
+                    user_column=args.get("user_column") or None,
+                    item_column=args.get("item_column") or None,
                 )
                 prep_config = recommend_preprocessing_config_logic(
-                    report, ml_category=auto_res["ml_category"], target_column=target,
+                    report,
+                    ml_category=auto_res["ml_category"],
+                    target_column=target,
+                    selected_algorithms=args.get("selected_algorithms") or auto_res["parameters"]["algorithms"],
+                    protected_columns=[c for c in (target, args.get("time_column"), args.get("group_column"), args.get("user_column"), args.get("item_column")) if c],
                 )
                 result = {
                     "source": "deterministic_rule",
-                    "context": {"connection_id": conn_id, "table_name": tbl, "target_column": target, "snapshot_id": snap_id or "", "ml_category": auto_res["ml_category"]},
+                    "context": {"connection_id": conn_id, "table_name": tbl, "target_column": target, "snapshot_id": snap_id or "", "selected_columns": list(df.columns), "ml_category": auto_res["ml_category"]},
                     "recommended_algorithms": auto_res["parameters"]["algorithms"],
                     "preprocessing_config": prep_config,
                     "recommendations": generate_rule_recommendations(profile_report=report),
@@ -5052,26 +5080,76 @@ def preprocess_preview(req: PreprocessPreviewRequest, db: Session = Depends(get_
     if imputed_cat_cells:
         logs.append(_slog("Preprocessing", "OK", f"Categorical imputation ({cat_imp}): filled {imputed_cat_cells:,} missing cell(s)."))
 
-    # 4. Outlier detection & capping preview
-    outlier_method = str(gp.get("outlierHandling", "keep"))
+    # 4. Outlier detection & treatment (distinct real cap / winsorize / trim / keep semantics)
+    # Fit thresholds on development rows only when a supervised target exists.
+    outlier_method = str(gp.get("outlierHandling", "keep")).lower()
+    if req.prep_configs:
+        # Derive dominant override if per-column configs specify outlier handling
+        col_treatments = [str((req.prep_configs.get(c) or {}).get("outlierTreatment") or "").lower() for c in num_cols]
+        if any(col_treatments) and outlier_method == "keep":
+            non_keep = [t for t in col_treatments if t and t != "keep"]
+            if non_keep:
+                outlier_method = non_keep[0]
+    dev_df = df.iloc[:max(1, int(round(len(df) * 0.85)))] if (req.target_column and len(df) >= 20) else df
     capped_values = 0
-    if outlier_method in ("cap", "winsorize", "iqr_cap", "zscore_cap", "trim"):
+    trimmed_rows = 0
+    if outlier_method == "cap":
         for c in num_cols:
-            s = pd.to_numeric(df[c], errors="coerce")
-            q1, q3 = s.quantile(0.25), s.quantile(0.75)
+            s_dev = pd.to_numeric(dev_df[c], errors="coerce")
+            q1, q3 = s_dev.quantile(0.25), s_dev.quantile(0.75)
             iqr = q3 - q1
             if pd.notna(iqr) and iqr > 0:
                 lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+                s = pd.to_numeric(df[c], errors="coerce")
                 cnt = int(((s < lo) | (s > hi)).sum())
                 if cnt > 0:
                     df[c] = s.clip(lo, hi)
                     capped_values += cnt
-        logs.append(_slog("Preprocessing", "OK", f"Outlier treatment ({outlier_method}): capped {capped_values:,} extreme value(s)."))
+        logs.append(_slog("Preprocessing", "OK", f"Outlier treatment (cap / IQR): clipped {capped_values:,} extreme value(s)."))
+    elif outlier_method == "winsorize":
+        for c in num_cols:
+            s_dev = pd.to_numeric(dev_df[c], errors="coerce")
+            lo, hi = s_dev.quantile(0.01), s_dev.quantile(0.99)
+            if pd.notna(lo) and pd.notna(hi) and hi > lo:
+                s = pd.to_numeric(df[c], errors="coerce")
+                cnt = int(((s < lo) | (s > hi)).sum())
+                if cnt > 0:
+                    df[c] = s.clip(lo, hi)
+                    capped_values += cnt
+        logs.append(_slog("Preprocessing", "OK", f"Outlier treatment (winsorize / 1%-99%): clipped {capped_values:,} value(s)."))
+    elif outlier_method == "trim":
+        keep_mask = pd.Series(True, index=df.index)
+        for c in num_cols:
+            s_dev = pd.to_numeric(dev_df[c], errors="coerce")
+            q1, q3 = s_dev.quantile(0.25), s_dev.quantile(0.75)
+            iqr = q3 - q1
+            if pd.notna(iqr) and iqr > 0:
+                lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+                s = pd.to_numeric(df[c], errors="coerce")
+                keep_mask &= s.isna() | ((s >= lo) & (s <= hi))
+        trimmed_rows = int((~keep_mask).sum())
+        if trimmed_rows > 0:
+            df = df.loc[keep_mask].reset_index(drop=True)
+        logs.append(_slog("Preprocessing", "OK", f"Outlier treatment (trim): removed {trimmed_rows:,} outlier row(s)."))
+    elif outlier_method == "keep":
+        logs.append(_slog("Preprocessing", "INFO", "Outlier policy 'keep': original numeric values preserved."))
     else:
-        logs.append(_slog("Preprocessing", "INFO", f"Outlier policy '{outlier_method}': original numeric values preserved."))
+        logs.append(_slog("Preprocessing", "WARN", f"Unknown outlier policy '{outlier_method}'; original values preserved."))
 
-    # 5. Feature engineering
+    # 5. Reuse the exact shared FittedFeatures pipeline from training when prep_configs or feature_engineering are provided
     created_features: list[str] = []
+    if req.prep_configs or req.feature_engineering:
+        try:
+            from ml_engine.feature_engineering import FittedFeatures
+            dev_fit = df.iloc[:max(1, int(round(len(df) * 0.85)))] if (req.target_column and len(df) >= 20) else df
+            y_fit = dev_fit[req.target_column].to_numpy() if (req.target_column and req.target_column in dev_fit.columns) else None
+            ff_settings = {**fe, "target": req.target_column or "", "seed": 42}
+            ff = FittedFeatures(num_cols, cat_cols, dict(req.prep_configs or {}), ff_settings)
+            ff.fit_transform(dev_fit[feature_cols], y_fit)
+            created_features = [c for c in ff.output_feature_names if c not in feature_cols]
+            logs.append(_slog("Preprocessing", "OK", f"Shared FittedFeatures pipeline fitted on {len(dev_fit):,} dev rows -> {len(ff.output_feature_names)} output feature(s) (selection={ff.selection})."))
+        except Exception as ff_exc:
+            logs.append(_slog("Preprocessing", "WARN", f"Shared pipeline preview detail: {ff_exc}"))
     if fe.get("domainDerivedEnabled") and fe.get("domainDerivedMethod") == "missing_count":
         df["__row_missing_count"] = raw.loc[df.index, feature_cols].isna().sum(axis=1)
         created_features.append("__row_missing_count")

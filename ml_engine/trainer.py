@@ -1001,8 +1001,9 @@ def run_real_training_suite(
     if target_column not in df.columns:
         raise ValueError(f"Target column '{target_column}' not found in dataset.")
 
-    # Compute stable observation identities BEFORE column projection, deduplication, or dropna!
-    raw_source_prefix = f"{mlflow_experiment_name}:{target_column}"
+    # Compute stable observation identities BEFORE column projection, deduplication, or dropna,
+    # using actual source identity (dataset_name) rather than MLflow experiment name or target column.
+    raw_source_prefix = f"{dataset_name or 'dataset'}"
     raw_obs_keys_full = compute_observation_keys(df, source_prefix=raw_source_prefix)
 
     # Respect selected_columns strictly if provided
@@ -1047,7 +1048,9 @@ def run_real_training_suite(
         parsed_t = pd.to_datetime(work_df[time_column], errors="coerce")
         if parsed_t.isna().any():
             raise ValueError(f"time_column '{time_column}' contains unparseable datetime values.")
-        work_df = work_df.assign(__provai_sort_t__=parsed_t).sort_values("__provai_sort_t__", kind="mergesort").drop(columns=["__provai_sort_t__"]).reset_index(drop=True)
+        order_idx = parsed_t.argsort(kind="mergesort").to_numpy()
+        work_df = work_df.iloc[order_idx].reset_index(drop=True)
+        work_obs_keys = [work_obs_keys[int(i)] for i in order_idx]
         shuffle_split = False
 
     emit("Split Dataset", 6, f"Splitting {len(work_df)} rows (strategy={strategy}, fingerprint={fingerprint}, seed={random_seed})")

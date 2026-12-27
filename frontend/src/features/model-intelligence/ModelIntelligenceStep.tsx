@@ -56,6 +56,7 @@ export function ModelIntelligenceStep({
     valPct,
     targetColumn,
     mlCategory,
+    mcpRecommendedCandidate,
     setSelectedModelId,
     setRankingMetric,
     setChampionPriority,
@@ -539,7 +540,12 @@ export function ModelIntelligenceStep({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-center bg-slate-50 border border-slate-200 rounded-[9px] p-3">
           <div>
             <div className="text-[10.5px] uppercase font-semibold text-slate-400">Priority-Ranked Candidate</div>
-            <div className="text-[14px] font-semibold text-[#0F172A] mt-0.5">{bestCandidate?.name}</div>
+            <div className="text-[14px] font-semibold text-[#0F172A] mt-0.5 flex items-center gap-1.5 flex-wrap">
+              <span>{bestCandidate?.name}</span>
+              {mcpRecommendedCandidate && bestCandidate && (mcpRecommendedCandidate.runId === bestCandidate.runId || mcpRecommendedCandidate.name === bestCandidate.name) && (
+                <Badge tone="blue">MCP Recommended</Badge>
+              )}
+            </div>
             <div className="text-[11.5px] font-mono text-slate-600">
               Val R² {bestCandidate?.r2.toFixed(3)} · Gap {bestCandidate?.generalizationGap.toFixed(2)} · {bestCandidate?.latencyMs} ms
             </div>

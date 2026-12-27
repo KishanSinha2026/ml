@@ -124,25 +124,44 @@ def recommend_preprocessing_and_algorithms(
     table_name: str,
     target_column: str = "",
     schema_name: str = "main",
+    selected_columns: list[str] | None = None,
     excluded_columns: list[str] | None = None,
     snapshot_id: str | None = None,
     ml_category: str | None = None,
+    selected_algorithms: list[str] | None = None,
+    time_column: str | None = None,
+    group_column: str | None = None,
+    user_column: str | None = None,
+    item_column: str | None = None,
 ) -> dict[str, Any]:
     """Generate evidence-based structured preprocessing config and category-aware algorithm recommendations from the exact snapshot or table."""
     from ml_engine.recommendations import auto_select_params_for_dataset, recommend_preprocessing_config_logic
-    df = _load_mcp_df(connection_id, schema_name, table_name, snapshot_id=snapshot_id)
+    protected = [c for c in (target_column, time_column, group_column, user_column, item_column) if c]
+    eff_cols = list(dict.fromkeys([*(selected_columns or []), *protected])) if selected_columns else None
+    df = _load_mcp_df(
+        connection_id,
+        schema_name,
+        table_name,
+        snapshot_id=snapshot_id,
+        selected_columns=eff_cols,
+    )
     report = profile_dataframe(df, target_column=target_column or None, excluded_columns=excluded_columns or [])
     recs = generate_rule_recommendations(profile_report=report)
     auto_res = auto_select_params_for_dataset(
         df, connection_id=connection_id, table_name=table_name,
         target_column=target_column, ml_category=ml_category,
+        time_column=time_column, user_column=user_column, item_column=item_column,
     )
     prep_config = recommend_preprocessing_config_logic(
-        report, ml_category=auto_res["ml_category"], target_column=target_column,
+        report,
+        ml_category=auto_res["ml_category"],
+        target_column=target_column,
+        selected_algorithms=selected_algorithms or auto_res["parameters"]["algorithms"],
+        protected_columns=protected,
     )
     return enrich_tool_result_with_llm("recommend_preprocessing_and_algorithms", {
         "source": "deterministic_rule",
-        "context": {"connection_id": connection_id, "table_name": table_name, "target_column": target_column, "snapshot_id": snapshot_id or "", "ml_category": auto_res["ml_category"]},
+        "context": {"connection_id": connection_id, "table_name": table_name, "target_column": target_column, "snapshot_id": snapshot_id or "", "selected_columns": list(df.columns), "ml_category": auto_res["ml_category"]},
         "recommended_algorithms": auto_res["parameters"]["algorithms"],
         "preprocessing_config": prep_config,
         "recommendations": recs,
