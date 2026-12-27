@@ -83,6 +83,7 @@ def _setup_phase3_env(tmp_dir: Path):
             model_name="Ridge", priority="balanced", approved_by="tester",
             status="Finalized", finalized=1, finalized_at=datetime.utcnow(),
             holdout_status="completed", holdout_evaluated=1,
+            holdout_r2=0.80, holdout_metrics_json=json.dumps({"r2": 0.80}),
             holdout_fingerprint="b" * 64, holdout_evaluated_at=datetime.utcnow(),
         ))
         db.add(DeploymentEntry(

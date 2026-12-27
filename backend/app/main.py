@@ -60,7 +60,8 @@ from ml_engine.sklearn_engine import (
     train_anomaly_suite,
     train_clustering_suite,
 )
-from ml_engine.trainer import compute_dataset_fingerprint
+from sqlalchemy.exc import IntegrityError
+from ml_engine.trainer import compute_canonical_holdout_fingerprint, compute_dataset_fingerprint
 from .models.entities import (
     ApprovalRequest,
     AuditLogEntry,
@@ -68,6 +69,7 @@ from .models.entities import (
     DataConnection,
     DatasetSnapshot,
     DeploymentEntry,
+    HoldoutReservation,
     InferenceRequestLog,
     McpExecutionLog,
     MonitoringAlertEntry,
@@ -1736,23 +1738,44 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
             raise HTTPException(status_code=409, detail="Holdout evaluation is already in progress for this champion.")
 
         try:
+            import pickle as _pickle
             eval_path = Path(m["artifactPath"]).parent / "eval" / "holdout.pkl"
-            holdout_fp = compute_file_sha256(eval_path) if eval_path.exists() else compute_file_sha256(Path(m["artifactPath"]))
-            # Prevent reusing the exact same reserved holdout partition across separate jobs
-            prior_consumed = (
-                db.query(ChampionSelection)
-                .filter(
-                    ChampionSelection.holdout_fingerprint == holdout_fp,
-                    ChampionSelection.holdout_evaluated == 1,
-                    ChampionSelection.training_job_id != training_job_id,
-                )
-                .first()
-            )
-            if prior_consumed:
+            if eval_path.exists():
+                with open(eval_path, "rb") as _ef:
+                    _eb = _pickle.load(_ef)
+                holdout_fp = compute_canonical_holdout_fingerprint(_eb["holdout_df"], _eb["holdout_y"])
+            else:
+                holdout_fp = compute_file_sha256(Path(m["artifactPath"]))
+
+            # Persistent atomic cross-job reservation keyed by canonical content fingerprint
+            existing_res = db.query(HoldoutReservation).filter_by(content_fingerprint=holdout_fp).first()
+            if existing_res:
+                if existing_res.training_job_id == training_job_id and existing_res.consumed:
+                    persisted = json.loads(existing_res.evaluation_result_json or "{}")
+                    return {**persisted, "holdout_status": "completed", "holdout_consumed": True, "idempotent_replay": True}
                 raise ValueError(
-                    f"Reserved holdout split (sha256:{holdout_fp[:12]}) was already consumed by job '{prior_consumed.training_job_id}'. "
-                    "Provide an independently reserved evaluation dataset for a new unbiased final assessment."
+                    f"Reserved holdout observations (canonical sha256:{holdout_fp[:12]}) were already reserved/consumed by job '{existing_res.training_job_id}'. "
+                    "Provide genuinely independent evaluation data for a new unbiased final assessment."
                 )
+
+            reservation = HoldoutReservation(
+                id=f"hres_{uuid.uuid4().hex[:10]}",
+                content_fingerprint=holdout_fp,
+                dataset_snapshot_id=job.dataset_snapshot_id or "",
+                training_job_id=training_job_id,
+                champion_run_id=model_run_id,
+                status="evaluating",
+                consumed=0,
+            )
+            db.add(reservation)
+            try:
+                db.commit()
+            except IntegrityError as ie:
+                db.rollback()
+                raise ValueError(
+                    f"Concurrent holdout reservation conflict for canonical fingerprint sha256:{holdout_fp[:12]}."
+                ) from ie
+
             res = evaluate_artifact_on_holdout(m["artifactPath"])
             now = datetime.utcnow()
             mlflow_logged = _log_holdout_metrics_to_mlflow(
@@ -1764,11 +1787,18 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
             res_payload = {
                 **res,
                 "holdout_fingerprint": holdout_fp,
+                "reservation_id": reservation.id,
                 "holdout_evaluated_at": now.isoformat(),
                 "dataset_snapshot_id": job.dataset_snapshot_id or "",
                 "mlflow_logged": mlflow_logged,
                 "idempotent_replay": False,
             }
+            # Mark holdout permanently consumed immediately after evaluation result exists
+            reservation.status = "consumed"
+            reservation.consumed = 1
+            reservation.evaluated_at = now
+            reservation.evaluation_result_json = json.dumps(res_payload)
+
             champ.holdout_evaluated = 1
             champ.holdout_status = "completed"
             champ.holdout_error = ""
@@ -1784,13 +1814,15 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
                 "holdout_evaluated",
                 "model_run",
                 model_run_id,
-                f"R²={res.get('r2')}, RMSE={res.get('rmse')}, n={res.get('n_rows')}, fp={holdout_fp[:12]}",
+                f"res={reservation.id}, n={res.get('n_rows')}, fp={holdout_fp[:12]}",
             )
             db.commit()
             return {**res_payload, "holdout_status": "completed", "holdout_consumed": True}
         except Exception as exc:
-            champ.holdout_status = "failed"
-            champ.holdout_error = str(exc)
+            champ_err = db.get(ChampionSelection, champ.id)
+            if champ_err and not champ_err.holdout_evaluated:
+                champ_err.holdout_status = "failed"
+                champ_err.holdout_error = str(exc)
             _audit(db, "holdout_evaluation_failed", "model_run", model_run_id, str(exc)[:240])
             db.commit()
             raise HTTPException(status_code=400, detail=f"Holdout evaluation failed: {exc}")
@@ -1905,17 +1937,23 @@ def _check_production_eligibility(
             reasons.append("Model version requires explicit approval via POST /models/{id}/approve before Production promotion.")
 
     if verify_mlflow_alias:
-        try:
-            mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
-            rm_mlf = MlflowClient(tracking_uri=settings.mlflow_tracking_uri).get_registered_model(rec.name)
-            live_aliases = getattr(rm_mlf, "aliases", {}) or {}
-            expected_ver = rec.version.lstrip("v")
-            checks["mlflow_alias_matches"] = str(live_aliases.get("Production", "")) == expected_ver
-            if not checks["mlflow_alias_matches"]:
-                reasons.append(f"Live MLflow 'Production' alias does not point to {rec.name} {rec.version}.")
-        except Exception as exc:
+        from .services.mlflow_service import _tracking_uri_reachable
+        ok_mlf, reason_mlf = _tracking_uri_reachable(settings.mlflow_tracking_uri, timeout=1.0)
+        if not ok_mlf:
             checks["mlflow_alias_matches"] = False
-            reasons.append(f"Could not verify live MLflow alias: {exc}")
+            reasons.append(f"MLflow tracking server unreachable ({reason_mlf}).")
+        else:
+            try:
+                mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+                rm_mlf = MlflowClient(tracking_uri=settings.mlflow_tracking_uri).get_registered_model(rec.name)
+                live_aliases = getattr(rm_mlf, "aliases", {}) or {}
+                expected_ver = rec.version.lstrip("v")
+                checks["mlflow_alias_matches"] = str(live_aliases.get("Production", "")) == expected_ver
+                if not checks["mlflow_alias_matches"]:
+                    reasons.append(f"Live MLflow 'Production' alias does not point to {rec.name} {rec.version}.")
+            except Exception as exc:
+                checks["mlflow_alias_matches"] = False
+                reasons.append(f"Could not verify live MLflow alias: {exc}")
 
     return {
         "model_id": rec.id,

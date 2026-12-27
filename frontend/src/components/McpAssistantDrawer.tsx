@@ -58,6 +58,7 @@ export function McpAssistantDrawer({ open, onClose }: { open: boolean; onClose: 
 
   const [tab, setTab] = useState<'copilot' | 'tools' | 'trace'>('copilot');
   const [llmInfo, setLlmInfo] = useState<{ configured: boolean; provider: string; model: string } | null>(null);
+  const [mcpInfo, setMcpInfo] = useState<{ protocol_initialized: boolean; tool_count: number; execution_mode: string } | null>(null);
   const [tools, setTools] = useState<Array<{ name: string; module: string; mode: string; requires_job: boolean; description: string }>>([]);
 
   const [messages, setMessages] = useState<ChatMsg[]>([]);
@@ -74,6 +75,7 @@ export function McpAssistantDrawer({ open, onClose }: { open: boolean; onClose: 
     if (!open || !backendConnected) return;
     api.listMcpTools().then((res) => {
       setLlmInfo(res.llm);
+      setMcpInfo(res.mcp_server ?? null);
       setTools(res.tools);
     }).catch(() => {});
     refreshMcpTraces();
@@ -218,6 +220,16 @@ export function McpAssistantDrawer({ open, onClose }: { open: boolean; onClose: 
       width="w-[540px]"
     >
       <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge tone={mcpInfo?.protocol_initialized ? 'green' : 'slate'}>
+            {mcpInfo?.protocol_initialized
+              ? `MCP: Streamable HTTP (${mcpInfo.tool_count} tools)`
+              : 'MCP: Deterministic fallback'}
+          </Badge>
+          {llmInfo?.configured && (
+            <Badge tone="blue">LLM: {llmInfo.provider} · {llmInfo.model}</Badge>
+          )}
+        </div>
         <div className="bg-blue-50/70 border border-blue-200 rounded-[8px] px-3 py-2 text-[11.5px] text-blue-900">
           <strong>Privacy Guardrail:</strong> Active context{' '}
           <code className="font-mono font-semibold">{selectedTable || '—'}</code>

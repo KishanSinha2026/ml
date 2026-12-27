@@ -170,7 +170,8 @@ def test_mlflow_registration_approval_separation_and_alias_gates():
             mock_rm = MagicMock()
             mock_rm.aliases = {"Production": "99"}  # mismatch!
             mock_c.get_registered_model.return_value = mock_rm
-            with patch("backend.app.main.MlflowClient", return_value=mock_c):
+            with patch("backend.app.main.MlflowClient", return_value=mock_c), \
+                 patch("backend.app.services.mlflow_service._tracking_uri_reachable", return_value=(True, None)):
                 r_stale = client.post("/api/v1/deployments", json={"registered_model_id": "rm1", "name": "Stale Prod", "environment": "Production"})
             assert r_stale.status_code == 409
             assert "alias" in r_stale.json()["detail"].lower()
@@ -245,3 +246,19 @@ def test_local_job_retry_and_duplicate_active_guard():
         finally:
             main_mod.app.dependency_overrides.clear()
             eng.dispose()
+
+
+def test_canonical_holdout_fingerprint_blocks_reordered_cross_job_reuse():
+    from ml_engine.trainer import compute_canonical_holdout_fingerprint
+
+    df1 = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": ["x", "y", "z"]})
+    y1 = np.array([10.0, 20.0, 30.0])
+    # Reorder BOTH rows and columns!
+    df2 = df1.iloc[[2, 0, 1]][["b", "a"]].reset_index(drop=True)
+    y2 = y1[[2, 0, 1]]
+    assert compute_canonical_holdout_fingerprint(df1, y1) == compute_canonical_holdout_fingerprint(df2, y2)
+
+    # Different observation value MUST produce a different fingerprint
+    df3 = df1.copy()
+    df3.loc[0, "a"] = 999.0
+    assert compute_canonical_holdout_fingerprint(df1, y1) != compute_canonical_holdout_fingerprint(df3, y1)

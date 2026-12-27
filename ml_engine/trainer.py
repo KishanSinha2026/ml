@@ -554,6 +554,35 @@ def _load_serving_bundle(artifact_path: str) -> dict[str, Any]:
     return bundle
 
 
+def compute_canonical_holdout_fingerprint(df_test: pd.DataFrame, y_test: Any) -> str:
+    """
+    Order-independent, pickle-independent SHA-256 fingerprint of holdout observations.
+    Reordering rows, changing algorithms/preprocessing, reserializing pickles, or creating
+    a new snapshot of identical evaluation observations yields the EXACT same fingerprint.
+    """
+    cols = sorted(map(str, df_test.columns))
+    work = df_test[cols].copy()
+    work["__provai_target__"] = list(np.asarray(y_test))
+    rows: list[str] = []
+    for rec in work.itertuples(index=False, name=None):
+        norm = []
+        for v in rec:
+            if pd.isna(v):
+                norm.append("<NULL>")
+            elif isinstance(v, (float, np.floating)):
+                norm.append(f"{float(v):.10g}")
+            else:
+                norm.append(str(v))
+        rows.append(json.dumps(norm, separators=(",", ":")))
+    rows.sort()
+    h = hashlib.sha256()
+    h.update(json.dumps(cols).encode("utf-8"))
+    for r in rows:
+        h.update(r.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 def evaluate_artifact_on_holdout(artifact_path: str) -> dict[str, Any]:
     bundle = _load_serving_bundle(artifact_path)
     prep: _FoldPreprocessor = bundle["preprocessor"]

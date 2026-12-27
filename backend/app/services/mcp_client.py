@@ -28,15 +28,43 @@ def _is_mcp_port_open(url: str, timeout: float = 0.5) -> bool:
         return False
 
 
-def check_mcp_server_health(url: str | None = None) -> dict[str, Any]:
+def check_mcp_server_health(url: str | None = None, timeout_sec: float = 2.0) -> dict[str, Any]:
+    """Performs genuine MCP SDK initialize + list_tools verification (not TCP-port check alone)."""
     target = url or settings.mcp_server_url
-    reachable = _is_mcp_port_open(target)
-    return {
-        "url": target,
-        "reachable": reachable,
-        "transport": "streamable-http",
-        "execution_mode": "mcp_transport" if reachable else "deterministic_service",
-    }
+    if not _is_mcp_port_open(target):
+        return {
+            "url": target,
+            "reachable": False,
+            "protocol_initialized": False,
+            "transport": "streamable-http",
+            "tool_count": 0,
+            "discovered_tools": [],
+            "execution_mode": "deterministic_service",
+            "error": f"Local MCP server unreachable at {target}",
+        }
+    try:
+        tools = asyncio.run(_discover_tools_async(target, timeout_sec))
+        return {
+            "url": target,
+            "reachable": True,
+            "protocol_initialized": True,
+            "transport": "streamable-http",
+            "tool_count": len(tools),
+            "discovered_tools": tools,
+            "execution_mode": "mcp_transport",
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "url": target,
+            "reachable": True,
+            "protocol_initialized": False,
+            "transport": "streamable-http",
+            "tool_count": 0,
+            "discovered_tools": [],
+            "execution_mode": "deterministic_service",
+            "error": f"MCP protocol handshake failed: {exc}",
+        }
 
 
 async def _discover_tools_async(url: str, timeout_sec: float) -> list[dict[str, Any]]:

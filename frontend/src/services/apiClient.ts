@@ -245,6 +245,25 @@ export const api = {
   pollTraining: (jobId: string) => apiFetch<TrainJobStatusResponse>(`/automl/train/${jobId}`),
   cancelTraining: (jobId: string) =>
     apiFetch<{ job_id: string; status: string }>(`/automl/train/${jobId}/cancel`, { method: 'POST' }),
+  retryTraining: (jobId: string) =>
+    apiFetch<{ job_id: string; status: string; snapshot_id: string }>(`/automl/train/${jobId}/retry`, { method: 'POST' }),
+  getCapabilities: () =>
+    apiFetch<{
+      libraries: Record<string, { available: boolean; version: string | null; error: string }>;
+      categories: Record<string, { available: boolean; serving_supported: boolean; reason: string }>;
+      algorithms: Array<{
+        id: string;
+        name: string;
+        problem_types: string[];
+        available: boolean;
+        unavailability_reason: string;
+        supports_incremental_training: boolean;
+        supports_model_serving: boolean;
+        supported_validation_strategies: string[];
+      }>;
+      serving_scope: string;
+      unsupported_controls: string[];
+    }>('/capabilities'),
 
   // Experiments & Champion
   listExperiments: () =>
@@ -346,6 +365,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  approveModel: (modelId: string, decision: 'Approved' | 'Rejected' = 'Approved', notes = '') =>
+    apiFetch<{ id: string; approval_status: string; approved_by: string }>(`/models/${modelId}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ alias: decision, notes }),
+    }),
+  getModelEligibility: (modelId: string) =>
+    apiFetch<{
+      model_id: string;
+      name: string;
+      version: string;
+      eligible: boolean;
+      checks: Record<string, boolean>;
+      reasons: string[];
+    }>(`/models/${modelId}/eligibility`),
   promoteModel: (modelId: string, alias: 'Candidate' | 'Champion' | 'Production', notes = '') =>
     apiFetch<{ id: string; alias: string; approval_status: string }>(`/models/${modelId}/promote`, {
       method: 'POST',
@@ -376,21 +409,42 @@ export const api = {
       features_used: string[];
     }>(`/deployments/${depId}/predict`, { method: 'POST', body: JSON.stringify({ features }) }),
 
+  predictBatch: (depId: string, records: Array<Record<string, unknown>>) =>
+    apiFetch<{
+      deployment_id: string;
+      model: string;
+      serving_scope: string;
+      count: number;
+      latency_ms: number;
+      request_ids: string[];
+      predictions: Array<number | string | Record<string, number | string>>;
+    }>(`/deployments/${depId}/predict-batch`, { method: 'POST', body: JSON.stringify({ records }) }),
+
   // Monitoring
   getMonitoring: (deploymentId = '') =>
     apiFetch<MonitoringResponse>(`/monitoring${deploymentId ? `?deployment_id=${encodeURIComponent(deploymentId)}` : ''}`),
-  saveMonitoringConfig: (payload: { psi_threshold: number; ks_alpha: number; frequency: string }) =>
-    apiFetch<{ status: string }>('/monitoring/config', { method: 'POST', body: JSON.stringify(payload) }),
+  saveMonitoringConfig: (payload: { deployment_id?: string; psi_threshold: number; ks_alpha: number; frequency: string }) =>
+    apiFetch<{ status: string; deployment_id?: string }>('/monitoring/config', { method: 'POST', body: JSON.stringify(payload) }),
   runMonitoringCheck: (deploymentId = '') =>
     apiFetch<{ status: string; new_alerts: number }>(`/monitoring/run${deploymentId ? `?deployment_id=${encodeURIComponent(deploymentId)}` : ''}`, {
       method: 'POST',
     }),
   ackAlert: (id: string) => apiFetch<{ id: string; status: string }>(`/monitoring/alerts/${id}/ack`, { method: 'POST' }),
+  resolveAlert: (id: string) => apiFetch<{ id: string; status: string }>(`/monitoring/alerts/${id}/resolve`, { method: 'POST' }),
 
   // MCP Tools, Traces & Live LLM Copilot
   listMcpTools: () =>
     apiFetch<{
       llm: { configured: boolean; provider: string; model: string; base_url: string };
+      mcp_server?: {
+        url: string;
+        reachable: boolean;
+        protocol_initialized: boolean;
+        transport: string;
+        tool_count: number;
+        execution_mode: 'mcp_transport' | 'deterministic_service';
+        error?: string;
+      };
       tools: Array<{ name: string; module: string; mode: string; requires_job: boolean; description: string }>;
     }>('/mcp/tools'),
   listMcpTraces: () => apiFetch<{ traces: McpToolTrace[] }>('/mcp/traces'),

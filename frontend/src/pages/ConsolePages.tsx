@@ -402,70 +402,159 @@ export function CreateExperimentPage() {
 export function ExploreIndustriesPage() {
   const navigate = useNavigate();
   const [search, setSearch] = useState('');
-  const { setModelMeta, setMLCategory, setWorkspaceAndStage } = useAutoMLStore();
+  const [newName, setNewName] = useState('');
+  const [newDesc, setNewDesc] = useState('');
+  const [customCategories, setCustomCategories] = useState<Array<{ id: string; name: string; domain: string; desc: string; defaultCat: 'regression' | 'classification' }>>(() => {
+    try {
+      const saved = localStorage.getItem('provai_custom_industries');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const { connections, datasetRows, experimentRuns, setModelMeta, setMLCategory, setWorkspaceAndStage } = useAutoMLStore();
+  const hasData = connections.length > 0 || datasetRows.length > 0 || experimentRuns.length > 0;
 
-  const filtered = INDUSTRIES.filter(
+  const allIndustries = [
+    ...customCategories.map((c) => ({ ...c, icon: Layers })),
+    ...INDUSTRIES,
+  ];
+  const filtered = allIndustries.filter(
     (ind) =>
       ind.name.toLowerCase().includes(search.toLowerCase()) ||
       ind.desc.toLowerCase().includes(search.toLowerCase())
   );
+
+  const handleCreateCategory = () => {
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    const entry = {
+      id: `custom-${Date.now()}`,
+      name: trimmed,
+      domain: trimmed,
+      desc: newDesc.trim() || `Custom industry category for ${trimmed} datasets.`,
+      defaultCat: 'regression' as const,
+    };
+    const next = [entry, ...customCategories];
+    setCustomCategories(next);
+    try {
+      localStorage.setItem('provai_custom_industries', JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+    setNewName('');
+    setNewDesc('');
+  };
 
   return (
     <div className="p-6 space-y-5 max-w-[1480px] mx-auto w-full">
       <div>
         <div className="flex items-center gap-2.5">
           <h1 className="text-[22px] font-bold text-[#0F172A]">Explore Industries</h1>
-          <Badge tone="blue">{INDUSTRIES.length} industries</Badge>
+          {hasData && <Badge tone="blue">{allIndustries.length} categories</Badge>}
         </div>
         <p className="text-[13px] text-[#64748B]">
-          Pick an industry preset to pre-configure your AutoML Studio experiment.
+          {hasData
+            ? 'Pick an industry category or create a new one for your active dataset.'
+            : 'Add or upload a dataset first to unlock industry presets and create custom categories.'}
         </p>
       </div>
 
-      <div className="relative max-w-[340px]">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search industries"
-          className="w-full pl-9 pr-3 py-2 bg-white border border-[#E2E8F0] rounded-[8px] text-[13px] focus:outline-none focus:border-[#2563EB]"
-        />
-      </div>
+      {!hasData ? (
+        <Card className="p-10 text-center space-y-3">
+          <div className="w-11 h-11 rounded-[10px] bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
+            <Layers className="w-5 h-5" />
+          </div>
+          <h2 className="text-[15px] font-semibold text-[#0F172A]">No datasets added yet</h2>
+          <p className="text-[12.5px] text-[#64748B] max-w-md mx-auto">
+            Explore Industries stays empty until you connect a database or upload a CSV dataset.
+          </p>
+          <div className="pt-1">
+            <Button
+              variant="primary"
+              onClick={() => {
+                setWorkspaceAndStage('data-setup', 2);
+                navigate('/workspace');
+              }}
+            >
+              Add Dataset
+            </Button>
+          </div>
+        </Card>
+      ) : (
+        <>
+          <Card className="p-4 flex flex-wrap items-end gap-3">
+            <div className="flex-1 min-w-[200px]">
+              <label className="text-[11.5px] font-medium text-[#475569]">Create new industry category (e.g., Grocery)</label>
+              <input
+                type="text"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="e.g. Grocery"
+                className="mt-1 w-full px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[8px] text-[13px] focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+            <div className="flex-[2] min-w-[240px]">
+              <label className="text-[11.5px] font-medium text-[#475569]">Description (optional)</label>
+              <input
+                type="text"
+                value={newDesc}
+                onChange={(e) => setNewDesc(e.target.value)}
+                placeholder="Demand forecasting, pricing, or shrinkage models"
+                className="mt-1 w-full px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[8px] text-[13px] focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+            <Button variant="primary" disabled={!newName.trim()} onClick={handleCreateCategory}>
+              + Create Category
+            </Button>
+          </Card>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {filtered.map((ind) => {
-          const Icon = ind.icon;
-          return (
-            <Card key={ind.id} className="p-5 flex flex-col justify-between gap-4">
-              <div className="space-y-2.5">
-                <div className="w-9 h-9 rounded-[8px] bg-blue-50 text-[#2563EB] flex items-center justify-center">
-                  <Icon className="w-4.5 h-4.5" />
-                </div>
-                <div>
-                  <h3 className="text-[14.5px] font-bold text-[#0F172A]">{ind.name}</h3>
-                  <p className="text-[12px] text-[#64748B] mt-1 leading-relaxed">{ind.desc}</p>
-                </div>
-                <div className="text-[11px] font-medium text-[#475569] capitalize">
-                  Default: {ind.defaultCat.replace('_', ' ')}
-                </div>
-              </div>
-              <Button
-                variant="primary"
-                className="w-full"
-                onClick={() => {
-                  setMLCategory(ind.defaultCat);
-                  setModelMeta({ businessDomain: ind.domain, modelName: `${ind.name} - V1` });
-                  setWorkspaceAndStage('data-setup', 1);
-                  navigate('/workspace');
-                }}
-              >
-                Explore Models
-              </Button>
-            </Card>
-          );
-        })}
-      </div>
+          <div className="relative max-w-[340px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search industries"
+              className="w-full pl-9 pr-3 py-2 bg-white border border-[#E2E8F0] rounded-[8px] text-[13px] focus:outline-none focus:border-[#2563EB]"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {filtered.map((ind) => {
+              const Icon = ind.icon;
+              return (
+                <Card key={ind.id} className="p-5 flex flex-col justify-between gap-4">
+                  <div className="space-y-2.5">
+                    <div className="w-9 h-9 rounded-[8px] bg-blue-50 text-[#2563EB] flex items-center justify-center">
+                      <Icon className="w-4.5 h-4.5" />
+                    </div>
+                    <div>
+                      <h3 className="text-[14.5px] font-bold text-[#0F172A]">{ind.name}</h3>
+                      <p className="text-[12px] text-[#64748B] mt-1 leading-relaxed">{ind.desc}</p>
+                    </div>
+                    <div className="text-[11px] font-medium text-[#475569] capitalize">
+                      Default: {ind.defaultCat.replace('_', ' ')}
+                    </div>
+                  </div>
+                  <Button
+                    variant="primary"
+                    className="w-full"
+                    onClick={() => {
+                      setMLCategory(ind.defaultCat);
+                      setModelMeta({ businessDomain: ind.domain, modelName: `${ind.name} - V1` });
+                      setWorkspaceAndStage('data-setup', 1);
+                      navigate('/workspace');
+                    }}
+                  >
+                    Explore Models
+                  </Button>
+                </Card>
+              );
+            })}
+          </div>
+        </>
+      )}
     </div>
   );
 }

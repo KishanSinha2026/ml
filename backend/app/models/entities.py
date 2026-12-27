@@ -127,6 +127,22 @@ class ChampionSelection(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class HoldoutReservation(Base):
+    __tablename__ = "holdout_reservations"
+
+    id = Column(String(64), primary_key=True)
+    content_fingerprint = Column(String(64), unique=True, nullable=False, index=True)
+    dataset_snapshot_id = Column(String(64), nullable=False, default="")
+    training_job_id = Column(String(64), nullable=False, index=True)
+    champion_run_id = Column(String(64), nullable=False, default="")
+    status = Column(String(32), nullable=False, default="reserved")
+    consumed = Column(Integer, nullable=False, default=0)
+    evaluation_result_json = Column(Text, default="{}")
+    error_message = Column(Text, default="")
+    reserved_at = Column(DateTime, default=datetime.utcnow)
+    evaluated_at = Column(DateTime, nullable=True)
+
+
 class RegisteredModelEntry(Base):
     __tablename__ = "registered_model_references"
 
