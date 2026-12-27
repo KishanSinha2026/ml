@@ -3030,6 +3030,8 @@ class ClusteringRequest(BaseModel):
     algorithms: list[str] = Field(default_factory=lambda: ["kmeans", "minibatch_kmeans", "gmm", "agglomerative", "dbscan"])
     n_clusters: int = Field(3, ge=2, le=20)
     random_seed: int = 42
+    optuna_enabled: bool = False
+    optuna_trials: int = Field(6, ge=2, le=30)
 
 
 @app.post(f"{settings.api_prefix}/automl/clustering/run")
@@ -3049,9 +3051,11 @@ def run_clustering_endpoint(req: ClusteringRequest, db: Session = Depends(get_db
             algorithms=req.algorithms,
             n_clusters=req.n_clusters,
             random_seed=req.random_seed,
+            optuna_enabled=req.optuna_enabled,
+            optuna_trials=req.optuna_trials,
         )
         res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
-        _audit(db, "clustering_completed", "dataset", req.table_name, f"snap={snap_id}, k={req.n_clusters}, models={len(res['models'])}")
+        _audit(db, "clustering_completed", "dataset", req.table_name, f"snap={snap_id}, k={req.n_clusters}, optuna={req.optuna_enabled}, models={len(res['models'])}")
         db.commit()
         return res
     except Exception as exc:
@@ -3068,6 +3072,10 @@ class AnomalyRequest(BaseModel):
     algorithms: list[str] = Field(default_factory=lambda: ["isolation_forest", "lof", "one_class_svm"])
     contamination: float = Field(0.05, ge=0.005, le=0.45)
     random_seed: int = 42
+    optuna_enabled: bool = False
+    optuna_trials: int = Field(6, ge=2, le=30)
+    label_column: str | None = None
+    optimization_metric: str | None = None
 
 
 @app.post(f"{settings.api_prefix}/automl/anomaly/run")
@@ -3087,9 +3095,13 @@ def run_anomaly_endpoint(req: AnomalyRequest, db: Session = Depends(get_db)):
             algorithms=req.algorithms,
             contamination=req.contamination,
             random_seed=req.random_seed,
+            optuna_enabled=req.optuna_enabled,
+            optuna_trials=req.optuna_trials,
+            label_column=req.label_column,
+            optimization_metric=req.optimization_metric,
         )
         res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
-        _audit(db, "anomaly_detection_completed", "dataset", req.table_name, f"snap={snap_id}, contamination={req.contamination}")
+        _audit(db, "anomaly_detection_completed", "dataset", req.table_name, f"snap={snap_id}, metric={res['optimization_metric']}, optuna={req.optuna_enabled}")
         db.commit()
         return res
     except Exception as exc:
@@ -3109,6 +3121,9 @@ class ForecastingRequest(BaseModel):
     cv_folds: int = Field(3, ge=2, le=8)
     test_size: float = Field(0.2, ge=0.1, le=0.4)
     random_seed: int = 42
+    optuna_enabled: bool = False
+    optuna_trials: int = Field(6, ge=2, le=30)
+    optimization_metric: str = "rmse"
 
 
 @app.post(f"{settings.api_prefix}/automl/forecasting/run")
@@ -3132,11 +3147,14 @@ def run_forecasting_endpoint(req: ForecastingRequest, db: Session = Depends(get_
             cv_folds=req.cv_folds,
             test_size=req.test_size,
             random_seed=req.random_seed,
+            optuna_enabled=req.optuna_enabled,
+            optuna_trials=req.optuna_trials,
+            optimization_metric=req.optimization_metric,
             mlflow_tracking_uri=settings.mlflow_tracking_uri,
             mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_forecasting_{req.table_name}",
         )
         res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
-        _audit(db, "forecasting_completed", "dataset", req.table_name, f"snap={snap_id}, target={req.target_column}, horizon={req.horizon}")
+        _audit(db, "forecasting_completed", "dataset", req.table_name, f"snap={snap_id}, target={req.target_column}, metric={req.optimization_metric}, optuna={req.optuna_enabled}")
         db.commit()
         return res
     except Exception as exc:
@@ -3155,6 +3173,9 @@ class RecommendationRequest(BaseModel):
     top_k: int = Field(5, ge=1, le=50)
     n_factors: int = Field(8, ge=1, le=64)
     random_seed: int = 42
+    optuna_enabled: bool = False
+    optuna_trials: int = Field(6, ge=2, le=30)
+    optimization_metric: str = "ndcg_at_k"
 
 
 @app.post(f"{settings.api_prefix}/automl/recommendation/run")
@@ -3177,11 +3198,14 @@ def run_recommendation_endpoint(req: RecommendationRequest, db: Session = Depend
             top_k=req.top_k,
             n_factors=req.n_factors,
             random_seed=req.random_seed,
+            optuna_enabled=req.optuna_enabled,
+            optuna_trials=req.optuna_trials,
+            optimization_metric=req.optimization_metric,
             mlflow_tracking_uri=settings.mlflow_tracking_uri,
             mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_recommendation_{req.table_name}",
         )
         res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
-        _audit(db, "recommendation_completed", "dataset", req.table_name, f"snap={snap_id}, user={req.user_column}, item={req.item_column}, k={req.top_k}")
+        _audit(db, "recommendation_completed", "dataset", req.table_name, f"snap={snap_id}, metric={req.optimization_metric}, optuna={req.optuna_enabled}")
         db.commit()
         return res
     except Exception as exc:

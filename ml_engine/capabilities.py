@@ -120,13 +120,13 @@ def build_capability_registry() -> dict[str, Any]:
     ]
 
     categories = {
-        "regression": {"available": sk_lin_ok and sk_ok, "serving_supported": True, "reason": "" if sk_ok else sk_err},
-        "classification": {"available": sk_lin_ok and sk_ok, "serving_supported": True, "reason": "" if sk_ok else sk_err},
-        "clustering": {"available": sk_cl_ok, "serving_supported": False, "reason": "Analytical unsupervised segmentation; non-predictive endpoints disabled." if sk_cl_ok else sk_cl_err},
-        "anomaly_detection": {"available": sk_ok, "serving_supported": False, "reason": "Unsupervised anomaly scoring; dedicated serving not yet enabled." if sk_ok else sk_err},
-        "association_rules": {"available": True, "serving_supported": False, "reason": "Analytical market-basket rule mining (non-predictive)."},
-        "forecasting": {"available": sk_lin_ok and sk_ok, "serving_supported": False, "reason": "Chronological lag-based ML forecasting (TimeSeriesSplit); batch/REST serving not yet enabled." if sk_ok else sk_err},
-        "recommendation": {"available": True, "serving_supported": False, "reason": "User-item collaborative filtering & SVD matrix factorization; dedicated REST serving not yet enabled."},
+        "regression": {"available": sk_lin_ok and sk_ok, "serving_supported": True, "optuna_supported": opt_ok, "optimization_metrics": ["r2", "rmse", "mae", "mape"], "reason": "" if sk_ok else sk_err},
+        "classification": {"available": sk_lin_ok and sk_ok, "serving_supported": True, "optuna_supported": opt_ok, "optimization_metrics": ["f1_weighted"], "reason": "" if sk_ok else sk_err},
+        "clustering": {"available": sk_cl_ok, "serving_supported": False, "optuna_supported": opt_ok and sk_cl_ok, "optimization_metrics": ["silhouette"], "reason": "Analytical unsupervised segmentation; non-predictive endpoints disabled." if sk_cl_ok else sk_cl_err},
+        "anomaly_detection": {"available": sk_ok, "serving_supported": False, "optuna_supported": opt_ok and sk_ok, "optimization_metrics": ["f1", "pr_auc", "unsupervised_score_margin"], "reason": "Unsupervised anomaly scoring; f1/pr_auc require ground-truth label_column." if sk_ok else sk_err},
+        "association_rules": {"available": True, "serving_supported": False, "optuna_supported": False, "optimization_metrics": [], "reason": "Analytical market-basket rule mining (non-predictive)."},
+        "forecasting": {"available": sk_lin_ok and sk_ok, "serving_supported": False, "optuna_supported": opt_ok and sk_ok, "optimization_metrics": ["rmse", "mae", "smape"], "reason": "Chronological lag-based ML forecasting (TimeSeriesSplit); batch/REST serving not yet enabled." if sk_ok else sk_err},
+        "recommendation": {"available": True, "serving_supported": False, "optuna_supported": opt_ok, "optimization_metrics": ["ndcg_at_k", "recall_at_k"], "reason": "User-item collaborative filtering & SVD matrix factorization; dedicated REST serving not yet enabled."},
     }
 
     return {

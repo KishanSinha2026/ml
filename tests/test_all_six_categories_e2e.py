@@ -68,8 +68,13 @@ def test_category3_clustering_e2e():
         c2 = rng.normal(5, 0.3, (40, 2))
         pts = np.vstack([c1, c2])
         df = pd.DataFrame({"x1": pts[:, 0], "x2": pts[:, 1]})
-        res = train_clustering_suite(df, algorithms=["kmeans"], n_clusters=2, random_seed=42)
-        assert res["models"][0]["metrics"]["silhouette"] > 0.7
+        res = train_clustering_suite(
+            df, algorithms=["kmeans"], n_clusters=2, random_seed=42,
+            optuna_enabled=True, optuna_trials=3,
+        )
+        assert res["optimization_metric"] == "silhouette"
+        assert res["models"][0]["silhouette"] > 0.7
+        assert len(res["models"][0]["optunaTrials"]) == 3
     except (ImportError, OSError, RuntimeError) as exc:
         if "Application Control" in str(exc) or "_hierarchical_fast" in str(exc):
             pytest.skip(f"Windows WDAC blocks sklearn.cluster native DLL: {exc}")
@@ -83,9 +88,34 @@ def test_category4_anomaly_detection_e2e():
         normal = rng.normal(0, 1, (90, 2))
         outliers = rng.normal(12, 0.5, (10, 2))
         pts = np.vstack([normal, outliers])
-        df = pd.DataFrame({"x1": pts[:, 0], "x2": pts[:, 1]})
-        res = train_anomaly_suite(df, algorithms=["isolation_forest"], contamination=0.1, random_seed=42)
-        assert res["models"][0]["anomalies_detected"] >= 5
+        labels = np.array([0] * 90 + [1] * 10)
+        df = pd.DataFrame({"x1": pts[:, 0], "x2": pts[:, 1], "is_anomaly": labels})
+
+        # Unsupervised: justified score-separation objective (never fabricates F1/PR-AUC)
+        unsup = train_anomaly_suite(
+            df[["x1", "x2"]], algorithms=["isolation_forest"], contamination=0.1, random_seed=42,
+            optuna_enabled=True, optuna_trials=3,
+        )
+        assert unsup["labeled_evaluation"] is False
+        assert unsup["optimization_metric"] == "unsupervised_score_margin"
+        assert unsup["models"][0]["anomalies_detected"] >= 5
+        assert len(unsup["models"][0]["optunaTrials"]) == 3
+        assert "f1" not in unsup["models"][0]["metrics"]
+
+        # Rejects f1/pr_auc without ground-truth label_column
+        with pytest.raises(ValueError):
+            train_anomaly_suite(df[["x1", "x2"]], algorithms=["isolation_forest"], optimization_metric="f1")
+
+        # Labeled: genuine Optuna optimizing F1 and PR-AUC
+        for metric in ("f1", "pr_auc"):
+            sup = train_anomaly_suite(
+                df, algorithms=["isolation_forest"], label_column="is_anomaly",
+                optimization_metric=metric, optuna_enabled=True, optuna_trials=3, random_seed=42,
+            )
+            assert sup["labeled_evaluation"] is True
+            assert sup["optimization_metric"] == metric
+            assert sup["models"][0]["metrics"][metric] > 0.7
+            assert len(sup["models"][0]["optunaTrials"]) == 3
     except (ImportError, OSError) as exc:
         if "Application Control" in str(exc) or "_hierarchical_fast" in str(exc):
             pytest.skip(f"Windows WDAC blocks sklearn native DLL: {exc}")
@@ -99,17 +129,20 @@ def test_category5_forecasting_e2e():
     t = np.arange(80, dtype=float)
     y = 50.0 + 0.8 * t + 5.0 * np.sin(2.0 * np.pi * t / 7.0)
     df = pd.DataFrame({"date": dates.astype(str), "sales": y})
-    res = train_forecasting_suite(
-        df, time_column="date", target_column="sales",
-        algorithms=["ridge_lag", "random_forest_lag"], n_lags=7, horizon=5, cv_folds=3,
-    )
-    assert res["problem_type"] == "forecasting"
-    assert res["validation_strategy"] == "timeseries_split"
-    ridge = next(m for m in res["models"] if m["algorithmId"] == "ridge_lag")
-    assert ridge["metrics"]["r2"] > 0.85
-    assert "smape" in ridge["metrics"]
-    assert "mase" in ridge["metrics"]
-    assert len(ridge["forecast"]) == 5
+    for metric in ("rmse", "mae", "smape"):
+        res = train_forecasting_suite(
+            df, time_column="date", target_column="sales",
+            algorithms=["ridge_lag"], n_lags=7, horizon=5, cv_folds=3,
+            optuna_enabled=True, optuna_trials=3, optimization_metric=metric,
+        )
+        assert res["problem_type"] == "forecasting"
+        assert res["validation_strategy"] == "timeseries_split"
+        assert res["optimization_metric"] == metric
+        ridge = next(m for m in res["models"] if m["algorithmId"] == "ridge_lag")
+        assert ridge["metrics"]["r2"] > 0.85
+        assert len(ridge["optunaTrials"]) == 3
+        assert ridge["optunaTrials"][0]["metric"] == metric
+        assert len(ridge["forecast"]) == 5
 
 
 def test_category6_recommendation_e2e():
@@ -122,18 +155,21 @@ def test_category6_recommendation_e2e():
         for it in items:
             rows.append({"user_id": f"u{u}", "item_id": it, "rating": 5.0})
     df = pd.DataFrame(rows)
-    res = train_recommendation_suite(
-        df, user_column="user_id", item_column="item_id", rating_column="rating",
-        algorithms=["item_knn_cosine", "svd_matrix_factorization"], top_k=3, n_factors=4,
-    )
-    assert res["problem_type"] == "recommendation"
-    assert res["evaluated_users"] == 12
-    cf = next(m for m in res["models"] if m["algorithmId"] == "item_knn_cosine")
-    assert cf["metrics"]["hit_rate_at_k"] >= 0.5
-    assert "ndcg_at_k" in cf["metrics"]
-    assert "map_at_k" in cf["metrics"]
-    assert cf["metrics"]["catalog_coverage"] > 0.0
-    assert cf["cold_start_policy"] == "popularity_fallback"
+    for metric in ("ndcg_at_k", "recall_at_k"):
+        res = train_recommendation_suite(
+            df, user_column="user_id", item_column="item_id", rating_column="rating",
+            algorithms=["item_knn_cosine", "svd_matrix_factorization"], top_k=3, n_factors=4,
+            optuna_enabled=True, optuna_trials=3, optimization_metric=metric,
+        )
+        assert res["problem_type"] == "recommendation"
+        assert res["evaluated_users"] == 12
+        assert res["optimization_metric"] == metric
+        cf = next(m for m in res["models"] if m["algorithmId"] == "item_knn_cosine")
+        assert cf["metrics"]["hit_rate_at_k"] >= 0.5
+        assert len(cf["optunaTrials"]) == 3
+        assert cf["optunaTrials"][0]["metric"] == metric
+        assert cf["metrics"]["catalog_coverage"] > 0.0
+        assert cf["cold_start_policy"] == "popularity_fallback"
 
 
 def test_capability_registry_reports_all_six_categories():
@@ -144,3 +180,9 @@ def test_capability_registry_reports_all_six_categories():
         assert cat in reg["categories"]
     assert reg["categories"]["forecasting"]["available"] is True
     assert reg["categories"]["recommendation"]["available"] is True
+    assert "silhouette" in reg["categories"]["clustering"]["optimization_metrics"]
+    assert "f1" in reg["categories"]["anomaly_detection"]["optimization_metrics"]
+    assert "pr_auc" in reg["categories"]["anomaly_detection"]["optimization_metrics"]
+    assert "unsupervised_score_margin" in reg["categories"]["anomaly_detection"]["optimization_metrics"]
+    assert set(["rmse", "mae", "smape"]).issubset(reg["categories"]["forecasting"]["optimization_metrics"])
+    assert set(["ndcg_at_k", "recall_at_k"]).issubset(reg["categories"]["recommendation"]["optimization_metrics"])

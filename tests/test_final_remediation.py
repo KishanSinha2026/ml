@@ -174,8 +174,9 @@ def test_snapshot_lineage_feedback_and_dedicated_monitoring_run(monkeypatch):
                 req_ids.append((pr.json()["request_id"], 4.0 * (10.0 + i) + 1.25))
 
             mon_before = c.get(f"/api/v1/monitoring?deployment_id={dep_id}").json()
-            # Immutable snapshot MUST still have 100 rows and normal x1 (NOT 999999!)
-            assert mon_before["drift"]["reference_rows"] == 100
+            # Drift reference uses the immutable 70% training partition (70 of 100 rows), NOT mutated source rows!
+            assert mon_before["drift"]["reference_rows"] == 70
+            assert mon_before["drift"].get("reference_scope") in (None, "training_partition")
             assert mon_before["performance_drift"]["status"] == "insufficient_ground_truth"
 
             # Record 5 real ground-truth outcomes

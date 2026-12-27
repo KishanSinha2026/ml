@@ -498,14 +498,17 @@ export const api = {
     algorithms?: string[];
     n_clusters: number;
     random_seed?: number;
+    optuna_enabled?: boolean;
+    optuna_trials?: number;
   }) =>
     apiFetch<{
       problem_type: string;
       engine: string;
       dataset_snapshot_id?: string;
+      optimization_metric?: string;
       rows: number;
       duration_ms: number;
-      models: Array<{ algorithmId: string; name: string; metrics: Record<string, number | null>; durationMs: number }>;
+      models: Array<{ algorithmId: string; name: string; silhouette?: number | null; metrics?: Record<string, number | null>; hyperparameters?: Record<string, unknown>; optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric: string }>; durationMs: number }>;
     }>('/automl/clustering/run', { method: 'POST', body: JSON.stringify(payload) }),
   runAnomaly: (payload: {
     connection_id: string;
@@ -517,14 +520,20 @@ export const api = {
     algorithms?: string[];
     contamination: number;
     random_seed?: number;
+    optuna_enabled?: boolean;
+    optuna_trials?: number;
+    label_column?: string;
+    optimization_metric?: string;
   }) =>
     apiFetch<{
       problem_type: string;
       engine: string;
       dataset_snapshot_id?: string;
+      optimization_metric?: string;
+      labeled_evaluation?: boolean;
       rows: number;
       duration_ms: number;
-      models: Array<{ algorithmId: string; name: string; anomalies_detected: number; anomaly_rate_pct: number; score_mean: number; score_p95: number; durationMs: number }>;
+      models: Array<{ algorithmId: string; name: string; anomalies_detected: number; anomaly_rate_pct: number; score_mean: number; score_p95: number; objective_score?: number; hyperparameters?: Record<string, unknown>; optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric: string }>; durationMs: number }>;
     }>('/automl/anomaly/run', { method: 'POST', body: JSON.stringify(payload) }),
   runForecasting: (payload: {
     connection_id: string;
@@ -539,6 +548,9 @@ export const api = {
     cv_folds: number;
     test_size?: number;
     random_seed?: number;
+    optuna_enabled?: boolean;
+    optuna_trials?: number;
+    optimization_metric?: 'rmse' | 'mae' | 'smape';
   }) =>
     apiFetch<{
       problem_type: string;
@@ -546,10 +558,11 @@ export const api = {
       experiment_id: string;
       parent_run_id: string;
       dataset_snapshot_id?: string;
+      optimization_metric?: string;
       n_timestamps: number;
       horizon: number;
       duration_ms: number;
-      models: Array<{ algorithmId: string; name: string; isBaseline: boolean; runId: string; pyfuncUri?: string | null; metrics: Record<string, number | null>; forecast: number[]; rank: number }>;
+      models: Array<{ algorithmId: string; name: string; isBaseline: boolean; runId: string; pyfuncUri?: string | null; metrics: Record<string, number | null>; hyperparameters?: Record<string, unknown>; optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric: string }>; forecast: number[]; rank: number }>;
     }>('/automl/forecasting/run', { method: 'POST', body: JSON.stringify(payload) }),
   runRecommendation: (payload: {
     connection_id: string;
@@ -563,6 +576,9 @@ export const api = {
     top_k: number;
     n_factors?: number;
     random_seed?: number;
+    optuna_enabled?: boolean;
+    optuna_trials?: number;
+    optimization_metric?: 'ndcg_at_k' | 'recall_at_k';
   }) =>
     apiFetch<{
       problem_type: string;
@@ -570,12 +586,13 @@ export const api = {
       experiment_id: string;
       parent_run_id: string;
       dataset_snapshot_id?: string;
+      optimization_metric?: string;
       n_users: number;
       n_items: number;
       evaluated_users: number;
       top_k: number;
       duration_ms: number;
-      models: Array<{ algorithmId: string; name: string; isBaseline: boolean; runId: string; pyfuncUri?: string | null; metrics: Record<string, number | null>; sample_recommendations?: Array<{ user: string; items: Array<{ item: string; score: number }> }>; rank: number }>;
+      models: Array<{ algorithmId: string; name: string; isBaseline: boolean; runId: string; pyfuncUri?: string | null; metrics: Record<string, number | null>; hyperparameters?: Record<string, unknown>; optunaTrials?: Array<{ number: number; params: Record<string, unknown>; score: number; metric: string }>; sample_recommendations?: Array<{ user: string; items: Array<{ item: string; score: number }> }>; rank: number }>;
     }>('/automl/recommendation/run', { method: 'POST', body: JSON.stringify(payload) }),
 
   // Real Validation, Preprocessing Preview & ProvAI Suggestion Chat

@@ -648,6 +648,8 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
           n_clusters: 3,
           random_seed: s.randomSeed,
+          optuna_enabled: s.optunaEnabled,
+          optuna_trials: s.optunaTrials,
         });
         set({
           isTraining: false,
@@ -657,11 +659,12 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           trainingRunComplete: true,
           workflowStatus: 'Evaluated',
           categoryRunResult: { category: 'clustering', data: res },
-          trainingLogs: [`Clustering completed: ${res.models.length} algorithm(s) across ${res.rows} rows (snapshot ${res.dataset_snapshot_id || 'auto'}).`],
+          trainingLogs: [`Clustering completed: ${res.models.length} algorithm(s) across ${res.rows} rows (metric=${res.optimization_metric || 'silhouette'}, optuna=${s.optunaEnabled}, snapshot ${res.dataset_snapshot_id || 'auto'}).`],
         });
         return;
       }
       if (s.mlCategory === 'anomaly_detection') {
+        const anomMetric = s.targetColumn && ['f1', 'pr_auc'].includes(s.optimizationMetric) ? s.optimizationMetric : undefined;
         const res = await api.runAnomaly({
           connection_id: s.selectedConnectionId,
           schema_name: s.selectedSchema,
@@ -672,6 +675,10 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
           contamination: 0.05,
           random_seed: s.randomSeed,
+          optuna_enabled: s.optunaEnabled,
+          optuna_trials: s.optunaTrials,
+          label_column: s.targetColumn || undefined,
+          optimization_metric: anomMetric,
         });
         set({
           isTraining: false,
@@ -681,7 +688,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           trainingRunComplete: true,
           workflowStatus: 'Evaluated',
           categoryRunResult: { category: 'anomaly_detection', data: res },
-          trainingLogs: [`Anomaly detection completed: ${res.models.length} algorithm(s) across ${res.rows} rows (snapshot ${res.dataset_snapshot_id || 'auto'}).`],
+          trainingLogs: [`Anomaly detection completed: ${res.models.length} algorithm(s) across ${res.rows} rows (metric=${res.optimization_metric || 'unsupervised_score_margin'}, labeled=${Boolean(res.labeled_evaluation)}, optuna=${s.optunaEnabled}).`],
         });
         return;
       }
@@ -689,6 +696,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         if (!s.timeColumn || !s.targetColumn) {
           throw new Error('Forecasting requires both a Time column and a Target column.');
         }
+        const fcMetric = (['rmse', 'mae', 'smape'].includes(s.optimizationMetric) ? s.optimizationMetric : 'rmse') as 'rmse' | 'mae' | 'smape';
         const res = await api.runForecasting({
           connection_id: s.selectedConnectionId,
           schema_name: s.selectedSchema,
@@ -702,6 +710,9 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           cv_folds: Math.min(5, Math.max(2, s.cvFolds)),
           test_size: s.testPct / 100,
           random_seed: s.randomSeed,
+          optuna_enabled: s.optunaEnabled,
+          optuna_trials: s.optunaTrials,
+          optimization_metric: fcMetric,
         });
         set({
           isTraining: false,
@@ -711,7 +722,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           trainingRunComplete: true,
           workflowStatus: 'Evaluated',
           categoryRunResult: { category: 'forecasting', data: res },
-          trainingLogs: [`Forecasting completed: ${res.models.length} model(s), horizon=${res.horizon}, MLflow exp=${res.experiment_id}.`],
+          trainingLogs: [`Forecasting completed: ${res.models.length} model(s), horizon=${res.horizon}, metric=${res.optimization_metric || fcMetric}, optuna=${s.optunaEnabled}, MLflow exp=${res.experiment_id}.`],
         });
         return;
       }
@@ -719,6 +730,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         if (!s.entityIdColumn || !s.itemColumn) {
           throw new Error('Recommendation requires both a User ID column and an Item column.');
         }
+        const recMetric = (['ndcg_at_k', 'recall_at_k'].includes(s.optimizationMetric) ? s.optimizationMetric : 'ndcg_at_k') as 'ndcg_at_k' | 'recall_at_k';
         const res = await api.runRecommendation({
           connection_id: s.selectedConnectionId,
           schema_name: s.selectedSchema,
@@ -730,6 +742,9 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
           top_k: 5,
           random_seed: s.randomSeed,
+          optuna_enabled: s.optunaEnabled,
+          optuna_trials: s.optunaTrials,
+          optimization_metric: recMetric,
         });
         set({
           isTraining: false,
@@ -739,7 +754,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           trainingRunComplete: true,
           workflowStatus: 'Evaluated',
           categoryRunResult: { category: 'recommendation', data: res },
-          trainingLogs: [`Recommendation completed: ${res.models.length} model(s), top_k=${res.top_k}, evaluated_users=${res.evaluated_users}, MLflow exp=${res.experiment_id}.`],
+          trainingLogs: [`Recommendation completed: ${res.models.length} model(s), top_k=${res.top_k}, metric=${res.optimization_metric || recMetric}, optuna=${s.optunaEnabled}, MLflow exp=${res.experiment_id}.`],
         });
         return;
       }

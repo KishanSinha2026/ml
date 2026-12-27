@@ -240,7 +240,10 @@ def run_feature_selection(
     elif method == "lasso":
         Xs = StandardScaler().fit_transform(X_raw)
         if is_cls:
-            est = LogisticRegression(penalty="l1", solver="liblinear", C=0.5, random_state=random_seed, max_iter=500).fit(Xs, y)
+            try:
+                est = LogisticRegression(l1_ratio=1.0, solver="liblinear", alpha=2.0, random_state=random_seed, max_iter=500).fit(Xs, y)
+            except TypeError:
+                est = LogisticRegression(penalty="l1", solver="liblinear", C=0.5, random_state=random_seed, max_iter=500).fit(Xs, y)
             coefs = np.mean(np.abs(est.coef_), axis=0)
         else:
             est = Lasso(alpha=max(1e-4, threshold or 0.1), random_state=random_seed, max_iter=2000).fit(Xs, y)

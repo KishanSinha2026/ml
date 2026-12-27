@@ -75,9 +75,16 @@ def train_recommendation_suite(
     top_k: int = 5,
     n_factors: int = 8,
     random_seed: int = 42,
+    optuna_enabled: bool = False,
+    optuna_trials: int = 6,
+    optimization_metric: str = "ndcg_at_k",
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_recommendation",
 ) -> dict[str, Any]:
+    if optimization_metric not in ("ndcg_at_k", "recall_at_k"):
+        raise ValueError(f"Unsupported recommendation optimization_metric '{optimization_metric}'. Choose one of: ndcg_at_k, recall_at_k.")
+    opt_metric = optimization_metric
+
     t0 = time.perf_counter()
     for col in (user_column, item_column):
         if col not in df.columns:
@@ -118,6 +125,39 @@ def train_recommendation_suite(
     if not holdout_by_user:
         raise ValueError("No users have >= 2 distinct item interactions for holdout evaluation.")
 
+    # Leakage-safe inner validation split carved STRICTLY from train_mat for Optuna tuning
+    inner_train_mat = train_mat.copy()
+    inner_val_by_user: dict[int, set[int]] = {}
+    if optuna_enabled and int(optuna_trials) >= 2:
+        inner_rng = np.random.default_rng(random_seed + 101)
+        for u_int in range(len(users)):
+            pos_items = np.where(train_mat[u_int] > 0)[0]
+            if len(pos_items) >= 2:
+                pick_i = int(pos_items[int(inner_rng.integers(0, len(pos_items)))])
+                inner_val_by_user[u_int] = {pick_i}
+                inner_train_mat[u_int, pick_i] = 0.0
+
+    def _fit_scores(aid: str, mat: np.ndarray, p: dict[str, Any] | None = None) -> np.ndarray:
+        hp = p or {}
+        if aid == "popularity_baseline":
+            return np.tile(mat.sum(axis=0), (len(users), 1))
+        if aid == "item_knn_cosine":
+            norms = np.linalg.norm(mat, axis=0, keepdims=True)
+            normed = np.divide(mat, np.where(norms == 0, 1.0, norms))
+            sim = normed.T @ normed
+            np.fill_diagonal(sim, 0.0)
+            top_nb = hp.get("top_neighbors")
+            if top_nb is not None and 1 <= int(top_nb) < sim.shape[1]:
+                pruned = np.zeros_like(sim)
+                for col_i in range(sim.shape[1]):
+                    idx = np.argsort(sim[:, col_i])[::-1][:int(top_nb)]
+                    pruned[idx, col_i] = sim[idx, col_i]
+                sim = pruned
+            return mat @ sim
+        k_fac = max(1, min(int(hp.get("n_factors", n_factors)), min(mat.shape) - 1))
+        u_s, s_vals, vt_s = np.linalg.svd(mat, full_matrices=False)
+        return (u_s[:, :k_fac] * s_vals[:k_fac]) @ vt_s[:k_fac, :]
+
     requested = [a for a in (algorithms or ["item_knn_cosine", "svd_matrix_factorization"]) if a != "popularity_baseline"]
     unsupported = [a for a in requested if a not in SUPPORTED_RECOMMENDERS]
     if unsupported:
@@ -137,23 +177,39 @@ def train_recommendation_suite(
     try:
         if parent_ctx is not None:
             parent_run_id = parent_ctx.__enter__().info.run_id
-            mlflow.log_params({"user_column": user_column, "item_column": item_column, "top_k": int(top_k), "n_users": len(users), "n_items": len(items)})
+            mlflow.log_params({
+                "user_column": user_column, "item_column": item_column, "top_k": int(top_k),
+                "n_users": len(users), "n_items": len(items),
+                "optimization_metric": opt_metric, "optuna_enabled": bool(optuna_enabled),
+            })
 
         for aid, is_base in plan:
             mt0 = time.perf_counter()
-            if aid == "popularity_baseline":
-                item_pop = train_mat.sum(axis=0)
-                score_mat = np.tile(item_pop, (len(users), 1))
-            elif aid == "item_knn_cosine":
-                norms = np.linalg.norm(train_mat, axis=0, keepdims=True)
-                normed = np.divide(train_mat, np.where(norms == 0, 1.0, norms))
-                sim = normed.T @ normed
-                np.fill_diagonal(sim, 0.0)
-                score_mat = train_mat @ sim
-            else:
-                k_fac = max(1, min(int(n_factors), min(train_mat.shape) - 1))
-                u_s, s_vals, vt_s = np.linalg.svd(train_mat, full_matrices=False)
-                score_mat = (u_s[:, :k_fac] * s_vals[:k_fac]) @ vt_s[:k_fac, :]
+            best_params: dict[str, Any] = {}
+            optuna_history: list[dict[str, Any]] = []
+            if not is_base and optuna_enabled and int(optuna_trials) >= 2 and inner_val_by_user:
+                import optuna
+                optuna.logging.set_verbosity(optuna.logging.WARNING)
+                study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
+
+                def _rec_obj(trial):
+                    tp: dict[str, Any] = {}
+                    if aid == "item_knn_cosine":
+                        max_nb = max(2, min(30, len(items) - 1))
+                        tp["top_neighbors"] = trial.suggest_int("top_neighbors", 2, max_nb)
+                    else:
+                        max_f = max(2, min(32, min(inner_train_mat.shape) - 1))
+                        tp["n_factors"] = trial.suggest_int("n_factors", 1, max_f)
+                    iv_scores = _fit_scores(aid, inner_train_mat, tp)
+                    iv_metrics = _eval_topk(users, items, inner_train_mat, iv_scores, inner_val_by_user, top_k)
+                    sc = float(iv_metrics[opt_metric])
+                    optuna_history.append({"number": trial.number, "params": tp, "score": round(sc, 4), "metric": opt_metric})
+                    return sc
+
+                study.optimize(_rec_obj, n_trials=int(optuna_trials))
+                best_params = dict(study.best_params or {})
+
+            score_mat = _fit_scores(aid, train_mat, best_params)
 
             metrics = _eval_topk(users, items, train_mat, score_mat, holdout_by_user, top_k)
             pop_order = np.argsort(train_mat.sum(axis=0))[::-1]
@@ -173,6 +229,11 @@ def train_recommendation_suite(
                 with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as ch:
                     run_id = ch.info.run_id
                     mlflow.log_metrics(metrics)
+                    if best_params:
+                        mlflow.log_params({f"hp_{k}": v for k, v in best_params.items()})
+                    if optuna_history:
+                        mlflow.log_param("optuna_trials", len(optuna_history))
+                        mlflow.log_dict(optuna_history, "diagnostics/optuna_trials.json")
                     mlflow.log_dict({"cold_start_policy": "popularity_fallback", "sample_recommendations": sample_recs}, "evaluation/recommendations.json")
                     # Log genuine MLflow PyFunc preserving mappings, fitted matrix, and cold-start popularity fallback
                     u_index = {u: i for i, u in enumerate(users)}
@@ -223,12 +284,15 @@ def train_recommendation_suite(
                 "runId": run_id,
                 "pyfuncUri": pyfunc_uri,
                 "metrics": metrics,
+                "hyperparameters": best_params,
+                "optunaTrials": optuna_history,
+                "optimization_metric": opt_metric,
                 "sample_recommendations": sample_recs,
                 "cold_start_policy": "popularity_fallback",
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
             })
 
-        results.sort(key=lambda r: (1 if r["isBaseline"] else 0, -r["metrics"]["hit_rate_at_k"], -r["metrics"]["precision_at_k"]))
+        results.sort(key=lambda r: (1 if r["isBaseline"] else 0, -r["metrics"][opt_metric], -r["metrics"]["hit_rate_at_k"]))
         for i, r in enumerate(results):
             r["rank"] = i + 1
     finally:
@@ -248,6 +312,8 @@ def train_recommendation_suite(
         "n_items": len(items),
         "evaluated_users": len(holdout_by_user),
         "top_k": int(top_k),
+        "optimization_metric": opt_metric,
+        "optuna_enabled": bool(optuna_enabled),
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
         "models": results,
     }

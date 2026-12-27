@@ -73,6 +73,9 @@ def train_forecasting_suite(
     cv_folds: int = 3,
     test_size: float = 0.2,
     random_seed: int = 42,
+    optuna_enabled: bool = False,
+    optuna_trials: int = 6,
+    optimization_metric: str = "rmse",
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_forecasting",
 ) -> dict[str, Any]:
@@ -81,6 +84,10 @@ def train_forecasting_suite(
     from sklearn.model_selection import TimeSeriesSplit
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import StandardScaler
+
+    if optimization_metric not in ("rmse", "mae", "smape"):
+        raise ValueError(f"Unsupported forecasting optimization_metric '{optimization_metric}'. Choose one of: rmse, mae, smape.")
+    opt_metric = optimization_metric
 
     t0 = time.perf_counter()
     if time_column not in df.columns or target_column not in df.columns:
@@ -113,14 +120,44 @@ def train_forecasting_suite(
         raise ValueError(f"Unsupported forecasting algorithm(s): {unsupported}. Supported: {list(SUPPORTED_FORECASTERS.keys())}")
     plan = [("naive_last", True)] + [(a, False) for a in requested]
 
-    def _build_model(aid: str):
+    def _build_model(aid: str, p: dict[str, Any] | None = None):
+        hp = p or {}
         if aid == "ridge_lag":
-            return Pipeline([("scaler", StandardScaler()), ("model", Ridge(alpha=1.0))])
+            return Pipeline([("scaler", StandardScaler()), ("model", Ridge(alpha=float(hp.get("alpha", 1.0))))])
         if aid == "random_forest_lag":
-            return RandomForestRegressor(n_estimators=60, max_depth=6, random_state=random_seed)
+            return RandomForestRegressor(
+                n_estimators=int(hp.get("n_estimators", 60)),
+                max_depth=int(hp.get("max_depth", 6)),
+                min_samples_leaf=int(hp.get("min_samples_leaf", 1)),
+                random_state=random_seed,
+            )
         if aid == "gradient_boosting_lag":
-            return GradientBoostingRegressor(n_estimators=60, max_depth=3, learning_rate=0.08, random_state=random_seed)
+            return GradientBoostingRegressor(
+                n_estimators=int(hp.get("n_estimators", 60)),
+                max_depth=int(hp.get("max_depth", 3)),
+                learning_rate=float(hp.get("learning_rate", 0.08)),
+                random_state=random_seed,
+            )
         return None
+
+    def _cv_eval(aid: str, p: dict[str, Any] | None = None) -> dict[str, float]:
+        maes, rmses, smapes = [], [], []
+        for tr, va in tscv.split(X_train):
+            est_f = _build_model(aid, p)
+            est_f.fit(X_train[tr], y_train[tr])
+            pr = est_f.predict(X_train[va])
+            fm = _metrics(y_train[va], pr)
+            maes.append(fm["mae"])
+            rmses.append(fm["rmse"])
+            if fm["smape"] is not None:
+                smapes.append(fm["smape"])
+        return {
+            "cv_mae_mean": round(float(np.mean(maes)), 4),
+            "cv_mae_std": round(float(np.std(maes)), 4),
+            "cv_rmse_mean": round(float(np.mean(rmses)), 4),
+            "cv_rmse_std": round(float(np.std(rmses)), 4),
+            "cv_smape_mean": round(float(np.mean(smapes)), 4) if smapes else 0.0,
+        }
 
     exp_id = ""
     if mlflow_tracking_uri:
@@ -135,23 +172,63 @@ def train_forecasting_suite(
     try:
         if parent_ctx is not None:
             parent_run_id = parent_ctx.__enter__().info.run_id
-            mlflow.log_params({"time_column": time_column, "target_column": target_column, "n_lags": eff_lags, "horizon": int(horizon), "cv_folds": eff_folds})
+            mlflow.log_params({
+                "time_column": time_column, "target_column": target_column,
+                "n_lags": eff_lags, "horizon": int(horizon), "cv_folds": eff_folds,
+                "optimization_metric": opt_metric, "optuna_enabled": bool(optuna_enabled),
+            })
 
         in_sample_naive_mae = float(np.mean(np.abs(np.diff(y_train)))) if len(y_train) >= 2 else None
         for aid, is_base in plan:
             mt0 = time.perf_counter()
+            best_params: dict[str, Any] = {}
+            optuna_history: list[dict[str, Any]] = []
             if is_base:
-                cv_maes = [float(np.mean(np.abs(y_train[va] - X_train[va, 0]))) for _, va in tscv.split(X_train)]
+                b_maes, b_rmses, b_smapes = [], [], []
+                for _, va in tscv.split(X_train):
+                    bm = _metrics(y_train[va], X_train[va, 0])
+                    b_maes.append(bm["mae"])
+                    b_rmses.append(bm["rmse"])
+                    if bm["smape"] is not None:
+                        b_smapes.append(bm["smape"])
+                cv_stats = {
+                    "cv_mae_mean": round(float(np.mean(b_maes)), 4),
+                    "cv_mae_std": round(float(np.std(b_maes)), 4),
+                    "cv_rmse_mean": round(float(np.mean(b_rmses)), 4),
+                    "cv_rmse_std": round(float(np.std(b_rmses)), 4),
+                    "cv_smape_mean": round(float(np.mean(b_smapes)), 4) if b_smapes else 0.0,
+                }
                 hold_pred = X_hold[:, 0]
                 history = list(values[-eff_lags:])
                 future_preds = [round(float(history[-1]), 4) for _ in range(max(1, int(horizon)))]
             else:
-                cv_maes = []
-                for tr, va in tscv.split(X_train):
-                    est_f = _build_model(aid)
-                    est_f.fit(X_train[tr], y_train[tr])
-                    cv_maes.append(float(np.mean(np.abs(y_train[va] - est_f.predict(X_train[va])))))
-                est = _build_model(aid)
+                if optuna_enabled and int(optuna_trials) >= 2:
+                    import optuna
+                    optuna.logging.set_verbosity(optuna.logging.WARNING)
+                    study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=random_seed))
+
+                    def _fc_obj(trial):
+                        tp: dict[str, Any] = {}
+                        if aid == "ridge_lag":
+                            tp["alpha"] = trial.suggest_float("alpha", 0.01, 50.0, log=True)
+                        elif aid == "random_forest_lag":
+                            tp["n_estimators"] = trial.suggest_int("n_estimators", 30, 120, step=15)
+                            tp["max_depth"] = trial.suggest_int("max_depth", 2, 10)
+                            tp["min_samples_leaf"] = trial.suggest_int("min_samples_leaf", 1, 6)
+                        else:
+                            tp["n_estimators"] = trial.suggest_int("n_estimators", 30, 120, step=15)
+                            tp["max_depth"] = trial.suggest_int("max_depth", 2, 5)
+                            tp["learning_rate"] = trial.suggest_float("learning_rate", 0.02, 0.2, log=True)
+                        st = _cv_eval(aid, tp)
+                        sc = float(st[f"cv_{opt_metric}_mean"])
+                        optuna_history.append({"number": trial.number, "params": tp, "score": round(sc, 4), "metric": opt_metric})
+                        return sc
+
+                    study.optimize(_fc_obj, n_trials=int(optuna_trials))
+                    best_params = dict(study.best_params or {})
+
+                cv_stats = _cv_eval(aid, best_params)
+                est = _build_model(aid, best_params)
                 est.fit(X_train, y_train)
                 hold_pred = est.predict(X_hold)
                 # Recursive multi-step forecast using ONLY past + own predicted values
@@ -165,17 +242,18 @@ def train_forecasting_suite(
                     buf.append(nxt)
 
             hold_m = _metrics(y_hold, hold_pred, in_sample_naive_mae=in_sample_naive_mae)
-            metrics = {
-                **hold_m,
-                "cv_mae_mean": round(float(np.mean(cv_maes)), 4),
-                "cv_mae_std": round(float(np.std(cv_maes)), 4),
-            }
+            metrics = {**hold_m, **cv_stats}
             run_id = ""
             pyfunc_uri = None
             if mlflow_tracking_uri:
                 with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as ch:
                     run_id = ch.info.run_id
-                    mlflow.log_metrics({k: v for k, v in metrics.items() if v is not None})
+                    mlflow.log_metrics({k: float(v) for k, v in metrics.items() if isinstance(v, (int, float)) and not isinstance(v, bool)})
+                    if best_params:
+                        mlflow.log_params({f"hp_{k}": v for k, v in best_params.items()})
+                    if optuna_history:
+                        mlflow.log_param("optuna_trials", len(optuna_history))
+                        mlflow.log_dict(optuna_history, "diagnostics/optuna_trials.json")
                     mlflow.log_dict({"horizon": int(horizon), "forecast": future_preds}, "evaluation/forecast.json")
                     # Log genuine MLflow PyFunc preserving lag history & recursive forecasting state
                     tail_hist = [float(v) for v in values[-eff_lags:]]
@@ -223,11 +301,14 @@ def train_forecasting_suite(
                 "runId": run_id,
                 "pyfuncUri": pyfunc_uri,
                 "metrics": metrics,
+                "hyperparameters": best_params,
+                "optunaTrials": optuna_history,
+                "optimization_metric": opt_metric,
                 "forecast": future_preds,
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
             })
 
-        results.sort(key=lambda r: (1 if r["isBaseline"] else 0, r["metrics"]["cv_mae_mean"]))
+        results.sort(key=lambda r: (1 if r["isBaseline"] else 0, r["metrics"][f"cv_{opt_metric}_mean"]))
         for i, r in enumerate(results):
             r["rank"] = i + 1
     finally:
@@ -249,6 +330,8 @@ def train_forecasting_suite(
         "train_rows": int(len(X_train)),
         "holdout_rows": int(len(X_hold)),
         "validation_strategy": "timeseries_split",
+        "optimization_metric": opt_metric,
+        "optuna_enabled": bool(optuna_enabled),
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
         "models": results,
     }
