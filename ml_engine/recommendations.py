@@ -131,6 +131,170 @@ def generate_rule_recommendations(
     return recs
 
 
+def recommend_preprocessing_config_logic(
+    profile_report: dict[str, Any],
+    *,
+    ml_category: str = "regression",
+    target_column: str = "",
+) -> dict[str, Any]:
+    """
+    Derives validated, structured preprocessing & feature-engineering configuration values
+    strictly from measured profile statistics. Never auto-excludes columns based on
+    correlation alone; only confirmed leakage or invalid (constant) columns are auto-excluded.
+    """
+    col_profiles = list(profile_report.get("column_profiles") or [])
+    feat_profiles = [c for c in col_profiles if c.get("name") != target_column]
+    num_profiles = [c for c in feat_profiles if c.get("kind") == "numeric"]
+    cat_profiles = [c for c in feat_profiles if c.get("kind") == "categorical"]
+    date_profiles = [
+        c for c in feat_profiles
+        if c.get("kind") in ("datetime", "date") or "date" in str(c.get("dtype", "")).lower() or "time" in str(c.get("dtype", "")).lower()
+    ]
+
+    num_missing = [c for c in num_profiles if int(c.get("missing_count") or 0) > 0]
+    has_skewed_num = any(abs(float(c.get("skewness") or 0.0)) >= 1.0 for c in num_profiles)
+    has_strong_skew_pos = any(
+        abs(float(c.get("skewness") or 0.0)) >= 1.5 and float(c.get("min") if c.get("min") is not None else -1.0) >= 0.0
+        for c in num_profiles
+    )
+    has_outliers = any(float(c.get("outlier_pct") or 0.0) >= 1.5 for c in num_profiles)
+    high_card_cat = any(int(c.get("unique_count") or c.get("nunique") or 0) > 20 for c in cat_profiles)
+
+    num_imp = "median" if (has_skewed_num or has_outliers or not num_missing) else "mean"
+    cat_imp = "mode"
+    cat_enc = "none" if not cat_profiles else ("frequency" if high_card_cat else "onehot")
+    scaling = "none" if not num_profiles else ("robust" if has_outliers else "standard")
+    outlier_handling = "cap" if has_outliers else "keep"
+
+    high_corr_pairs = list(profile_report.get("high_correlation_pairs") or [])
+    constant_cols = [str(c) for c in (profile_report.get("constant_columns") or []) if c != target_column]
+    near_const_cols = [str(c) for c in (profile_report.get("near_constant_columns") or []) if c != target_column]
+
+    # Feature selection (exact backend SUPPORTED_SELECTION_METHODS identifiers)
+    if high_corr_pairs:
+        fe_sel_enabled, fe_sel_method, sel_method = True, "correlation_filter", "correlation_filter"
+    elif constant_cols or near_const_cols:
+        fe_sel_enabled, fe_sel_method, sel_method = True, "variance", "variance_threshold"
+    else:
+        fe_sel_enabled, fe_sel_method, sel_method = False, "none", "manual"
+
+    # Numerical transform
+    num_tx_enabled = bool(has_strong_skew_pos)
+    num_tx_method = "log1p" if num_tx_enabled else "none"
+
+    # Date extraction
+    date_enabled = bool(date_profiles)
+    date_method = "ymd" if date_enabled else "none"
+
+    # PCA only for wide, correlated numeric datasets (keeps explainability by default)
+    pca_enabled = bool(len(num_profiles) >= 10 and len(high_corr_pairs) >= 2 and ml_category not in ("forecasting", "recommendation"))
+    pca_components = int(min(5, max(2, len(num_profiles) // 2))) if pca_enabled else 3
+
+    # Auto-exclude ONLY confirmed leakage or invalid (constant) columns — NEVER correlation alone!
+    auto_exclude: list[str] = list(dict.fromkeys(constant_cols))
+    review_warnings: list[str] = []
+    for finding in (profile_report.get("leakage_findings") or []):
+        feat = str(finding.get("feature") or "")
+        if not feat or feat == target_column:
+            continue
+        ftype = str(finding.get("type") or "").lower()
+        sev = str(finding.get("severity") or "").lower()
+        metric = float(finding.get("metric") or 0.0)
+        is_confirmed_invalid_or_leak = (
+            "identifier" in ftype
+            or "id_column" in ftype
+            or "constant" in ftype
+            or "duplicate_target" in ftype
+            or "direct_leakage" in ftype
+            or "perfect" in ftype
+            or ("leakage" in ftype and metric >= 0.98 and sev == "high")
+        )
+        if is_confirmed_invalid_or_leak:
+            if feat not in auto_exclude:
+                auto_exclude.append(feat)
+        else:
+            review_warnings.append(f"Review '{feat}' ({finding.get('type', 'association')}): {finding.get('message', 'requires domain review')}")
+
+    if high_corr_pairs:
+        review_warnings.append(
+            f"{len(high_corr_pairs)} high-correlation feature pair(s) detected; kept for manual review (not auto-excluded)."
+        )
+
+    # Per-column structured overrides aligned to ColumnPrepConfig
+    col_overrides: dict[str, dict[str, Any]] = {}
+    for col in feat_profiles:
+        cname = str(col.get("name") or "")
+        if not cname:
+            continue
+        is_num = col.get("kind") == "numeric"
+        c_miss = int(col.get("missing_count") or 0)
+        c_skew = float(col.get("skewness") or 0.0)
+        c_out = float(col.get("outlier_pct") or 0.0)
+        c_min = float(col.get("min") if col.get("min") is not None else -1.0)
+        c_uniq = int(col.get("unique_count") or col.get("nunique") or 0)
+        if is_num:
+            col_overrides[cname] = {
+                "imputation": ("median" if (abs(c_skew) >= 1.0 or c_out >= 1.5) else "mean") if c_miss > 0 else num_imp,
+                "outlierTreatment": "cap" if c_out >= 1.5 else "keep",
+                "scaling": scaling,
+                "encoding": "none",
+                "transform": "log1p" if (abs(c_skew) >= 1.5 and c_min >= 0.0) else "none",
+            }
+        elif col.get("kind") == "categorical":
+            col_overrides[cname] = {
+                "imputation": "mode",
+                "outlierTreatment": "keep",
+                "scaling": "none",
+                "encoding": "frequency" if c_uniq > 20 else "onehot",
+                "transform": "none",
+            }
+
+    reasons = [
+        f"Numeric imputation={num_imp}, categorical imputation={cat_imp}, encoding={cat_enc}, scaling={scaling}, outliers={outlier_handling}.",
+        f"Feature selection={sel_method}, numerical transform={num_tx_method}, date extraction={date_method}, PCA={'on (' + str(pca_components) + ')' if pca_enabled else 'off'}.",
+    ]
+    if auto_exclude:
+        reasons.append(f"Auto-excluded confirmed invalid/leakage column(s): {', '.join(auto_exclude)}.")
+    if review_warnings:
+        reasons.append(f"{len(review_warnings)} correlation/review warning(s) retained for manual review.")
+
+    return {
+        "global_prep": {
+            "numericImputation": num_imp,
+            "categoricalImputation": cat_imp,
+            "categoricalEncoding": cat_enc,
+            "scaling": scaling,
+            "outlierHandling": outlier_handling,
+        },
+        "feature_eng": {
+            "numericalTransformsEnabled": num_tx_enabled,
+            "numericalTransformsMethod": num_tx_method,
+            "featureInteractionsEnabled": False,
+            "featureInteractionsMethod": "none",
+            "dateExtractionEnabled": date_enabled,
+            "dateExtractionMethod": date_method,
+            "featureSelectionEnabled": fe_sel_enabled,
+            "featureSelectionMethod": fe_sel_method,
+            "domainDerivedEnabled": False,
+            "domainDerivedMethod": "none",
+        },
+        "feature_selection": {
+            "method": sel_method,
+            "selection_k": None,
+            "selection_threshold": 0.0,
+        },
+        "pca": {
+            "enabled": pca_enabled,
+            "components": pca_components,
+        },
+        "remove_duplicates": int(profile_report.get("duplicates") or 0) > 0,
+        "column_overrides": col_overrides,
+        "auto_exclude_columns": auto_exclude,
+        "review_warnings": review_warnings,
+        "reasons": reasons,
+    }
+
+
 def auto_select_params_for_dataset(
     df: Any,
     *,

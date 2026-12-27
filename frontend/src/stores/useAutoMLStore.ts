@@ -137,6 +137,14 @@ export interface AutoMLStore {
   selectionK?: number;
   selectionThreshold?: number;
   fittedFeatures?: RealTrainResponse['preprocessing_summary'];
+  mcpPrepAppliedKey: string | null;
+  mcpPrepStatus: {
+    key: string;
+    mode: string;
+    message: string;
+    autoExcluded: string[];
+    warnings: string[];
+  } | null;
   classificationRun?: { id: string; models: ClassificationCandidate[] };
   categoryRunResult?: { category: string; data: unknown } | null;
   featureSelectionPreset: 'max_perf' | 'balanced' | 'explainability' | 'minimal';
@@ -279,6 +287,7 @@ export interface AutoMLStore {
   setRemoveDuplicates: (v: boolean) => void;
   setImbalanceMethod: (m: ImbalanceMethod) => void;
   setFeatureSettings: (patch: Partial<Pick<AutoMLStore, 'featureSelectionMethod' | 'featureSelectionPreset' | 'pcaEnabled' | 'pcaComponents' | 'selectionK' | 'selectionThreshold'>>) => void;
+  applyMcpPreprocessingConfig: (result: Record<string, unknown>, contextKey?: string, mode?: string) => void;
   toggleEngineeredFeature: (id: string) => void;
   addEngineeredFeature: (feat: EngineeredFeature) => void;
 
@@ -339,6 +348,8 @@ const resetDatasetContext = () => ({
   justifiedLeakageCols: [] as string[],
   uploadedSnapshot: undefined,
   fittedFeatures: undefined,
+  mcpPrepAppliedKey: null,
+  mcpPrepStatus: null,
   ...resetEvaluationContext(),
 });
 
@@ -513,6 +524,8 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   prepConfigs: DEFAULT_PREP_CONFIGS,
   removeDuplicates: true,
   imbalanceMethod: 'none',
+  mcpPrepAppliedKey: null,
+  mcpPrepStatus: null,
   featureSelectionMethod: 'manual',
   featureSelectionPreset: 'balanced',
   pcaEnabled: false,
@@ -1520,6 +1533,162 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   setRemoveDuplicates: (removeDuplicates) => set({ removeDuplicates }),
   setImbalanceMethod: (imbalanceMethod) => set({ imbalanceMethod }),
   setFeatureSettings: (patch) => set({ ...patch, fittedFeatures: undefined }),
+  applyMcpPreprocessingConfig: (result, contextKey, mode = 'deterministic_service') => {
+    const rawCfg = (
+      result && typeof result === 'object' && 'preprocessing_config' in result && result.preprocessing_config && typeof result.preprocessing_config === 'object'
+        ? result.preprocessing_config
+        : result
+    ) as Record<string, unknown>;
+
+    const gp = (rawCfg.global_prep && typeof rawCfg.global_prep === 'object' ? rawCfg.global_prep : {}) as Record<string, unknown>;
+    const fe = (rawCfg.feature_eng && typeof rawCfg.feature_eng === 'object' ? rawCfg.feature_eng : {}) as Record<string, unknown>;
+    const fs = (rawCfg.feature_selection && typeof rawCfg.feature_selection === 'object' ? rawCfg.feature_selection : {}) as Record<string, unknown>;
+    const pca = (rawCfg.pca && typeof rawCfg.pca === 'object' ? rawCfg.pca : {}) as Record<string, unknown>;
+    const colOverrides = (rawCfg.column_overrides && typeof rawCfg.column_overrides === 'object' ? rawCfg.column_overrides : {}) as Record<string, Record<string, unknown>>;
+
+    const VALID_NUM_IMP = new Set(['median', 'mean', 'constant', 'none']);
+    const VALID_CAT_IMP = new Set(['mode', 'constant', 'none']);
+    const VALID_ENC = new Set(['onehot', 'ordinal', 'frequency', 'none']);
+    const VALID_SCALE = new Set(['standard', 'minmax', 'robust', 'maxabs', 'none']);
+    const VALID_OUT = new Set(['keep', 'cap', 'winsorize', 'trim']);
+    const VALID_TX = new Set(['none', 'log1p', 'sqrt', 'power_sq', 'yeo_johnson']);
+    const VALID_INTER = new Set(['none', 'products', 'ratios', 'poly2']);
+    const VALID_DATE = new Set(['none', 'ymd', 'weekday', 'full_calendar']);
+    const VALID_FE_SEL = new Set(['none', 'variance', 'correlation_filter', 'mutual_info', 'select_k_best']);
+    const VALID_DOMAIN = new Set(['none', 'missing_count', 'row_stats', 'custom_ratio']);
+    const VALID_SEL_METHOD = new Set(['manual', 'variance_threshold', 'select_k_best', 'mutual_info', 'rfe', 'lasso', 'tree_based', 'correlation_filter']);
+
+    const gpPatch: Partial<GlobalPreprocessingSettings> = {};
+    if (typeof gp.numericImputation === 'string' && VALID_NUM_IMP.has(gp.numericImputation)) {
+      gpPatch.numericImputation = gp.numericImputation as GlobalPreprocessingSettings['numericImputation'];
+    }
+    if (typeof gp.categoricalImputation === 'string' && VALID_CAT_IMP.has(gp.categoricalImputation)) {
+      gpPatch.categoricalImputation = gp.categoricalImputation as GlobalPreprocessingSettings['categoricalImputation'];
+    }
+    if (typeof gp.categoricalEncoding === 'string' && VALID_ENC.has(gp.categoricalEncoding)) {
+      gpPatch.categoricalEncoding = gp.categoricalEncoding as GlobalPreprocessingSettings['categoricalEncoding'];
+    }
+    if (typeof gp.scaling === 'string' && VALID_SCALE.has(gp.scaling)) {
+      gpPatch.scaling = gp.scaling as GlobalPreprocessingSettings['scaling'];
+    }
+    if (typeof gp.outlierHandling === 'string' && VALID_OUT.has(gp.outlierHandling)) {
+      gpPatch.outlierHandling = gp.outlierHandling as GlobalPreprocessingSettings['outlierHandling'];
+    }
+    if (Object.keys(gpPatch).length > 0) {
+      get().setGlobalPrep(gpPatch);
+    }
+
+    const fePatch: Partial<FeatureEngineeringSettings> = {};
+    if (typeof fe.numericalTransformsMethod === 'string' && VALID_TX.has(fe.numericalTransformsMethod)) {
+      fePatch.numericalTransformsMethod = fe.numericalTransformsMethod as FeatureEngineeringSettings['numericalTransformsMethod'];
+      fePatch.numericalTransformsEnabled = Boolean(fe.numericalTransformsEnabled) && fePatch.numericalTransformsMethod !== 'none';
+    }
+    if (typeof fe.featureInteractionsMethod === 'string' && VALID_INTER.has(fe.featureInteractionsMethod)) {
+      fePatch.featureInteractionsMethod = fe.featureInteractionsMethod as FeatureEngineeringSettings['featureInteractionsMethod'];
+      fePatch.featureInteractionsEnabled = Boolean(fe.featureInteractionsEnabled) && fePatch.featureInteractionsMethod !== 'none';
+    }
+    if (typeof fe.dateExtractionMethod === 'string' && VALID_DATE.has(fe.dateExtractionMethod)) {
+      fePatch.dateExtractionMethod = fe.dateExtractionMethod as FeatureEngineeringSettings['dateExtractionMethod'];
+      fePatch.dateExtractionEnabled = Boolean(fe.dateExtractionEnabled) && fePatch.dateExtractionMethod !== 'none';
+    }
+    if (typeof fe.featureSelectionMethod === 'string' && VALID_FE_SEL.has(fe.featureSelectionMethod)) {
+      fePatch.featureSelectionMethod = fe.featureSelectionMethod as FeatureEngineeringSettings['featureSelectionMethod'];
+      fePatch.featureSelectionEnabled = Boolean(fe.featureSelectionEnabled) && fePatch.featureSelectionMethod !== 'none';
+    }
+    if (typeof fe.domainDerivedMethod === 'string' && VALID_DOMAIN.has(fe.domainDerivedMethod)) {
+      fePatch.domainDerivedMethod = fe.domainDerivedMethod as FeatureEngineeringSettings['domainDerivedMethod'];
+      fePatch.domainDerivedEnabled = Boolean(fe.domainDerivedEnabled) && fePatch.domainDerivedMethod !== 'none';
+    }
+    if (Object.keys(fePatch).length > 0) {
+      get().setFeatureEng(fePatch);
+    }
+
+    const fsPatch: Partial<Pick<AutoMLStore, 'featureSelectionMethod' | 'pcaEnabled' | 'pcaComponents' | 'selectionK' | 'selectionThreshold'>> = {};
+    if (typeof fs.method === 'string' && VALID_SEL_METHOD.has(fs.method)) {
+      fsPatch.featureSelectionMethod = fs.method;
+    }
+    if (typeof fs.selection_k === 'number' && Number.isFinite(fs.selection_k) && fs.selection_k >= 1) {
+      fsPatch.selectionK = Math.floor(fs.selection_k);
+    } else if (fs.selection_k === null) {
+      fsPatch.selectionK = undefined;
+    }
+    if (typeof fs.selection_threshold === 'number' && Number.isFinite(fs.selection_threshold)) {
+      fsPatch.selectionThreshold = Math.max(0, fs.selection_threshold);
+    }
+    if (typeof pca.enabled === 'boolean') {
+      fsPatch.pcaEnabled = pca.enabled;
+    }
+    if (typeof pca.components === 'number' && Number.isFinite(pca.components)) {
+      fsPatch.pcaComponents = Math.min(5, Math.max(2, Math.round(pca.components)));
+    }
+    if (Object.keys(fsPatch).length > 0) {
+      get().setFeatureSettings(fsPatch);
+    }
+
+    if (typeof rawCfg.remove_duplicates === 'boolean') {
+      get().setRemoveDuplicates(rawCfg.remove_duplicates);
+    }
+
+    // Apply validated per-column overrides without discarding column metadata
+    const curPreps = get().prepConfigs;
+    Object.entries(colOverrides).forEach(([col, ov]) => {
+      if (!ov || !curPreps[col]) return;
+      const patch: Partial<ColumnPrepConfig> = {};
+      if (typeof ov.imputation === 'string' && ['none', 'mean', 'median', 'mode', 'constant', 'knn', 'ffill', 'bfill', 'drop_rows', 'drop_column', 'missing_indicator'].includes(ov.imputation)) {
+        patch.imputation = ov.imputation as ColumnPrepConfig['imputation'];
+      }
+      if (typeof ov.outlierTreatment === 'string' && ['keep', 'trim', 'cap', 'winsorize', 'transform', 'mark'].includes(ov.outlierTreatment)) {
+        patch.outlierTreatment = ov.outlierTreatment as ColumnPrepConfig['outlierTreatment'];
+      }
+      if (typeof ov.encoding === 'string' && ['none', 'onehot', 'ordinal', 'frequency', 'target_oof', 'binary'].includes(ov.encoding)) {
+        patch.encoding = ov.encoding as ColumnPrepConfig['encoding'];
+      }
+      if (typeof ov.scaling === 'string' && ['none', 'standard', 'minmax', 'robust', 'maxabs'].includes(ov.scaling)) {
+        patch.scaling = ov.scaling as ColumnPrepConfig['scaling'];
+      }
+      if (typeof ov.transform === 'string' && ['none', 'log1p', 'power', 'yeo_johnson', 'box_cox'].includes(ov.transform)) {
+        patch.transform = ov.transform as ColumnPrepConfig['transform'];
+      }
+      if (Object.keys(patch).length > 0) {
+        get().updateColumnPrep(col, patch);
+      }
+    });
+
+    // Auto-exclude ONLY confirmed leakage or invalid (constant) columns — never correlation alone!
+    const targetCol = get().targetColumn;
+    const rawAutoExclude = Array.isArray(rawCfg.auto_exclude_columns)
+      ? rawCfg.auto_exclude_columns.filter((c): c is string => typeof c === 'string' && c.length > 0 && c !== targetCol)
+      : [];
+    const warnings = Array.isArray(rawCfg.review_warnings)
+      ? rawCfg.review_warnings.filter((w): w is string => typeof w === 'string' && w.length > 0)
+      : [];
+
+    if (rawAutoExclude.length > 0) {
+      set((s) => {
+        const nextRoles = { ...s.columnRoles };
+        const nextExcluded = new Set(s.excludedColumns);
+        for (const col of rawAutoExclude) {
+          if (col !== s.targetColumn && (col in nextRoles || s.datasetRows.some((r) => col in r))) {
+            nextRoles[col] = 'Excluded';
+            nextExcluded.add(col);
+          }
+        }
+        return { columnRoles: nextRoles, excludedColumns: Array.from(nextExcluded) };
+      });
+    }
+
+    set({
+      mcpPrepAppliedKey: contextKey || 'applied',
+      mcpPrepStatus: {
+        key: contextKey || 'applied',
+        mode,
+        message: 'MCP recommended configuration applied.',
+        autoExcluded: rawAutoExclude,
+        warnings,
+      },
+      fittedFeatures: undefined,
+    });
+  },
   toggleEngineeredFeature: (id) =>
     set((s) => ({ engineeredFeatures: s.engineeredFeatures.map((f) => (f.id === id ? { ...f, enabled: !f.enabled } : f)), fittedFeatures: undefined })),
   addEngineeredFeature: (feat) => set((s) => ({ engineeredFeatures: [...s.engineeredFeatures, feat], fittedFeatures: undefined })),

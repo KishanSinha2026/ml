@@ -4129,9 +4129,23 @@ def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
                 module = "training_configuration"
                 summary = f"Recommended {result['recommended_strategy']} ({result['recommended_cv_folds']}-fold) for {tbl} ({result['rows']} rows)"
             else:
-                result = {"source": "deterministic_rule", "recommendations": generate_rule_recommendations(profile_report=report)}
+                from ml_engine.recommendations import auto_select_params_for_dataset, recommend_preprocessing_config_logic
+                auto_res = auto_select_params_for_dataset(
+                    df, connection_id=conn_id, table_name=tbl,
+                    target_column=target, ml_category=args.get("ml_category") or None,
+                )
+                prep_config = recommend_preprocessing_config_logic(
+                    report, ml_category=auto_res["ml_category"], target_column=target,
+                )
+                result = {
+                    "source": "deterministic_rule",
+                    "context": {"connection_id": conn_id, "table_name": tbl, "target_column": target, "snapshot_id": snap_id or "", "ml_category": auto_res["ml_category"]},
+                    "recommended_algorithms": auto_res["parameters"]["algorithms"],
+                    "preprocessing_config": prep_config,
+                    "recommendations": generate_rule_recommendations(profile_report=report),
+                }
                 module = "preprocessing"
-                summary = f"Generated {len(result['recommendations'])} preprocessing recommendations for {tbl}"
+                summary = f"Generated structured preprocessing config and {len(result['recommendations'])} recommendation(s) for {tbl}"
         elif req.tool_name == "auto_select_training_parameters":
             from ml_engine.recommendations import auto_select_params_for_dataset
             conn_id, tbl = args.get("connection_id"), args.get("table_name")

@@ -247,7 +247,7 @@ export function FeatureEngineeringTab() {
                       </Badge>
                     </td>
                     <td className="px-3 py-2 text-[11.5px] text-slate-600">
-                      {isId ? 'Exclude identifier' : isConst ? 'Exclude constant' : 'Run Validation'}
+                      {isId ? 'Exclude identifier' : isConst ? 'Exclude constant' : 'Review correlation/leakage'}
                     </td>
                   </tr>
                 );

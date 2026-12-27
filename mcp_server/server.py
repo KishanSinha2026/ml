@@ -128,8 +128,8 @@ def recommend_preprocessing_and_algorithms(
     snapshot_id: str | None = None,
     ml_category: str | None = None,
 ) -> dict[str, Any]:
-    """Generate evidence-based preprocessing and category-aware algorithm recommendations from the exact snapshot or table."""
-    from ml_engine.recommendations import auto_select_params_for_dataset
+    """Generate evidence-based structured preprocessing config and category-aware algorithm recommendations from the exact snapshot or table."""
+    from ml_engine.recommendations import auto_select_params_for_dataset, recommend_preprocessing_config_logic
     df = _load_mcp_df(connection_id, schema_name, table_name, snapshot_id=snapshot_id)
     report = profile_dataframe(df, target_column=target_column or None, excluded_columns=excluded_columns or [])
     recs = generate_rule_recommendations(profile_report=report)
@@ -137,10 +137,14 @@ def recommend_preprocessing_and_algorithms(
         df, connection_id=connection_id, table_name=table_name,
         target_column=target_column, ml_category=ml_category,
     )
+    prep_config = recommend_preprocessing_config_logic(
+        report, ml_category=auto_res["ml_category"], target_column=target_column,
+    )
     return enrich_tool_result_with_llm("recommend_preprocessing_and_algorithms", {
         "source": "deterministic_rule",
         "context": {"connection_id": connection_id, "table_name": table_name, "target_column": target_column, "snapshot_id": snapshot_id or "", "ml_category": auto_res["ml_category"]},
         "recommended_algorithms": auto_res["parameters"]["algorithms"],
+        "preprocessing_config": prep_config,
         "recommendations": recs,
     })
 

@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Loader2, Play } from 'lucide-react';
 import { Button } from '../../components/ui/primitives';
 import { api } from '../../services/apiClient';
-import { useAutoMLStore } from '../../stores/useAutoMLStore';
+import { buildFeatureConfig, useAutoMLStore } from '../../stores/useAutoMLStore';
 import { PreprocessingTab } from '../data-intelligence/PreprocessingTab';
 import type {
   DateFeOption,
@@ -18,22 +18,40 @@ export function PreprocessingStepV2() {
   const {
     globalPrep,
     featureEng,
+    engineeredFeatures,
+    featureSelectionMethod,
+    selectionK,
+    selectionThreshold,
+    pcaEnabled,
+    pcaComponents,
+    corrThreshold,
+    prepConfigs,
+    uploadedSnapshot,
     selectedConnectionId,
     selectedSchema,
     selectedTable,
     selectedDatasetColumns,
     targetColumn,
     excludedColumns,
+    mlCategory,
     removeDuplicates,
     backendConnected,
+    mcpPrepAppliedKey,
+    mcpPrepStatus,
     addStepLogs,
     clearStepLogs,
     setGlobalPrep,
     setFeatureEng,
+    setFeatureSettings,
+    setRemoveDuplicates,
+    applyMcpPreprocessingConfig,
+    refreshMcpTraces,
   } = useAutoMLStore();
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [running, setRunning] = useState(false);
+  const [mcpLoading, setMcpLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const autoAppliedRef = useRef<string | null>(null);
   const [previewResult, setPreviewResult] = useState<{
     duration_ms: number;
     before: { rows: number; columns: number; missing_cells: number; duplicates: number };
@@ -42,6 +60,55 @@ export function PreprocessingStepV2() {
     dropped_features: string[];
   } | null>(null);
 
+  const activeSnapshotId =
+    uploadedSnapshot &&
+    uploadedSnapshot.connection === selectedConnectionId &&
+    uploadedSnapshot.schema === selectedSchema &&
+    uploadedSnapshot.table === selectedTable
+      ? uploadedSnapshot.id
+      : undefined;
+
+  const prepContextKey = `${selectedConnectionId}|${selectedSchema}|${selectedTable}|${activeSnapshotId || ''}|${mlCategory}|${targetColumn || ''}`;
+
+  // Automatically invoke recommend_preprocessing_and_algorithms ONCE per dataset context when entering Step 5.
+  // Never overwrites manual user overrides on re-render!
+  useEffect(() => {
+    if (!backendConnected || !selectedTable) return;
+    if (mcpPrepAppliedKey === prepContextKey || autoAppliedRef.current === prepContextKey) return;
+    autoAppliedRef.current = prepContextKey;
+    let cancelled = false;
+    setMcpLoading(true);
+    api
+      .invokeTool('recommend_preprocessing_and_algorithms', {
+        connection_id: selectedConnectionId,
+        schema_name: selectedSchema,
+        table_name: selectedTable,
+        snapshot_id: activeSnapshotId,
+        selected_columns: selectedDatasetColumns,
+        excluded_columns: excludedColumns,
+        target_column: targetColumn || '',
+        ml_category: mlCategory,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        applyMcpPreprocessingConfig(res.result as Record<string, unknown>, prepContextKey, res.execution_mode);
+        addStepLogs([{ stage: 'Preprocessing', level: 'OK', message: `MCP recommended configuration applied. (${res.execution_mode})` }]);
+        void refreshMcpTraces();
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        autoAppliedRef.current = null;
+        addStepLogs([{ stage: 'Preprocessing', level: 'WARN', message: `Auto MCP preprocessing skipped: ${err instanceof Error ? err.message : String(err)}` }]);
+      })
+      .finally(() => {
+        if (!cancelled) setMcpLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backendConnected, selectedTable, prepContextKey, mcpPrepAppliedKey]);
+
   const runPreview = async () => {
     if (!backendConnected || !selectedTable) return;
     setRunning(true);
@@ -49,15 +116,28 @@ export function PreprocessingStepV2() {
     clearStepLogs('Preprocessing');
     addStepLogs([{ stage: 'Preprocessing', level: 'INFO', message: `Sending real preprocessing plan for '${selectedTable}' to backend...` }]);
     try {
+      const featureConfig = buildFeatureConfig({
+        featureEng,
+        engineeredFeatures,
+        featureSelectionMethod,
+        selectionK,
+        selectionThreshold,
+        pcaEnabled,
+        pcaComponents,
+        corrThreshold,
+      });
       const res = await api.previewPreprocessing({
         connection_id: selectedConnectionId,
         schema_name: selectedSchema,
         table_name: selectedTable,
+        snapshot_id: activeSnapshotId,
         selected_columns: selectedDatasetColumns,
         target_column: targetColumn || undefined,
         excluded_columns: excludedColumns,
+        prep_configs: prepConfigs,
         global_prep: { ...globalPrep, removeDuplicates } as unknown as Record<string, unknown>,
         feature_eng: featureEng as unknown as Record<string, unknown>,
+        feature_engineering: featureConfig,
       });
       setPreviewResult(res);
       addStepLogs(res.logs);
@@ -236,6 +316,32 @@ export function PreprocessingStepV2() {
           </Button>
         </div>
 
+        {mcpLoading && (
+          <div className="mb-3 rounded-[9px] border border-blue-200 bg-blue-50/70 px-3.5 py-2 text-[12px] text-blue-900 flex items-center gap-2">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
+            Fetching recommended preprocessing configuration from MCP...
+          </div>
+        )}
+
+        {!mcpLoading && mcpPrepStatus && (
+          <div className="mb-3 rounded-[9px] border border-emerald-200 bg-emerald-50/60 px-3.5 py-2 text-[12px] text-emerald-900 space-y-1">
+            <div className="font-semibold">
+              MCP recommended configuration applied.
+              <span className="font-normal text-emerald-700 ml-1.5">All selections remain editable.</span>
+            </div>
+            {mcpPrepStatus.autoExcluded.length > 0 && (
+              <div className="text-[11px] text-emerald-800">
+                Auto-excluded confirmed invalid/leakage column(s): <strong>{mcpPrepStatus.autoExcluded.join(', ')}</strong>
+              </div>
+            )}
+            {mcpPrepStatus.warnings.length > 0 && (
+              <div className="text-[11px] text-amber-800">
+                {mcpPrepStatus.warnings.join(' · ')}
+              </div>
+            )}
+          </div>
+        )}
+
         {previewError && (
           <div className="mb-3 rounded-[9px] border border-red-200 bg-red-50 px-3.5 py-2 text-[12px] text-red-700">
             {previewError}
@@ -361,6 +467,64 @@ export function PreprocessingStepV2() {
               <option value="trim">Trimming (train split only)</option>
               <option value="keep">Keep all values</option>
             </select>
+          </div>
+
+          {/* Remove duplicates */}
+          <div className="flex flex-wrap items-center justify-between gap-3 py-4">
+            <span className="text-[13.5px] font-semibold text-[#0F172A]">Duplicate rows</span>
+            <label className="inline-flex items-center gap-2 text-[13px] text-[#0F172A] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={removeDuplicates}
+                onChange={(e) => setRemoveDuplicates(e.target.checked)}
+                className="w-4 h-4 rounded accent-[#2563EB]"
+              />
+              Remove exact duplicate rows
+            </label>
+          </div>
+
+          {/* Feature selection & PCA (directly bound to store so MCP recommendations appear automatically) */}
+          <div className="flex flex-wrap items-center justify-between gap-3 py-4">
+            <span className="text-[13.5px] font-semibold text-[#0F172A]">Feature selection</span>
+            <select
+              value={featureSelectionMethod}
+              onChange={(e) => setFeatureSettings({ featureSelectionMethod: e.target.value })}
+              className="min-w-[260px] px-3.5 py-2 bg-white border border-[#E2E8F0] rounded-[8px] text-[13px] text-[#0F172A] focus:outline-none focus:border-[#2563EB]"
+            >
+              <option value="manual">Manual + Correlation Review</option>
+              <option value="variance_threshold">Variance Threshold</option>
+              <option value="correlation_filter">Correlation Filter</option>
+              <option value="mutual_info">Mutual Information</option>
+              <option value="select_k_best">SelectKBest</option>
+              <option value="rfe">Recursive Feature Elimination (RFE)</option>
+              <option value="lasso">L1-based (Lasso)</option>
+              <option value="tree_based">Tree-based Importance</option>
+            </select>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 py-4">
+            <span className="text-[13.5px] font-semibold text-[#0F172A]">Dimensionality reduction (PCA)</span>
+            <div className="flex items-center gap-3">
+              <label className="inline-flex items-center gap-2 text-[13px] text-[#0F172A] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pcaEnabled}
+                  onChange={(e) => setFeatureSettings({ pcaEnabled: e.target.checked })}
+                  className="w-4 h-4 rounded accent-[#2563EB]"
+                />
+                Enable PCA
+              </label>
+              <input
+                type="number"
+                min={2}
+                max={5}
+                disabled={!pcaEnabled}
+                value={pcaComponents}
+                onChange={(e) => setFeatureSettings({ pcaComponents: Math.min(5, Math.max(2, Number(e.target.value) || 2)) })}
+                className="w-20 px-2.5 py-1.5 bg-white border border-[#E2E8F0] rounded-[7px] text-[12.5px] font-mono disabled:opacity-45"
+                title="PCA components (2–5)"
+              />
+            </div>
           </div>
 
           {/* Feature engineering: Checkboxes WITH Dropdowns (as explicitly requested!) */}

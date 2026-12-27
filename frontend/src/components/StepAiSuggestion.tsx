@@ -106,8 +106,8 @@ export function StepAiSuggestion({ stage }: { stage: WorkflowStageId }) {
     setTrainingSettings,
     setRegularization,
     setColumnRole,
-    setGlobalPrep,
-    updateColumnPrep,
+    applyMcpPreprocessingConfig,
+    mcpPrepStatus,
     addStepLogs,
     refreshMcpTraces,
   } = useAutoMLStore();
@@ -314,58 +314,15 @@ export function StepAiSuggestion({ stage }: { stage: WorkflowStageId }) {
       } else if (stage === 5) {
         if (!selectedTable) throw new Error('Select a dataset in Step 2 first.');
         const res = await api.invokeTool('recommend_preprocessing_and_algorithms', baseArgs);
-        const r = res.result as {
-          recommendations?: Array<{
-            title: string;
-            severity: string;
-            evidence: string;
-            suggestedAction: string;
-            applyPayload?: { type: string; column?: string; value?: string };
-          }>;
-        };
-        const recList = r.recommendations || [];
+        const ctxKey = `${selectedConnectionId}|${selectedSchema}|${selectedTable}|${activeSnapshotId || ''}|${mlCategory}|${targetColumn || ''}`;
+        applyMcpPreprocessingConfig(res.result as Record<string, unknown>, ctxKey, res.execution_mode);
+        const latestStatus = useAutoMLStore.getState().mcpPrepStatus;
         next = {
-          summary: res.summary,
+          summary: 'MCP recommended configuration applied.',
           mode: res.execution_mode,
           latencyMs: res.latency_ms,
-          items: recList.length > 0
-            ? recList.slice(0, 6).map((rc) => {
-                const payload = rc.applyPayload;
-                let actionLabel: string | undefined;
-                let onAction: (() => void) | undefined;
-                if (payload?.type === 'set_imputation' && payload.column && payload.value) {
-                  actionLabel = `Apply ${payload.value}`;
-                  onAction = () => {
-                    updateColumnPrep(payload.column!, { imputation: payload.value as 'median' | 'mean' | 'mode' | 'constant' });
-                    markApplied(`Set imputation=${payload.value} on '${payload.column}'.`);
-                  };
-                } else if (payload?.type === 'set_outlier' && payload.column && payload.value) {
-                  actionLabel = 'Cap IQR';
-                  onAction = () => {
-                    updateColumnPrep(payload.column!, { outlierTreatment: 'cap' });
-                    markApplied(`Set outlier treatment=cap on '${payload.column}'.`);
-                  };
-                } else if (payload?.type === 'exclude_column' && payload.column) {
-                  actionLabel = `Exclude ${payload.column}`;
-                  onAction = () => {
-                    setColumnRole(payload.column!, 'Excluded');
-                    markApplied(`Excluded '${payload.column}' based on preprocessing advice.`);
-                  };
-                }
-                return {
-                  label: rc.title,
-                  detail: `${rc.suggestedAction} (${rc.evidence})`,
-                  tone: rc.severity === 'High' ? 'warn' : 'info',
-                  actionLabel,
-                  onAction,
-                };
-              })
-            : [{ label: 'No extra preprocessing changes needed; default pipeline is clean.', tone: 'ok' }],
-          applyAllLabel: 'Use Recommended Defaults',
-          onApplyAll: () => {
-            setGlobalPrep({ numericImputation: 'median', categoricalImputation: 'mode', outlierHandling: 'cap' });
-            markApplied('Applied median/mode imputation and IQR capping defaults.');
-          },
+          applied: true,
+          items: (latestStatus?.warnings || []).map((w) => ({ label: w, tone: 'warn' as const })),
         };
       } else if (stage === 6) {
         if (!selectedTable) throw new Error('Select a dataset in Step 2 first.');
@@ -561,6 +518,34 @@ export function StepAiSuggestion({ stage }: { stage: WorkflowStageId }) {
       setLoading(false);
     }
   };
+
+  // On Step 5, StepAiSuggestion stays compact because PreprocessingStepV2 auto-applies MCP config directly.
+  if (stage === 5) {
+    return (
+      <div className="bg-white border border-blue-200/80 rounded-[10px] px-4 py-2 shadow-subtle flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Sparkles className="w-4 h-4 text-[#2563EB] shrink-0" />
+          <span className="text-[12.5px] font-semibold text-[#0F172A]">
+            {mcpPrepStatus ? 'MCP recommended configuration applied.' : 'ProvAI Suggestion · Step 5 (Preprocessing)'}
+          </span>
+          {mcpPrepStatus && <Badge tone={mcpPrepStatus.mode === 'mcp_transport' ? 'green' : 'blue'}>{mcpPrepStatus.mode}</Badge>}
+          {mcpPrepStatus && mcpPrepStatus.autoExcluded.length > 0 && (
+            <Badge tone="amber">Auto-excluded: {mcpPrepStatus.autoExcluded.join(', ')}</Badge>
+          )}
+        </div>
+        <Button
+          variant="outline"
+          size="xs"
+          disabled={loading || !backendConnected || !selectedTable}
+          onClick={() => void runSuggestion()}
+          title="Re-apply recommend_preprocessing_and_algorithms from MCP"
+        >
+          {loading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+          Re-run MCP
+        </Button>
+      </div>
+    );
+  }
 
   return (
     <div className="bg-white border border-blue-200/80 rounded-[10px] px-4 py-2.5 shadow-subtle">

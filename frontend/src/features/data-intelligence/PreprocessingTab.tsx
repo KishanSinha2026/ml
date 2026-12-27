@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { CheckCheck, RotateCcw, ShieldCheck } from 'lucide-react';
+import { RotateCcw, ShieldCheck } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner, MetricTile } from '../../components/ui/primitives';
 import { computeNumericSummary, inferSchemaFromRows } from '../../utils/stats';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
@@ -21,8 +21,9 @@ export function PreprocessingTab() {
     removeDuplicates,
     imbalanceMethod,
     excludedColumns,
+    mcpPrepStatus,
     updateColumnPrep,
-    applyAllPrepRecommendations,
+    setRemoveDuplicates,
     resetPrepConfigs,
     setImbalanceMethod,
   } = useAutoMLStore();
@@ -95,13 +96,20 @@ export function PreprocessingTab() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button variant="primary" size="xs" onClick={applyAllPrepRecommendations}>
-            <CheckCheck className="w-3.5 h-3.5" /> Apply All Recommendations
-          </Button>
+        <div className="flex items-center gap-3 flex-wrap">
+          <label className="inline-flex items-center gap-1.5 text-[12px] text-[#0F172A] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={removeDuplicates}
+              onChange={(e) => setRemoveDuplicates(e.target.checked)}
+              className="accent-[#2563EB]"
+            />
+            Remove duplicates
+          </label>
           <Button variant="secondary" size="xs" onClick={resetPrepConfigs}>
             <RotateCcw className="w-3.5 h-3.5" /> Reset Plan
           </Button>
+          {mcpPrepStatus && <Badge tone="green">MCP recommended configuration applied.</Badge>}
         </div>
         <Badge tone="green">
           <ShieldCheck className="w-3 h-3" /> Fit inside CV folds only (zero leakage)
