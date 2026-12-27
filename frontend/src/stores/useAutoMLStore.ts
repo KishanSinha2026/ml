@@ -1136,10 +1136,21 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
 
       const optMetric = getSupportedMetricOrDefault(s.mlCategory, s.optimizationMetric, Boolean(s.targetColumn));
 
-      // Forward existing category-specific settings when configured in algoParams (no hardcoded literals)
-      const firstAlgoId = validAlgos[0] || '';
-      const ap = (firstAlgoId && s.algoParams[firstAlgoId]) || {};
-      const numOrUndef = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+      // Forward per-algorithm hyperparameters for EVERY selected algorithm (never first-algorithm-only!)
+      const algorithmParams: Record<string, Record<string, number | string | boolean>> = Object.fromEntries(
+        validAlgos.map((id) => [id, s.algoParams[id] || {}])
+      );
+      const findParam = (keys: string[]): number | undefined => {
+        for (const id of validAlgos) {
+          const params = s.algoParams[id];
+          if (!params) continue;
+          for (const k of keys) {
+            const v = params[k];
+            if (typeof v === 'number' && Number.isFinite(v)) return v;
+          }
+        }
+        return undefined;
+      };
 
       // Single unified async training lifecycle across all 6 ML categories!
       const startRes = await api.startTraining({
@@ -1152,6 +1163,8 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         prep_configs: s.prepConfigs,
         feature_engineering: featureConfig,
         algorithms: validAlgos,
+        algorithm_params: algorithmParams,
+        imbalance_method: s.imbalanceMethod,
         training_mode: s.trainingMode,
         cv_folds: s.cvFolds,
         validation_strategy: s.splitStrategy,
@@ -1160,12 +1173,12 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         item_column: s.mlCategory === 'recommendation' ? s.itemColumn : '',
         rating_column: s.mlCategory === 'recommendation' ? (s.targetColumn || undefined) : undefined,
         time_column: s.timeColumn || '',
-        n_clusters: numOrUndef(ap.n_clusters ?? ap.n_components),
-        contamination: numOrUndef(ap.contamination ?? ap.nu),
-        n_lags: numOrUndef(ap.n_lags ?? ap.lags),
-        horizon: numOrUndef(ap.horizon),
-        top_k: numOrUndef(ap.top_k ?? ap.k),
-        n_factors: numOrUndef(ap.n_factors ?? ap.factors),
+        n_clusters: findParam(['n_clusters', 'n_components']),
+        contamination: findParam(['contamination', 'nu']),
+        n_lags: findParam(['n_lags', 'lags']),
+        horizon: findParam(['horizon']),
+        top_k: findParam(['top_k', 'k']),
+        n_factors: findParam(['n_factors', 'factors']),
         test_size: s.testPct / 100,
         val_size: s.valPct / 100,
         shuffle_split: s.shuffleSplit,

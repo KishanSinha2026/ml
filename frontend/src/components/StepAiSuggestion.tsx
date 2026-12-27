@@ -55,6 +55,7 @@ export function StepAiSuggestion({ stage }: { stage: WorkflowStageId }) {
   const [expanded, setExpanded] = useState(false);
   const inflightKeyRef = useRef<string | null>(null);
   const requestSeqRef = useRef(0);
+  const latestContextKeyRef = useRef<string>('');
 
   const activeSnapshotId =
     uploadedSnapshot &&
@@ -93,7 +94,19 @@ export function StepAiSuggestion({ stage }: { stage: WorkflowStageId }) {
   });
 
   const meta = STEP_META[stage];
+  latestContextKeyRef.current = contextKey;
   const stepStatus = mcpStepStatuses[stage];
+
+  // Invalidate any pending MCP request whenever workflow context changes
+  useEffect(() => {
+    const requestContext = contextKey;
+    return () => {
+      requestSeqRef.current += 1;
+      if (inflightKeyRef.current === requestContext) {
+        inflightKeyRef.current = null;
+      }
+    };
+  }, [contextKey]);
   const hasCurrentStatus = Boolean(stepStatus && stepStatus.key === contextKey);
   const alreadyApplied = mcpStepAppliedKeys[stage] === contextKey;
   const hasManualOverride = Object.values(configProvenance).some((m) => m.source === 'manual');
@@ -129,7 +142,8 @@ export function StepAiSuggestion({ stage }: { stage: WorkflowStageId }) {
     }
 
     const reqSeq = ++requestSeqRef.current;
-    inflightKeyRef.current = contextKey;
+    const requestContext = contextKey;
+    inflightKeyRef.current = requestContext;
     setLoading(true);
     setError(null);
 
@@ -219,8 +233,8 @@ export function StepAiSuggestion({ stage }: { stage: WorkflowStageId }) {
         summary = res.summary;
       }
 
-      // Discard stale out-of-order responses
-      if (reqSeq !== requestSeqRef.current) return;
+      // Discard stale out-of-order responses or responses from a previous context
+      if (reqSeq !== requestSeqRef.current || latestContextKeyRef.current !== requestContext) return;
 
       cacheMcpResult(cacheKey, {
         result: merged,
@@ -231,17 +245,17 @@ export function StepAiSuggestion({ stage }: { stage: WorkflowStageId }) {
         fingerprint: fp,
         cachedAt: Date.now(),
       });
-      applyMcpConfiguration(stage, mlCategory, merged, contextKey, mode, latencyMs, summary, meta.tool, { force });
+      applyMcpConfiguration(stage, mlCategory, merged, requestContext, mode, latencyMs, summary, meta.tool, { force });
       addStepLogs([{ stage: meta.title, level: 'OK', message: `MCP configuration applied (${mode}): ${summary}` }]);
       void refreshMcpTraces();
     } catch (err) {
-      if (reqSeq !== requestSeqRef.current) return;
+      if (reqSeq !== requestSeqRef.current || latestContextKeyRef.current !== requestContext) return;
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
-      if (inflightKeyRef.current === contextKey) inflightKeyRef.current = null;
+      if (inflightKeyRef.current === requestContext) inflightKeyRef.current = null;
       addStepLogs([{ stage: meta.title, level: 'WARN', message: `MCP unavailable: ${msg}` }]);
     } finally {
-      if (reqSeq === requestSeqRef.current) setLoading(false);
+      if (reqSeq === requestSeqRef.current && latestContextKeyRef.current === requestContext) setLoading(false);
     }
   };
 

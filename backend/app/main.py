@@ -661,6 +661,8 @@ class TrainRequest(BaseModel):
     rating_column: str | None = None
     top_k: int = Field(5, ge=1, le=50)
     n_factors: int = Field(8, ge=1, le=64)
+    imbalance_method: str = "none"
+    algorithm_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class ChampionSelectRequest(BaseModel):
@@ -1455,6 +1457,25 @@ def _persist_category_job_record(
     return job_id
 
 
+def _classification_job(db, req, df, job_id, snap_id, checksum, progress, cancelled):
+    from ml_engine.chat_classification import train_classifiers
+    result = train_classifiers(df, req, ARTIFACTS_DIR / job_id, settings.mlflow_tracking_uri, progress, cancelled)
+    _tag_training_snapshot(result, snap_id, checksum)
+    result["job_id"] = job_id
+    db.merge(TrainingRunRecord(
+        id=job_id, label=req.run_label, status="completed", problem_type="classification",
+        target_column=req.target_column, experiment_id=result["experiment_id"],
+        parent_run_id=result["parent_run_id"], dataset_snapshot_id=snap_id,
+        connection_id=req.connection_id, schema_name=req.schema_name, table_name=req.table_name,
+        feature_count=len(result["feature_columns"]), best_model=result["classification"]["winner"],
+        best_metric_name="cv_f1_mean", optimization_metric="cv_f1_mean", engine=result["engine"],
+        duration_ms=result["duration_ms"], mlflow_enabled=1, payload_json=json.dumps(result),
+        artifact_dir=str(ARTIFACTS_DIR / job_id),
+    ))
+    db.commit()
+    return result
+
+
 def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
     cancel_event: threading.Event = _ACTIVE_JOBS[job_id]["cancel_event"]
     eff_type = _effective_problem_type(req)
@@ -1662,6 +1683,7 @@ def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
                 mlflow_tracking_uri=settings.mlflow_tracking_uri,
                 mlflow_experiment_name=exp_name,
                 dataset_name=req.dataset_name or req.table_name,
+                source_namespace=f"{req.connection_id}:{req.schema_name or 'main'}:{req.table_name}",
                 dataset_version=req.dataset_version,
                 run_label=req.run_label,
                 batch_size=req.batch_size,
@@ -1876,7 +1898,9 @@ def train_models_sync(req: TrainRequest, db: Session = Depends(get_db)):
             tree_subsample=req.tree_subsample, tree_ccp_alpha=req.tree_ccp_alpha,
             gap_threshold=req.gap_threshold, low_score_threshold=req.low_score_threshold, bv_iterations=req.bv_iterations,
             mlflow_tracking_uri=settings.mlflow_tracking_uri, mlflow_experiment_name=exp_name,
-            dataset_name=req.dataset_name or req.table_name, dataset_version=req.dataset_version,
+            dataset_name=req.dataset_name or req.table_name,
+            source_namespace=f"{req.connection_id}:{req.schema_name or 'main'}:{req.table_name}",
+            dataset_version=req.dataset_version,
             run_label=req.run_label, artifact_dir=ARTIFACTS_DIR / job_id,
             batch_size=req.batch_size, max_batches=req.max_batches,
             validation_strategy=req.validation_strategy, group_column=req.group_column,
@@ -4618,6 +4642,8 @@ class RecommendationRequest(BaseModel):
     algorithms: list[str] = Field(default_factory=lambda: ["item_knn_cosine", "svd_matrix_factorization"])
     top_k: int = Field(5, ge=1, le=50)
     n_factors: int = Field(8, ge=1, le=64)
+    imbalance_method: str = "none"
+    algorithm_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
     random_seed: int = 42
     optuna_enabled: bool = False
     optuna_trials: int = Field(6, ge=2, le=30)
@@ -5136,101 +5162,31 @@ def preprocess_preview(req: PreprocessPreviewRequest, db: Session = Depends(get_
     else:
         logs.append(_slog("Preprocessing", "WARN", f"Unknown outlier policy '{outlier_method}'; original values preserved."))
 
-    # 5. Reuse the exact shared FittedFeatures pipeline from training when prep_configs or feature_engineering are provided
-    created_features: list[str] = []
-    if req.prep_configs or req.feature_engineering:
-        try:
-            from ml_engine.feature_engineering import FittedFeatures
-            dev_fit = df.iloc[:max(1, int(round(len(df) * 0.85)))] if (req.target_column and len(df) >= 20) else df
-            y_fit = dev_fit[req.target_column].to_numpy() if (req.target_column and req.target_column in dev_fit.columns) else None
-            ff_settings = {**fe, "target": req.target_column or "", "seed": 42}
-            ff = FittedFeatures(num_cols, cat_cols, dict(req.prep_configs or {}), ff_settings)
-            ff.fit_transform(dev_fit[feature_cols], y_fit)
-            created_features = [c for c in ff.output_feature_names if c not in feature_cols]
-            logs.append(_slog("Preprocessing", "OK", f"Shared FittedFeatures pipeline fitted on {len(dev_fit):,} dev rows -> {len(ff.output_feature_names)} output feature(s) (selection={ff.selection})."))
-        except Exception as ff_exc:
-            logs.append(_slog("Preprocessing", "WARN", f"Shared pipeline preview detail: {ff_exc}"))
-    if fe.get("domainDerivedEnabled") and fe.get("domainDerivedMethod") == "missing_count":
-        df["__row_missing_count"] = raw.loc[df.index, feature_cols].isna().sum(axis=1)
-        created_features.append("__row_missing_count")
-        logs.append(_slog("Preprocessing", "OK", "Created derived feature '__row_missing_count'."))
-    elif fe.get("domainDerivedEnabled") and fe.get("domainDerivedMethod") == "row_stats" and len(num_cols) >= 2:
-        df["__num_row_mean"] = df[num_cols].mean(axis=1)
-        df["__num_row_std"] = df[num_cols].std(axis=1).fillna(0.0)
-        created_features.extend(["__num_row_mean", "__num_row_std"])
-        logs.append(_slog("Preprocessing", "OK", "Created derived features '__num_row_mean' and '__num_row_std'."))
+    # 5. Execute the exact shared FittedFeatures pipeline used by training (no duplicate estimate logic!)
+    from ml_engine.feature_engineering import FittedFeatures
+    dev_fit = df.iloc[:max(1, int(round(len(df) * 0.85)))] if (req.target_column and len(df) >= 20) else df
+    y_fit = dev_fit[req.target_column].to_numpy() if (req.target_column and req.target_column in dev_fit.columns) else None
+    ff_settings = {**fe, "target": req.target_column or "", "seed": 42}
+    try:
+        ff = FittedFeatures(num_cols, cat_cols, dict(req.prep_configs or {}), ff_settings)
+        X_preview = ff.fit_transform(dev_fit[feature_cols], y_fit)
+    except Exception as ff_exc:
+        logs.append(_slog("Preprocessing", "ERR", f"Shared preprocessing pipeline failed: {ff_exc}"))
+        raise HTTPException(status_code=400, detail=f"Preprocessing pipeline failed: {ff_exc}") from ff_exc
 
-    if fe.get("numericalTransformsEnabled") and fe.get("numericalTransformsMethod") not in ("none", "", None):
-        method = str(fe.get("numericalTransformsMethod"))
-        t_cnt = 0
-        for c in num_cols[:6]:
-            s = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
-            if method == "log1p" and (s >= 0).all():
-                df[f"{c}_log1p"] = np.log1p(s)
-                created_features.append(f"{c}_log1p")
-                t_cnt += 1
-            elif method == "sqrt" and (s >= 0).all():
-                df[f"{c}_sqrt"] = np.sqrt(s)
-                created_features.append(f"{c}_sqrt")
-                t_cnt += 1
-            elif method == "power_sq":
-                df[f"{c}_sq"] = s ** 2
-                created_features.append(f"{c}_sq")
-                t_cnt += 1
-        logs.append(_slog("Preprocessing", "OK", f"Numerical transform ({method}): created {t_cnt} transformed feature(s)."))
-
-    if fe.get("featureInteractionsEnabled") and fe.get("featureInteractionsMethod") not in ("none", "", None) and len(num_cols) >= 2:
-        a, b = num_cols[0], num_cols[1]
-        df[f"{a}_x_{b}"] = df[a] * df[b]
-        created_features.append(f"{a}_x_{b}")
-        logs.append(_slog("Preprocessing", "OK", f"Feature interaction ({fe.get('featureInteractionsMethod')}): added '{a}_x_{b}'."))
-
-    if fe.get("dateExtractionEnabled") and fe.get("dateExtractionMethod") not in ("none", "", None):
-        dt_added = 0
-        for c in cat_cols:
-            sample = df[c].dropna().astype(str).head(25)
-            if len(sample) >= 5 and sample.str.match(r"^\d{4}-\d{2}-\d{2}").mean() > 0.7:
-                parsed = pd.to_datetime(df[c], errors="coerce")
-                df[f"{c}_year"] = parsed.dt.year
-                df[f"{c}_month"] = parsed.dt.month
-                created_features.extend([f"{c}_year", f"{c}_month"])
-                dt_added += 2
-        if dt_added:
-            logs.append(_slog("Preprocessing", "OK", f"Date extraction: generated {dt_added} calendar column(s)."))
-
-    # 6. Encoding expansion estimate (actual column count)
-    enc_mode = str(gp.get("categoricalEncoding", "onehot"))
-    encoded_cols_added = 0
-    if cat_cols and enc_mode == "onehot":
-        for c in cat_cols:
-            n_u = int(df[c].nunique(dropna=True))
-            if n_u <= 25:
-                encoded_cols_added += max(0, n_u - 1)
-            else:
-                logs.append(_slog("Preprocessing", "INFO", f"High cardinality '{c}' ({n_u} values) will use frequency encoding automatically."))
-        logs.append(_slog("Preprocessing", "OK", f"Categorical encoding ({enc_mode}): estimated +{encoded_cols_added} encoded column(s) during fit."))
-    elif cat_cols:
-        logs.append(_slog("Preprocessing", "INFO", f"Categorical encoding set to '{enc_mode}' for {len(cat_cols)} categorical column(s)."))
-
-    # 7. Scaling note
-    scaling = str(gp.get("scaling", "standard"))
-    logs.append(_slog("Preprocessing", "INFO", f"Numeric scaling ({scaling}) will be fitted strictly inside each training fold (zero leakage)."))
-
-    # 8. Feature selection check
-    if fe.get("featureSelectionEnabled") and fe.get("featureSelectionMethod") == "variance":
-        low_var = [c for c in num_cols if df[c].std(ddof=0) <= 1e-9]
-        if low_var:
-            dropped_features.extend(low_var)
-            logs.append(_slog("Preprocessing", "WARN", f"Variance filter would drop {len(low_var)} constant column(s): {', '.join(low_var[:5])}"))
-
-    after_missing = int(df.isna().sum().sum())
-    after_cols = int(df.shape[1]) + encoded_cols_added
+    output_columns = list(ff.output_feature_names)
+    after_rows = int(X_preview.shape[0])
+    after_cols = int(X_preview.shape[1])
+    created_features = [c for c in output_columns if c not in feature_cols]
+    after_missing = int(np.isnan(np.asarray(X_preview, dtype=float)).sum()) if X_preview.size else 0
+    encoded_cols_added = max(0, after_cols - len(feature_cols))
     dur_ms = max(1, round((time.perf_counter() - t0) * 1000))
-    logs.append(_slog("Preprocessing", "OK", f"Preview ready in {dur_ms} ms — {before_missing:,} → {after_missing:,} missing cells · ~{after_cols} model features."))
+    logs.append(_slog("Preprocessing", "OK", f"Shared FittedFeatures transformed {len(dev_fit):,} dev rows -> {after_rows:,} × {after_cols} (selection={ff.selection}) in {dur_ms} ms."))
 
     return {
         "sampled_for_preview": sampled,
         "duration_ms": dur_ms,
+        "output_columns": output_columns,
         "before": {
             "rows": before_rows,
             "columns": before_cols,
@@ -5238,7 +5194,7 @@ def preprocess_preview(req: PreprocessPreviewRequest, db: Session = Depends(get_
             "duplicates": before_dups,
         },
         "after": {
-            "rows": int(len(df)),
+            "rows": after_rows,
             "columns": after_cols,
             "missing_cells": after_missing,
             "imputed_cells": imputed_num_cells + imputed_cat_cells,

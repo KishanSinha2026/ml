@@ -925,6 +925,7 @@ def run_real_training_suite(
     df: pd.DataFrame,
     *,
     target_column: str,
+    source_namespace: str = "",
     selected_columns: list[str] | None = None,
     excluded_columns: list[str] | None = None,
     prep_configs: dict[str, dict[str, Any]] | None = None,
@@ -1002,8 +1003,8 @@ def run_real_training_suite(
         raise ValueError(f"Target column '{target_column}' not found in dataset.")
 
     # Compute stable observation identities BEFORE column projection, deduplication, or dropna,
-    # using actual source identity (dataset_name) rather than MLflow experiment name or target column.
-    raw_source_prefix = f"{dataset_name or 'dataset'}"
+    # using immutable source identity (connection:schema:table) rather than display name or target column.
+    raw_source_prefix = source_namespace or dataset_name or "dataset"
     raw_obs_keys_full = compute_observation_keys(df, source_prefix=raw_source_prefix)
 
     # Respect selected_columns strictly if provided

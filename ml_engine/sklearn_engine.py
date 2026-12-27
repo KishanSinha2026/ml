@@ -214,14 +214,21 @@ def train_classification_suite(
     shuffle_split: bool = True,
     optuna_enabled: bool = False,
     optuna_trials: int = 6,
+    source_namespace: str = "",
+    imbalance_method: str = "none",
 ) -> dict[str, Any]:
     require_sklearn()
     t0 = time.perf_counter()
+    imb_mode = str(imbalance_method or "none").lower()
+    if imb_mode not in ("none", "class_weight", "oversample", "undersample"):
+        raise ValueError(
+            f"Unsupported imbalance_method '{imbalance_method}'. Supported: none, class_weight, oversample, undersample."
+        )
     if target_column not in df.columns:
         raise ValueError(f"Target column '{target_column}' not found.")
     # Compute stable observation identities BEFORE column projection, dropna, deduplication, or sorting!
     from .trainer import compute_observation_keys
-    raw_obs_keys_full = compute_observation_keys(df, source_prefix=f"{mlflow_experiment_name}:{target_column}")
+    raw_obs_keys_full = compute_observation_keys(df, source_prefix=source_namespace or mlflow_experiment_name)
 
     work = df.copy()
     work.index = pd.RangeIndex(len(work))
@@ -382,21 +389,53 @@ def train_classification_suite(
 
     def make_clf(aid: str, params: dict[str, Any] | None = None):
         p = params or {}
+        cw = "balanced" if imb_mode == "class_weight" else None
         if aid == "logistic_regression":
-            return LogisticRegression(C=float(p.get("C", 1.0)), max_iter=500, class_weight="balanced")
+            return LogisticRegression(C=float(p.get("C", 1.0)), max_iter=500, class_weight=cw)
         if aid == "decision_tree":
-            return DecisionTreeClassifier(max_depth=int(p.get("max_depth", 6)), min_samples_leaf=int(p.get("min_samples_leaf", 2)), class_weight="balanced", random_state=random_seed)
+            return DecisionTreeClassifier(max_depth=int(p.get("max_depth", 6)), min_samples_leaf=int(p.get("min_samples_leaf", 2)), class_weight=cw, random_state=random_seed)
         if aid == "random_forest":
-            return RandomForestClassifier(n_estimators=int(p.get("n_estimators", 60)), max_depth=int(p.get("max_depth", 8)), min_samples_leaf=int(p.get("min_samples_leaf", 1)), class_weight="balanced", random_state=random_seed)
+            return RandomForestClassifier(n_estimators=int(p.get("n_estimators", 60)), max_depth=int(p.get("max_depth", 8)), min_samples_leaf=int(p.get("min_samples_leaf", 1)), class_weight=cw, random_state=random_seed)
         if aid == "gradient_boosting":
             return GradientBoostingClassifier(n_estimators=int(p.get("n_estimators", 60)), max_depth=int(p.get("max_depth", 4)), learning_rate=float(p.get("learning_rate", 0.1)), random_state=random_seed)
         if aid == "knn":
             return KNeighborsClassifier(n_neighbors=int(p.get("n_neighbors", 5)))
         if aid == "svm":
-            return SVC(C=float(p.get("C", 1.0)), probability=True, class_weight="balanced", random_state=random_seed)
+            return SVC(C=float(p.get("C", 1.0)), probability=True, class_weight=cw, random_state=random_seed)
         if aid == "naive_bayes":
             return GaussianNB()
         return DummyClassifier(strategy="most_frequent")
+
+    def _resample_fold(X_f: pd.DataFrame, y_f: pd.Series, seed: int) -> tuple[pd.DataFrame, pd.Series]:
+        if imb_mode not in ("oversample", "undersample"):
+            return X_f, y_f
+        rng = np.random.default_rng(seed)
+        classes, counts = np.unique(y_f.to_numpy(), return_counts=True)
+        if len(classes) < 2:
+            return X_f, y_f
+        target_n = int(counts.max()) if imb_mode == "oversample" else int(counts.min())
+        picked: list[int] = []
+        y_arr = y_f.to_numpy()
+        for cls in classes:
+            idxs = np.where(y_arr == cls)[0]
+            replace = len(idxs) < target_n
+            picked.extend(rng.choice(idxs, size=target_n, replace=replace).tolist())
+        rng.shuffle(picked)
+        return X_f.iloc[picked].reset_index(drop=True), y_f.iloc[picked].reset_index(drop=True)
+
+    def _cv_f1_scores(aid: str, params: dict[str, Any]) -> np.ndarray:
+        scores: list[float] = []
+        split_iter = skf.split(X_train, y_train, groups_train if strategy == "group_kfold" else None)
+        for fi, (tr_idx, va_idx) in enumerate(split_iter):
+            X_tr_f, y_tr_f = _resample_fold(X_train.iloc[tr_idx], y_train.iloc[tr_idx], random_seed + fi)
+            f_pipe = Pipeline([
+                ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
+                ("model", make_clf(aid, params)),
+            ])
+            f_pipe.fit(X_tr_f, y_tr_f)
+            preds_f = f_pipe.predict(X_train.iloc[va_idx])
+            scores.append(float(f1_score(y_train.iloc[va_idx], preds_f, average="weighted", zero_division=0)))
+        return np.asarray(scores, dtype=float)
 
     plan = [(a, False) for a in requested] + [("dummy_baseline", True)]
     results = []
@@ -448,15 +487,7 @@ def train_classification_suite(
                     tp["C"] = trial.suggest_float("C", 0.1, 10.0, log=True)
                 else:
                     return 0.0
-                t_pipe = Pipeline([
-                    ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
-                    ("model", make_clf(aid, tp)),
-                ])
-                sc = float(np.mean(cross_val_score(
-                    t_pipe, X_train, y_train,
-                    groups=groups_train if strategy == "group_kfold" else None,
-                    cv=skf, scoring="f1_weighted", error_score="raise",
-                )))
+                sc = float(np.mean(_cv_f1_scores(aid, tp)))
                 optuna_history.append({"number": trial.number, "params": tp, "score": round(sc, 4), "metric": "f1_weighted"})
                 return sc
 
@@ -472,12 +503,9 @@ def train_classification_suite(
             ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
             ("model", make_clf(aid, best_params)),
         ])
-        cv_scores = cross_val_score(
-            pipe, X_train, y_train,
-            groups=groups_train if strategy == "group_kfold" else None,
-            cv=skf, scoring="f1_weighted", error_score="raise",
-        )
-        pipe.fit(X_train, y_train)
+        cv_scores = _cv_f1_scores(aid, best_params)
+        X_fit_final, y_fit_final = _resample_fold(X_train, y_train, random_seed)
+        pipe.fit(X_fit_final, y_fit_final)
         # STRICT: evaluate candidates ONLY on X_val (X_holdout remains LOCKED!)
         y_pred = pipe.predict(X_val)
         y_prob = pipe.predict_proba(X_val) if hasattr(pipe, "predict_proba") else None

@@ -23,6 +23,8 @@ def train_classifiers(df, req, directory, tracking_uri, progress, cancelled):
             shuffle_split=getattr(req, "shuffle_split", True),
             optuna_enabled=getattr(req, "optuna_enabled", False),
             optuna_trials=getattr(req, "optuna_trials", 6),
+            source_namespace=f"{getattr(req, 'connection_id', '')}:{getattr(req, 'schema_name', 'main') or 'main'}:{getattr(req, 'table_name', '')}",
+            imbalance_method=getattr(req, "imbalance_method", "none"),
         )
         winner = results["models"][0]
         results.update(parent_run_id=parent.info.run_id, mlflow_enabled=True, classification={
