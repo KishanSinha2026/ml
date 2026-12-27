@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     public_base_url: str = "http://127.0.0.1:8008"
     database_url: str = f"sqlite:///{(DATA_DIR / 'provai_automl.db').as_posix()}"
     mlflow_tracking_uri: str = f"sqlite:///{(DATA_DIR / 'mlflow_tracking.db').as_posix()}"
+    mlflow_ui_url: str = "http://127.0.0.1:5000"
     mlflow_artifact_root: str = (DATA_DIR / "mlruns").resolve().as_uri()
     mlflow_experiment_prefix: str = "provai"
     mcp_server_url: str = "http://127.0.0.1:8001/mcp"

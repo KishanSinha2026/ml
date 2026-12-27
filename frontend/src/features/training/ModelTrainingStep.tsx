@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Card, Drawer, InfoBanner } from '../../components/ui/primitives';
 import { TrainedModelsTableV2 } from '../model-intelligence/TrainedModelsTableV2';
+import { MLFLOW_UI_BASE } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import { cn, formatDuration } from '../../utils/cn';
 
@@ -53,8 +54,8 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
   const latestRun = experimentRuns[0];
   const mlflowRunUrl =
     latestRun && latestRun.experimentId
-      ? `http://127.0.0.1:5000/#/experiments/${latestRun.experimentId}/runs/${latestRun.id}`
-      : 'http://127.0.0.1:5000/';
+      ? `${MLFLOW_UI_BASE}/#/experiments/${latestRun.experimentId}/runs/${latestRun.id}`
+      : `${MLFLOW_UI_BASE}/`;
 
   const activePipeStep =
     activeJobStage.includes('Split') ? 1 :

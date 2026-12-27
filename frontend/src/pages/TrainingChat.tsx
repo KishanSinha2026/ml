@@ -13,7 +13,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { Badge, Button } from '../components/ui/primitives';
-import { api } from '../services/apiClient';
+import { api, API_BASE } from '../services/apiClient';
 import { useAutoMLStore } from '../stores/useAutoMLStore';
 import { UploadCsvSourceStepV2 } from '../features/wizard/UploadCsvSourceStepV2';
 import { cn } from '../utils/cn';
@@ -182,7 +182,7 @@ export function TrainingChat({
 
       if (isUnsup && sug.problem_type === 'anomaly_detection') {
         pushRunLog('Training', 'INFO', `Running real anomaly detection (${sug.recommended_algorithms.join(', ')})...`);
-        const res = await fetch(`${import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8008/api/v1'}/automl/anomaly/run`, {
+        const res = await fetch(`${API_BASE}/automl/anomaly/run`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -206,7 +206,7 @@ export function TrainingChat({
 
       if (isUnsup && sug.problem_type === 'clustering') {
         pushRunLog('Training', 'INFO', `Running real clustering (${sug.recommended_algorithms.join(', ')})...`);
-        const res = await fetch(`${import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8008/api/v1'}/automl/clustering/run`, {
+        const res = await fetch(`${API_BASE}/automl/clustering/run`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -339,9 +339,9 @@ export function TrainingChat({
   }
 
   return (
-    <div className="mx-auto w-full max-w-[1440px] px-6 pb-12 pt-2 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-      {/* Main Conversational Column */}
-      <div className="lg:col-span-8 space-y-4">
+    <div className="mx-auto w-full max-w-4xl px-6 pb-12 pt-2 space-y-4">
+      {/* Main Conversational Column — logs shown inline inside each process, no sidebar */}
+      <div className="space-y-4">
         <details className="rounded-[12px] bg-white border border-[#E2E8F0] p-4 shadow-subtle" open={!state.datasetRows.length}>
           <summary className="cursor-pointer text-[13.5px] font-semibold text-[#0F172A]">
             Dataset · <span className="font-mono text-[#2563EB]">{state.selectedTable || 'Upload a CSV first'}</span>
@@ -596,49 +596,6 @@ export function TrainingChat({
           </form>
         </div>
       </div>
-
-      {/* Right Side Live Logs Stream inside Chat mode too */}
-      <aside className="lg:col-span-4 lg:sticky lg:top-[68px]">
-        <div className="bg-[#0F172A] text-slate-100 border border-slate-800 rounded-[12px] overflow-hidden shadow-subtle">
-          <div className="px-3.5 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className={cn('w-2 h-2 rounded-full', busy ? 'bg-emerald-400 animate-pulse' : 'bg-blue-400')} />
-              <span className="font-semibold text-[12px] uppercase tracking-wide">
-                Live Step Logs · {state.stepLogs.length}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => state.clearStepLogs()}
-              className="text-[10.5px] text-slate-400 hover:text-white"
-            >
-              Clear
-            </button>
-          </div>
-          <div className="p-3 max-h-[520px] overflow-y-auto space-y-1.5 font-mono text-[11px] leading-relaxed">
-            {state.stepLogs.length === 0 ? (
-              <p className="text-slate-400">
-                Every validation, profiling, ProvAI Suggestion, preprocessing, training &amp; evaluation step will stream here live.
-              </p>
-            ) : (
-              [...state.stepLogs].reverse().slice(0, 120).map((entry) => (
-                <div key={entry.id} className="break-words flex items-start gap-1.5">
-                  <span className="text-slate-500 shrink-0">{entry.ts}</span>
-                  <span
-                    className={cn(
-                      'shrink-0 font-semibold',
-                      entry.level === 'OK' ? 'text-emerald-400' : entry.level === 'WARN' ? 'text-amber-400' : entry.level === 'ERR' ? 'text-red-400' : 'text-sky-400'
-                    )}
-                  >
-                    [{entry.stage.slice(0, 6).toUpperCase()}]
-                  </span>
-                  <span className="text-slate-200">{entry.message}</span>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      </aside>
     </div>
   );
 }

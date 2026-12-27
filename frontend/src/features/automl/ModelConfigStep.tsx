@@ -67,9 +67,12 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
   );
 
   const handleAcceptAiRecommendation = () => {
+    const numCols = schemaCols.filter((c) => c.kind === 'numeric' && !/(^id$|_id$)/i.test(c.name));
+    const suggested = targetColumn || numCols[numCols.length - 1]?.name || schemaCols[schemaCols.length - 1]?.name || '';
     setParadigm('supervised');
-    setMLCategory('regression');
-    setTargetColumn('tenure_months');
+    if (suggested) setTargetColumn(suggested);
+    const meta = schemaCols.find((c) => c.name === suggested);
+    setMLCategory(meta && meta.kind === 'numeric' ? 'regression' : 'classification');
   };
 
   const applySampleDetails = () => {
@@ -90,7 +93,7 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
         {/* Left Main Configuration Area */}
         <div className="xl:col-span-9 space-y-4">
           <InfoBanner tone="amber">
-            <strong>ProvAI Suggestion Insight:</strong> Database schema verified (600 rows, 8 columns). <code>tenure_months</code> is continuous numeric — recommended problem type is <strong>Regression</strong>.
+            <strong>ProvAI Suggestion Insight:</strong> Active dataset has {datasetRows.length.toLocaleString()} rows and {schemaCols.length} columns. {targetColumn ? <>Selected target: <code>{targetColumn}</code>.</> : 'Select a target column (Y) to get problem-type recommendations.'}
           </InfoBanner>
 
           {/* Basic Details Card (mirrors user's uploaded screenshot) */}
@@ -507,13 +510,13 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
                 <strong>Recommended type:</strong> Regression
               </div>
               <div>
-                <strong>Target:</strong> <code className="font-mono text-blue-800">tenure_months</code>
+                <strong>Target:</strong> <code className="font-mono text-blue-800">{targetColumn || 'Select a target'}</code>
               </div>
               <p className="text-[11.5px] text-slate-600">
-                <strong>Reason:</strong> <code>tenure_months</code> is a continuous numerical variable (range 1–72, 69 unique values).
+                <strong>Reason:</strong> Recommendation adapts to your uploaded dataset schema ({datasetRows.length.toLocaleString()} rows × {schemaCols.length} columns).
               </p>
               <p className="text-[11px] text-amber-800">
-                <strong>Caveat:</strong> Exclude sequential <code>customer_id</code> before training to avoid identifier leakage.
+                <strong>Caveat:</strong> Review and exclude any sequential identifier or PII columns before training.
               </p>
             </div>
             <Button variant="outline" size="xs" className="w-full mt-3" onClick={handleAcceptAiRecommendation}>

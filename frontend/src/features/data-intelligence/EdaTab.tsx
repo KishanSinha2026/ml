@@ -29,6 +29,7 @@ const ROLE_OPTIONS: ColumnRole[] = [
 export function EdaTab() {
   const {
     datasetRows,
+    selectedTable,
     targetColumn,
     columnRoles,
     excludedColumns,
@@ -144,7 +145,7 @@ export function EdaTab() {
   }, [datasetRows, schemaCols, excludedColumns]);
 
   const targetDist = useMemo(() => {
-    const col = targetColumn || schemaCols[schemaCols.length - 1]?.name || 'tenure_months';
+    const col = targetColumn || schemaCols[schemaCols.length - 1]?.name || '';
     const meta = schemaCols.find((c) => c.name === col);
     if (meta?.kind === 'numeric') {
       const nums = datasetRows.map((r) => Number(r[col])).filter((v) => Number.isFinite(v));
@@ -262,7 +263,7 @@ export function EdaTab() {
             <AlertTriangle className="w-3 h-3 text-amber-600" /> Exclude customer_id
           </Button>
         </div>
-        <Badge tone="slate">Live stats from synthetic sales.customers (600 rows)</Badge>
+        <Badge tone="slate">Live stats · {selectedTable || 'No dataset'} ({datasetRows.length.toLocaleString()} rows)</Badge>
       </div>
 
       {/* Distributions Grid */}
@@ -270,7 +271,7 @@ export function EdaTab() {
         <Card className="p-3">
           <div className="flex items-center justify-between mb-2">
             <h4 className="text-[12.5px] font-semibold text-[#0F172A]">
-              Target Distribution ({targetColumn || 'tenure_months'})
+              Target Distribution ({targetColumn || 'Not selected'})
             </h4>
             <Badge tone="blue">Histogram</Badge>
           </div>

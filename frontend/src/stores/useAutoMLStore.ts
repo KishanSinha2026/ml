@@ -1,6 +1,5 @@
 import { create } from 'zustand';
 import { api, API_BASE, type BackendHealth } from '../services/apiClient';
-import { SALES_CUSTOMERS_SCHEMA } from '../services/mockDataset';
 import { inferSchemaFromRows } from '../utils/stats';
 import type {
   AIRecommendation,
@@ -270,16 +269,7 @@ const DEFAULT_PREP_CONFIGS: Record<string, ColumnPrepConfig> = {
   churned: { column: 'churned', enabled: true, issue: 'Binary categorical', imputation: 'mode', outlierMethod: 'iqr', outlierTreatment: 'keep', outlierParam: 1.5, encoding: 'onehot', scaling: 'none', transform: 'none', aiRecommendation: 'One-hot encode', expectedImpact: 'Binary indicator', accepted: true },
 };
 
-const DEFAULT_ROLES: Record<string, ColumnRole> = {
-  customer_id: 'Identifier',
-  age: 'Feature',
-  region: 'Feature',
-  contract_type: 'Feature',
-  monthly_charges: 'Feature',
-  support_tickets: 'Feature',
-  churned: 'Feature',
-  tenure_months: 'Target',
-};
+const DEFAULT_ROLES: Record<string, ColumnRole> = {};
 
 let pollTimer: number | null = null;
 
@@ -288,8 +278,8 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   backendHealth: null,
   apiError: null,
 
-  organization: 'Acme Enterprise Analytics',
-  projectName: 'Customer Tenure Regression',
+  organization: 'Default Organization',
+  projectName: 'AutoML Workspace',
   activeWorkspace: 'data-setup',
   activeStage: 1,
   dataIntelTab: 'eda',
@@ -298,23 +288,23 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   draftSavedAt: null,
   aiDrawerOpen: false,
 
-  // ZERO mock runtime records — populated strictly from live backend APIs
+  // ZERO mock runtime records or hardcoded datasets — populated strictly from live backend APIs
   connections: [],
-  selectedConnectionId: 'conn-local-testing',
+  selectedConnectionId: '',
   discoveredSchemas: [],
 
   selectedSchema: 'main',
-  selectedTable: 'sales_customers',
-  addedTables: ['sales_customers'],
-  selectedDatasetColumns: SALES_CUSTOMERS_SCHEMA.map((c) => c.name),
+  selectedTable: '',
+  addedTables: [],
+  selectedDatasetColumns: [],
   joins: [],
   rowFilterSql: '',
   customSqlMode: false,
-  customSqlText: 'SELECT customer_id, age, region, contract_type, monthly_charges, support_tickets, churned, tenure_months\nFROM sales_customers\nLIMIT 600;',
+  customSqlText: '',
   samplingStrategy: 'none',
-  sampleSize: 600,
-  datasetName: 'sales_customers_snapshot',
-  datasetDescription: 'Live read-only snapshot from connected database.',
+  sampleSize: 0,
+  datasetName: '',
+  datasetDescription: '',
   datasetVersion: 'v1.0',
 
   datasetRows: [],
@@ -335,21 +325,21 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   treeCcpAlpha: 0.0,
   shuffleSplit: true,
 
-  modelName: 'Customer Tenure Predictor',
-  modelDescription: 'Predict tenure_months from customer billing, contract, and support attributes.',
-  owner: 'Workspace Operator',
-  businessDomain: 'Customer',
-  department: 'Revenue Operations',
+  modelName: 'Untitled Experiment',
+  modelDescription: '',
+  owner: '',
+  businessDomain: 'General',
+  department: 'Analytics',
   visibility: 'Project',
-  tags: ['customer', 'regression'],
+  tags: [],
   paradigm: 'supervised',
   mlCategory: 'regression',
-  targetColumn: 'tenure_months',
-  entityIdColumn: 'customer_id',
+  targetColumn: '',
+  entityIdColumn: '',
   timeColumn: '',
   itemColumn: '',
   columnRoles: DEFAULT_ROLES,
-  excludedColumns: ['customer_id'],
+  excludedColumns: [],
   justifiedLeakageCols: [],
 
   prepMode: 'hybrid',

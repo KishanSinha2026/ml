@@ -1324,7 +1324,7 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
                 "run_id": str(rm.run_id or ""),
                 "model_name": str(rm.name or ""),
                 "model_version": str(rm.version or ""),
-                "run_url": f"http://127.0.0.1:5000/#/experiments/{rm.experiment_id}/runs/{rm.run_id}" if rm.experiment_id and rm.run_id else "",
+                "run_url": f"{settings.mlflow_ui_url.rstrip('/')}/#/experiments/{rm.experiment_id}/runs/{rm.run_id}" if rm.experiment_id and rm.run_id else "",
                 "execution_logs": json.loads(job.logs_json or "[]")[-25:] if job else [],
             })
             # Fetch live metrics & artifacts directly from MLflow tracking server
@@ -2388,20 +2388,32 @@ def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
     n_rows, n_cols = int(len(df)), int(df.shape[1])
     logs.append(_slog("ProvAI Suggestion", "OK", f"Loaded '{req.table_name}' ({n_rows:,} rows × {n_cols} cols)."))
 
-    # Infer target from user text -> explicit target -> last sensible column
+    # Infer target strictly from columns that ACTUALLY exist in df:
+    # 1) Longest matching column name mentioned in user text
+    # 2) Valid explicit target_column passed in request
+    # 3) Last non-ID numeric column (or last non-ID column if none numeric)
     q_low = q.lower()
     inferred_target = ""
-    for col in df.columns:
+    target_source = ""
+    for col in sorted(df.columns, key=len, reverse=True):
         cl = col.lower()
-        if cl in q_low or cl.replace("_", " ") in q_low:
+        if len(cl) >= 2 and (cl in q_low or cl.replace("_", " ") in q_low):
             inferred_target = col
+            target_source = "matched from your question"
             break
     if not inferred_target and req.target_column and req.target_column in df.columns:
         inferred_target = req.target_column
+        target_source = "selected target column"
     if not inferred_target:
-        non_id = [c for c in df.columns if not re.search(r"(^id$|_id$|uuid|email|phone)", c.lower())]
-        inferred_target = non_id[-1] if non_id else df.columns[-1]
-    logs.append(_slog("ProvAI Suggestion", "INFO", f"Identified target column candidate: '{inferred_target}'."))
+        non_id = [c for c in df.columns if not re.search(r"(^id$|_id$|uuid|email|phone|ssn|password)", c.lower())]
+        num_non_id = [c for c in non_id if pd.api.types.is_numeric_dtype(df[c])]
+        if num_non_id:
+            inferred_target = num_non_id[-1]
+            target_source = "defaulted to last numeric non-ID column"
+        else:
+            inferred_target = non_id[-1] if non_id else df.columns[-1]
+            target_source = "defaulted to last non-ID column"
+    logs.append(_slog("ProvAI Suggestion", "INFO", f"Target column: '{inferred_target}' ({target_source})."))
 
     report = profile_dataframe(df, target_column=inferred_target, excluded_columns=req.excluded_columns)
     logs.append(_slog("ProvAI Suggestion", "OK", f"Profiled data · Quality {report['quality_score']['total']}/100 · Missing cells: {report['missing_cells']:,} · Leakage alerts: {len(report['leakage_findings'])}."))

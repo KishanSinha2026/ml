@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Upload, FileSpreadsheet, CheckCircle2, Table2, RefreshCw } from 'lucide-react';
 import { Badge, Button, InfoBanner, DataTypePill } from '../../components/ui/primitives';
-import { api } from '../../services/apiClient';
+import { api, API_BASE } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import { inferSchemaFromRows } from '../../utils/stats';
 import { cn } from '../../utils/cn';
@@ -128,7 +128,7 @@ export function UploadCsvSourceStepV2({ onUploaded }: { onUploaded?: () => void 
 
         {!backendConnected && (
           <InfoBanner tone="red">
-            <strong>Backend Offline:</strong> Start FastAPI on <code>http://127.0.0.1:8008</code> to upload CSV datasets and load real tables.
+            <strong>Backend Offline:</strong> Start FastAPI at <code>{API_BASE}</code> to upload CSV datasets and load real tables.
           </InfoBanner>
         )}
 

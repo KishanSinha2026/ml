@@ -1,6 +1,7 @@
 import { useNavigate } from 'react-router-dom';
 import { CheckCircle2, ExternalLink, Rocket, Activity } from 'lucide-react';
 import { Badge, Button, InfoBanner } from '../../components/ui/primitives';
+import { MLFLOW_UI_BASE } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 
 export function ReviewStepV2() {
@@ -106,7 +107,7 @@ export function ReviewStepV2() {
             <div className="flex flex-wrap items-center gap-2">
               {latestRun && (
                 <a
-                  href={`http://127.0.0.1:5000/#/experiments/${latestRun.experimentId}`}
+                  href={`${MLFLOW_UI_BASE}/#/experiments/${latestRun.experimentId}`}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] border border-[#E2E8F0] bg-white text-[12.5px] font-medium text-[#0F172A] hover:bg-slate-50"
