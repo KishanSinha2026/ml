@@ -72,7 +72,7 @@ async def _discover_tools_async(url: str, timeout_sec: float) -> list[dict[str, 
     from mcp.client.streamable_http import streamable_http_client
 
     async with asyncio.timeout(timeout_sec):
-        async with streamable_http_client(url) as (read_stream, write_stream, _):
+        async with streamable_http_client(url) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 resp = await session.list_tools()
@@ -91,7 +91,7 @@ async def _call_tool_async(url: str, tool_name: str, arguments: dict[str, Any], 
     from mcp.client.streamable_http import streamable_http_client
 
     async with asyncio.timeout(timeout_sec):
-        async with streamable_http_client(url) as (read_stream, write_stream, _):
+        async with streamable_http_client(url) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 res = await session.call_tool(tool_name, arguments=arguments)
