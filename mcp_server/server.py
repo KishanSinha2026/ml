@@ -282,35 +282,39 @@ def auto_select_training_parameters(
     target_column: str,
     schema_name: str = "main",
     training_job_id: str | None = None,
+    time_column: str | None = None,
 ) -> dict[str, Any]:
-    """Automatically select complete, evidence-based training parameters (algorithms, batching, split, CV, regularization, Optuna, timeout) from the real dataset."""
+    """Automatically select complete, evidence-based training parameters (algorithms, split, CV, regularization, Optuna, timeout) from the real dataset."""
     with SessionLocal() as db:
         df = _load_df_from_connection(db, connection_id, schema_name, table_name)
+    import pandas as _pd
     n_rows = int(len(df))
     n_cols = int(len(df.columns))
-    has_date = any("date" in c.lower() or "time" in c.lower() for c in df.columns)
+    is_ordered_time = bool(
+        time_column
+        and time_column in df.columns
+        and _pd.api.types.is_datetime64_any_dtype(df[time_column])
+        and df[time_column].is_monotonic_increasing
+    )
     target_is_cat = target_column in df.columns and (df[target_column].dtype == object or df[target_column].nunique() <= 10)
-    strategy = "timeseries_cv" if has_date else "stratified_kfold" if target_is_cat else "kfold"
+    strategy = "timeseries_cv" if is_ordered_time else "stratified_kfold" if target_is_cat else "kfold"
     cv_folds = 3 if (n_rows < 150 or n_rows >= 50000) else 5
     split = {"train_pct": 70, "val_pct": 15, "test_pct": 15} if n_rows >= 200 else {"train_pct": 65, "val_pct": 20, "test_pct": 15}
 
+    batch_enabled, batch_size, max_batches = False, 0, 0
     if n_rows >= 50000:
-        batch_enabled, batch_size, max_batches = True, 10000, 0
         algorithms = ["ridge", "decision_tree", "random_forest", "gradient_boosting"]
         depth, min_leaf, l2, subsample = 5, 10, 5.0, 0.8
         optuna_enabled, optuna_trials, timeout_sec = False, 6, 300
     elif n_rows >= 5000:
-        batch_enabled, batch_size, max_batches = True, 2000, 0
         algorithms = ["ridge", "decision_tree", "random_forest", "gradient_boosting"]
         depth, min_leaf, l2, subsample = 6, 5, 3.0, 0.85
         optuna_enabled, optuna_trials, timeout_sec = True, 6, 240
     elif n_rows >= 500:
-        batch_enabled, batch_size, max_batches = False, 5000, 5
         algorithms = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"]
         depth, min_leaf, l2, subsample = 5, 5, 3.0, 0.85
         optuna_enabled, optuna_trials, timeout_sec = True, 8, 180
     else:
-        batch_enabled, batch_size, max_batches = False, 5000, 5
         algorithms = ["linear_regression", "ridge", "lasso", "decision_tree"]
         depth, min_leaf, l2, subsample = 4, 4, 5.0, 0.9
         optuna_enabled, optuna_trials, timeout_sec = True, 10, 120

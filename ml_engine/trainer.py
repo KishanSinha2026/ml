@@ -40,6 +40,7 @@ SUPPORTED_ALGORITHMS = {
     "decision_tree": "Decision Tree",
     "random_forest": "Random Forest",
     "gradient_boosting": "Gradient Boosting",
+    "sgd_regressor": "SGD Regressor (Incremental)",
 }
 
 
@@ -869,6 +870,7 @@ def run_real_training_suite(
         "decision_tree": {"max_depth": tree_max_depth, "min_samples_leaf": tree_min_samples_leaf, "ccp_alpha": tree_ccp_alpha},
         "random_forest": {"n_estimators": 24, "max_depth": tree_max_depth, "min_samples_leaf": tree_min_samples_leaf, "ccp_alpha": tree_ccp_alpha},
         "gradient_boosting": {"n_estimators": 32, "learning_rate": 0.1, "max_depth": tree_max_depth, "min_samples_leaf": tree_min_samples_leaf, "subsample": tree_subsample, "ccp_alpha": tree_ccp_alpha},
+        "sgd_regressor": {"alpha": max(1e-6, float(reg_l2_lambda) * 1e-4)},
         "mean_baseline": {"strategy": "mean"},
     }
 
@@ -878,9 +880,9 @@ def run_real_training_suite(
     use_batches = int(batch_size or 0) > 0 and len(df_train) > int(batch_size)
     # Honest engine naming: report EXACTLY which estimator implementation runs!
     engine_name = (
-        "numpy_histogram_batched"
+        "scikit-learn-sgd-incremental"
         if use_batches
-        else ("scikit-learn" if _try_import_sklearn() else "numpy_deterministic")
+        else ("scikit-learn" if _try_import_sklearn() else "unavailable")
     )
     max_diag_rows = 8000 if len(df_dev) > 15000 else len(df_dev)
     if len(df_dev) > max_diag_rows:
@@ -1037,9 +1039,16 @@ def run_real_training_suite(
                 for t in trials_log:
                     all_optuna_trials.append({"algorithm": display_name, **t})
 
-            # Real Batch-Wise Training (out-of-core sequential mini-batches) when enabled!
+            # Genuine incremental batch training ONLY via scikit-learn SGDRegressor.partial_fit
+            # Retired unvalidated custom chunked-tree / best-chunk estimators.
             batch_history: list[dict[str, Any]] = []
             if use_batches and not is_baseline:
+                if algo_id != "sgd_regressor":
+                    raise ValueError(
+                        f"Incremental batch training is not supported for '{display_name}' ({algo_id}). "
+                        "Disable batch mode to train the standard scikit-learn estimator on the full training partition, "
+                        "or use 'sgd_regressor' for genuine partial_fit incremental training."
+                    )
                 bs = max(64, int(batch_size))
                 n_total_tr = len(X_tr_hold)
                 b_indices = [
@@ -1050,106 +1059,21 @@ def run_real_training_suite(
                     b_indices = b_indices[: int(max_batches)]
                 n_batches = len(b_indices)
                 rows_seen = 0
-
-                if algo_id == "gradient_boosting":
-                    main_est = _GradientBoostingModel(
-                        n_estimators=0,
-                        learning_rate=float(chosen_params.get("learning_rate", 0.1)),
-                        max_depth=int(chosen_params.get("max_depth", 4)),
-                        min_samples_leaf=int(chosen_params.get("min_samples_leaf", 3)),
-                        subsample=float(chosen_params.get("subsample", 0.85)),
-                        ccp_alpha=float(chosen_params.get("ccp_alpha", 0.0)),
-                        seed=random_seed,
-                    )
-                    trees_per_batch = max(2, min(8, 32 // max(1, n_batches)))
-                    main_est.init_val_ = float(np.mean(y_train[b_indices[0][0] : b_indices[0][1]]))
-                    main_est.trees = []
-                    for bi, (s_i, e_i) in enumerate(b_indices, start=1):
-                        check_guardrails()
-                        Xb, yb = X_tr_hold[s_i:e_i], y_train[s_i:e_i]
-                        pred_b = main_est.predict(Xb)
-                        for t_k in range(trees_per_batch):
-                            res_b = yb - pred_b
-                            tree = _DecisionTreeModel(main_est.max_depth, main_est.min_samples_leaf, None, main_est.ccp_alpha, random_seed + bi * 101 + t_k * 17)
-                            tree.fit(Xb, res_b)
-                            main_est.trees.append(tree)
-                            pred_b += main_est.learning_rate * tree.predict(Xb)
-                        rows_seen += e_i - s_i
-                        b_pred_va = main_est.predict(X_va_hold)
-                        b_r2 = _r2(y_val, b_pred_va)
-                        b_rmse = float(np.sqrt(_mse(y_val, b_pred_va)))
-                        batch_history.append({"batch": bi, "rows_processed": rows_seen, "val_r2": round(b_r2, 4), "rmse": round(b_rmse, 4)})
-                        emit("Train Candidate Models", min(92, pct + int((bi / n_batches) * 14)), f"{display_name} · Batch {bi}/{n_batches} ({rows_seen:,} rows) · Val R²={b_r2:.3f}, RMSE={b_rmse:.2f}")
-                elif algo_id == "random_forest":
-                    main_est = _RandomForestModel(
-                        n_estimators=0,
-                        max_depth=int(chosen_params.get("max_depth", 6)),
-                        min_samples_leaf=int(chosen_params.get("min_samples_leaf", 2)),
-                        ccp_alpha=float(chosen_params.get("ccp_alpha", 0.0)),
-                        seed=random_seed,
-                    )
-                    trees_per_batch = max(2, min(6, 24 // max(1, n_batches)))
-                    mf = max(1, int(np.sqrt(X_tr_hold.shape[1])))
-                    main_est.trees = []
-                    b_rng = np.random.default_rng(random_seed + 303)
-                    for bi, (s_i, e_i) in enumerate(b_indices, start=1):
-                        check_guardrails()
-                        Xb, yb = X_tr_hold[s_i:e_i], y_train[s_i:e_i]
-                        for t_k in range(trees_per_batch):
-                            sub = b_rng.integers(0, len(Xb), size=len(Xb))
-                            tree = _DecisionTreeModel(main_est.max_depth, main_est.min_samples_leaf, mf, main_est.ccp_alpha, random_seed + bi * 97 + t_k * 13)
-                            tree.fit(Xb[sub], yb[sub])
-                            main_est.trees.append(tree)
-                        rows_seen += e_i - s_i
-                        b_pred_va = main_est.predict(X_va_hold)
-                        b_r2 = _r2(y_val, b_pred_va)
-                        b_rmse = float(np.sqrt(_mse(y_val, b_pred_va)))
-                        batch_history.append({"batch": bi, "rows_processed": rows_seen, "val_r2": round(b_r2, 4), "rmse": round(b_rmse, 4)})
-                        emit("Train Candidate Models", min(92, pct + int((bi / n_batches) * 14)), f"{display_name} · Batch {bi}/{n_batches} ({rows_seen:,} rows) · Val R²={b_r2:.3f}, RMSE={b_rmse:.2f}")
-                elif algo_id in ("linear_regression", "ridge"):
-                    p_dim = X_tr_hold.shape[1]
-                    alpha_r = 1e-6 if algo_id == "linear_regression" else max(1e-6, float(chosen_params.get("alpha", 1.0)))
-                    XtX = np.zeros((p_dim, p_dim), dtype=float)
-                    Xty = np.zeros(p_dim, dtype=float)
-                    y_acc = 0.0
-                    x_acc = np.zeros(p_dim, dtype=float)
-                    main_est = _RidgeModel(alpha=alpha_r)
-                    for bi, (s_i, e_i) in enumerate(b_indices, start=1):
-                        check_guardrails()
-                        Xb, yb = X_tr_hold[s_i:e_i], y_train[s_i:e_i]
-                        rows_seen += e_i - s_i
-                        y_acc += float(np.sum(yb))
-                        x_acc += np.sum(Xb, axis=0)
-                        XtX += Xb.T @ Xb
-                        Xty += Xb.T @ yb
-                        xm = x_acc / rows_seen
-                        ym = y_acc / rows_seen
-                        XtXc = XtX - rows_seen * np.outer(xm, xm)
-                        Xtyc = Xty - rows_seen * xm * ym
-                        main_est.y_mean_ = ym
-                        main_est.coef_ = np.linalg.solve(XtXc + alpha_r * np.eye(p_dim), Xtyc)
-                        b_pred_va = main_est.predict(X_va_hold)
-                        b_r2 = _r2(y_val, b_pred_va)
-                        b_rmse = float(np.sqrt(_mse(y_val, b_pred_va)))
-                        batch_history.append({"batch": bi, "rows_processed": rows_seen, "val_r2": round(b_r2, 4), "rmse": round(b_rmse, 4)})
-                        emit("Train Candidate Models", min(92, pct + int((bi / n_batches) * 14)), f"{display_name} · Batch {bi}/{n_batches} ({rows_seen:,} rows) · Val R²={b_r2:.3f}, RMSE={b_rmse:.2f}")
-                else:
-                    best_est = None
-                    best_r2 = -1e9
-                    for bi, (s_i, e_i) in enumerate(b_indices, start=1):
-                        check_guardrails()
-                        _, est_b = _build_estimator(algo_id, chosen_params, random_seed + bi * 31)
-                        est_b.fit(X_tr_hold[s_i:e_i], y_train[s_i:e_i])
-                        rows_seen += e_i - s_i
-                        b_pred_va = est_b.predict(X_va_hold)
-                        b_r2 = _r2(y_val, b_pred_va)
-                        b_rmse = float(np.sqrt(_mse(y_val, b_pred_va)))
-                        if b_r2 >= best_r2:
-                            best_r2 = b_r2
-                            best_est = est_b
-                        batch_history.append({"batch": bi, "rows_processed": rows_seen, "val_r2": round(b_r2, 4), "rmse": round(b_rmse, 4)})
-                        emit("Train Candidate Models", min(92, pct + int((bi / n_batches) * 14)), f"{display_name} · Batch {bi}/{n_batches} ({rows_seen:,} rows) · Val R²={b_r2:.3f}, RMSE={b_rmse:.2f}")
-                    main_est = best_est
+                from sklearn.linear_model import SGDRegressor
+                main_est = SGDRegressor(
+                    alpha=float(chosen_params.get("alpha", 0.0001)),
+                    random_state=random_seed,
+                    warm_start=True,
+                )
+                for bi, (s_i, e_i) in enumerate(b_indices, start=1):
+                    check_guardrails()
+                    main_est.partial_fit(X_tr_hold[s_i:e_i], y_train[s_i:e_i])
+                    rows_seen += e_i - s_i
+                    b_pred_va = main_est.predict(X_va_hold)
+                    b_r2 = _r2(y_val, b_pred_va)
+                    b_rmse = float(np.sqrt(_mse(y_val, b_pred_va)))
+                    batch_history.append({"batch": bi, "rows_processed": rows_seen, "val_r2": round(b_r2, 4), "rmse": round(b_rmse, 4)})
+                    emit("Train Candidate Models", min(92, pct + int((bi / n_batches) * 14)), f"{display_name} · Batch {bi}/{n_batches} ({rows_seen:,} rows) · Val R²={b_r2:.3f}, RMSE={b_rmse:.2f}")
 
                 y_tr_eval_idx = np.arange(min(len(X_tr_hold), rows_seen))
                 train_r2 = _r2(y_train[y_tr_eval_idx], main_est.predict(X_tr_hold[y_tr_eval_idx]))

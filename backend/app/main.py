@@ -634,8 +634,15 @@ def health():
         "training_dependency_error": SKLEARN_ERROR or None,
         "sklearn_available": engine_name == "sklearn",
         "serving_mode": settings.serving_deployment_mode,
+        "serving_scope": "local_subprocess",
         "public_base_url": settings.public_base_url,
     }
+
+
+@app.get(f"{settings.api_prefix}/capabilities")
+def get_capabilities():
+    from ml_engine.capabilities import build_capability_registry
+    return build_capability_registry()
 
 
 # ---------- Connections & CSV Upload ----------
@@ -2526,25 +2533,29 @@ def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
             if target not in df or df[target].nunique() < 2:
                 raise HTTPException(400, "Choose a target with at least two distinct values.")
             n_rows, n_cols = int(len(df)), int(len(df.columns))
-            has_date = any("date" in c.lower() or "time" in c.lower() for c in df.columns)
+            # Do NOT recommend timeseries_cv merely because a column name contains 'date'/'time'
+            explicit_time_col = args.get("time_column") or ""
+            is_ordered_time = bool(
+                explicit_time_col
+                and explicit_time_col in df.columns
+                and pd.api.types.is_datetime64_any_dtype(df[explicit_time_col])
+                and df[explicit_time_col].is_monotonic_increasing
+            )
             target_is_cat = target in df.columns and (df[target].dtype == object or df[target].nunique() <= 10)
-            strategy = "timeseries_cv" if has_date else "stratified_kfold" if target_is_cat else "kfold"
+            strategy = "timeseries_cv" if is_ordered_time else "stratified_kfold" if target_is_cat else "kfold"
             cv_folds = 3 if (n_rows < 150 or n_rows >= 50000) else 5
             split = {"train_pct": 70, "val_pct": 15, "test_pct": 15} if n_rows >= 200 else {"train_pct": 65, "val_pct": 20, "test_pct": 15}
+            batch_enabled, batch_size, max_batches = False, 0, 0
             if n_rows >= 50000:
-                batch_enabled, batch_size, max_batches = True, 10000, 0
                 algos, depth, min_leaf, l2, subsample = ["ridge", "decision_tree", "random_forest", "gradient_boosting"], 5, 10, 5.0, 0.8
                 optuna_enabled, optuna_trials, timeout_sec = False, 6, 300
             elif n_rows >= 5000:
-                batch_enabled, batch_size, max_batches = True, 2000, 0
                 algos, depth, min_leaf, l2, subsample = ["ridge", "decision_tree", "random_forest", "gradient_boosting"], 6, 5, 3.0, 0.85
                 optuna_enabled, optuna_trials, timeout_sec = True, 6, 240
             elif n_rows >= 500:
-                batch_enabled, batch_size, max_batches = False, 5000, 5
                 algos, depth, min_leaf, l2, subsample = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"], 5, 5, 3.0, 0.85
                 optuna_enabled, optuna_trials, timeout_sec = True, 8, 180
             else:
-                batch_enabled, batch_size, max_batches = False, 5000, 5
                 algos, depth, min_leaf, l2, subsample = ["linear_regression", "ridge", "lasso", "decision_tree"], 4, 4, 5.0, 0.9
                 optuna_enabled, optuna_trials, timeout_sec = True, 10, 120
 

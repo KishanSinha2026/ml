@@ -37,7 +37,7 @@ try:
         RandomForestRegressor,
     )
     from sklearn.impute import SimpleImputer
-    from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, LogisticRegression, Ridge
+    from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, LogisticRegression, Ridge, SGDRegressor
     from sklearn.metrics import (
         accuracy_score,
         average_precision_score,
@@ -105,6 +105,7 @@ SUPPORTED_SKLEARN_REGRESSORS = {
     "hist_gradient_boosting": "HistGradientBoosting Regressor",
     "knn": "KNN Regressor",
     "svr": "Support Vector Regressor",
+    "sgd_regressor": "SGD Regressor (Incremental)",
 }
 
 
@@ -183,6 +184,8 @@ def build_sklearn_regressor(algo_id: str, params: dict[str, Any] | None = None, 
         return KNeighborsRegressor(n_neighbors=max(1, int(p.get("n_neighbors", 5))))
     if algo_id == "svr":
         return SVR(C=float(p.get("C", 1.0)))
+    if algo_id == "sgd_regressor":
+        return SGDRegressor(alpha=max(1e-6, float(p.get("alpha", 0.0001))), max_iter=1000, random_state=seed)
     if algo_id == "mean_baseline":
         return DummyRegressor(strategy="mean")
     raise ValueError(f"Unsupported regression algorithm: {algo_id}")
