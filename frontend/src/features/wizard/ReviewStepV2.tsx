@@ -100,7 +100,12 @@ export function ReviewStepV2() {
               </div>
               {finalTestEvaluated && finalTestMetrics && (
                 <div className="text-[12px] text-emerald-700 font-medium">
-                  Locked holdout test: R² {finalTestMetrics.r2.toFixed(3)} · RMSE {finalTestMetrics.rmse.toFixed(2)} · MAE {finalTestMetrics.mae.toFixed(2)}
+                  Locked holdout test:{' '}
+                  {Object.entries(finalTestMetrics)
+                    .filter(([k, v]) => typeof v === 'number' && Number.isFinite(v) && k !== 'n_rows')
+                    .slice(0, 4)
+                    .map(([k, v]) => `${k} ${Number(v).toFixed(3)}`)
+                    .join(' · ') || 'Evaluated'}
                 </div>
               )}
             </div>

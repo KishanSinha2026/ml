@@ -26,11 +26,12 @@ export function CategoryEvaluationPanel({
   data: Record<string, unknown>;
   onRegistered?: () => void;
 }) {
-  const { selectedTable, refreshModels } = useAutoMLStore();
+  const { selectedTable, refreshModels, refreshChampionState, championModelId, championFinalized, holdoutConsumed, finalTestEvaluated, finalTestMetrics } = useAutoMLStore();
   const models = (Array.isArray(data.models) ? data.models : []) as AnyModel[];
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [regBusy, setRegBusy] = useState(false);
   const [regMsg, setRegMsg] = useState<{ ok: boolean; msg: string } | null>(null);
+  const supportsChampionHoldout = category === 'forecasting' || category === 'recommendation';
 
   if (models.length === 0) {
     return (
@@ -80,6 +81,41 @@ export function CategoryEvaluationPanel({
     }
   };
 
+  const handleChampionAction = async (action: 'select' | 'finalize' | 'evaluate') => {
+    if (!jobId || !runId) return;
+    setRegBusy(true);
+    setRegMsg(null);
+    try {
+      if (action === 'select') {
+        await api.selectChampion({
+          training_job_id: jobId,
+          model_run_id: runId,
+          model_name: String(selected.name || selected.algorithmId),
+          priority: 'balanced',
+        });
+        await refreshChampionState(jobId);
+        setRegMsg({ ok: true, msg: `Selected champion: ${String(selected.name || selected.algorithmId)}.` });
+      } else if (action === 'finalize') {
+        await api.finalizeChampion({ training_job_id: jobId, model_run_id: runId });
+        await refreshChampionState(jobId);
+        setRegMsg({ ok: true, msg: `Finalized champion: ${String(selected.name || selected.algorithmId)}.` });
+      } else {
+        const res = await api.evaluateHoldout(jobId, runId);
+        await refreshChampionState(jobId);
+        const summary = Object.entries(res)
+          .filter(([k, v]) => typeof v === 'number' && Number.isFinite(v) && k !== 'n_rows')
+          .slice(0, 4)
+          .map(([k, v]) => `${k}=${Number(v).toFixed(4)}`)
+          .join(', ');
+        setRegMsg({ ok: true, msg: `Holdout evaluation complete (n=${res.n_rows ?? '?'}): ${summary}.` });
+      }
+    } catch (err) {
+      setRegMsg({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setRegBusy(false);
+    }
+  };
+
   const clusterDistData =
     category === 'clustering' && selected.cluster_distribution && typeof selected.cluster_distribution === 'object'
       ? Object.entries(selected.cluster_distribution as Record<string, number>).map(([k, v]) => ({
@@ -118,7 +154,20 @@ export function CategoryEvaluationPanel({
             Job: {jobId || '—'} · Snapshot: {String(data.dataset_snapshot_id || '—')} · MLflow Exp: {String(data.experiment_id || '—')} · Duration: {String(data.duration_ms || 0)} ms
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {supportsChampionHoldout && !selected.isBaseline && (
+            <>
+              <Button variant="secondary" size="sm" disabled={regBusy || championFinalized || holdoutConsumed} onClick={() => handleChampionAction('select')}>
+                1. Select Champion
+              </Button>
+              <Button variant="secondary" size="sm" disabled={regBusy || !championModelId || championFinalized || holdoutConsumed} onClick={() => handleChampionAction('finalize')}>
+                2. Finalize
+              </Button>
+              <Button variant="secondary" size="sm" disabled={regBusy || !championFinalized} onClick={() => handleChampionAction('evaluate')}>
+                3. {holdoutConsumed ? 'View Holdout' : 'Evaluate Holdout'}
+              </Button>
+            </>
+          )}
           <Button variant="secondary" size="sm" disabled={!canRegister || regBusy} onClick={() => handleRegister('Candidate')}>
             <PackageCheck className="w-3.5 h-3.5" /> Register Candidate
           </Button>
@@ -129,6 +178,16 @@ export function CategoryEvaluationPanel({
       </Card>
 
       {regMsg && <InfoBanner tone={regMsg.ok ? 'green' : 'red'}>{regMsg.msg}</InfoBanner>}
+      {supportsChampionHoldout && finalTestEvaluated && finalTestMetrics && (
+        <InfoBanner tone="green">
+          <strong>Final Locked Holdout Results:</strong>{' '}
+          {Object.entries(finalTestMetrics)
+            .filter(([k, v]) => typeof v === 'number' && Number.isFinite(v) && k !== 'n_rows')
+            .slice(0, 6)
+            .map(([k, v]) => `${k}=${Number(v).toFixed(4)}`)
+            .join(' · ')}
+        </InfoBanner>
+      )}
       {isTransductive && (
         <InfoBanner tone="amber">
           <span className="inline-flex items-center gap-1.5">
@@ -179,11 +238,10 @@ export function CategoryEvaluationPanel({
                 {category === 'forecasting' && (
                   <>
                     <th className="px-3 py-2 text-right">CV RMSE</th>
-                    <th className="px-3 py-2 text-right">Holdout RMSE</th>
-                    <th className="px-3 py-2 text-right">MAE</th>
-                    <th className="px-3 py-2 text-right">SMAPE %</th>
-                    <th className="px-3 py-2 text-right">MASE</th>
-                    <th className="px-3 py-2 text-right">R²</th>
+                    <th className="px-3 py-2 text-right">CV MAE</th>
+                    <th className="px-3 py-2 text-right">CV SMAPE %</th>
+                    <th className="px-3 py-2 text-right">CV RMSE Std</th>
+                    <th className="px-3 py-2 text-right">Holdout</th>
                   </>
                 )}
                 {category === 'recommendation' && (
@@ -247,11 +305,10 @@ export function CategoryEvaluationPanel({
                     {category === 'forecasting' && (
                       <>
                         <td className="px-3 py-2.5 text-right font-mono font-bold text-[#2563EB]">{fmt(mm.cv_rmse_mean)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono">{fmt(mm.rmse)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono">{fmt(mm.mae)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono">{fmt(mm.smape, 2)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono">{fmt(mm.mase)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono">{fmt(mm.r2)}</td>
+                        <td className="px-3 py-2.5 text-right font-mono">{fmt(mm.cv_mae_mean)}</td>
+                        <td className="px-3 py-2.5 text-right font-mono">{fmt(mm.cv_smape_mean, 2)}</td>
+                        <td className="px-3 py-2.5 text-right font-mono">{fmt(mm.cv_rmse_std)}</td>
+                        <td className="px-3 py-2.5 text-right"><Badge tone={holdoutConsumed ? 'green' : 'slate'}>{holdoutConsumed ? 'Evaluated' : 'Locked'}</Badge></td>
                       </>
                     )}
                     {category === 'recommendation' && (

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { ArrowUpRight, ArrowDownRight, FlaskConical, RefreshCw } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
@@ -10,8 +11,26 @@ export function ExperimentComparisonView() {
     executeRealTraining,
   } = useAutoMLStore();
 
-  const latest = experimentRuns[0];
-  const previous = experimentRuns[1];
+  const [runAId, setRunAId] = useState<string>('');
+  const [runBId, setRunBId] = useState<string>('');
+
+  const runA = experimentRuns.find((r) => r.id === runAId);
+  const runB = experimentRuns.find((r) => r.id === runBId);
+
+  const compatibilityError = (() => {
+    if (!runA || !runB) return null;
+    if (runA.id === runB.id) return 'Select two different training runs to compare.';
+    if (runA.problemType !== runB.problemType) {
+      return `Incompatible ML categories: '${runA.problemType}' vs '${runB.problemType}'.`;
+    }
+    if ((runA.targetColumn || '') !== (runB.targetColumn || '')) {
+      return `Incompatible targets: '${runA.targetColumn || 'none'}' vs '${runB.targetColumn || 'none'}'.`;
+    }
+    if (runA.validationStrategy !== runB.validationStrategy) {
+      return `Different validation strategies: '${runA.validationStrategy}' vs '${runB.validationStrategy}'.`;
+    }
+    return null;
+  })();
 
   const handleRetrain = () => {
     executeRealTraining('Real Comparison Retrain');
@@ -35,43 +54,82 @@ export function ExperimentComparisonView() {
         </Button>
       </div>
 
-      {!previous && (
-        <InfoBanner tone="blue">
-          Currently 1 training run is logged. Click <strong>&ldquo;Run Regularized Retrain to Compare&rdquo;</strong> above (or apply recommendations inside Model Intelligence) to generate Run #2 and inspect direction-aware metric diffs.
-        </InfoBanner>
-      )}
+      <Card className="p-4 flex flex-wrap items-center gap-3">
+        <div className="text-[12.5px] font-semibold text-[#0F172A]">Compare compatible runs:</div>
+        <select
+          value={runAId}
+          onChange={(e) => setRunAId(e.target.value)}
+          className="px-2.5 py-1.5 border border-[#E2E8F0] rounded-[7px] text-[12px] bg-white"
+        >
+          <option value="">Select baseline run (A)...</option>
+          {experimentRuns.map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.label} · {r.problemType || 'regression'} · {r.targetColumn || 'no target'} · {r.datasetVersion}
+            </option>
+          ))}
+        </select>
+        <select
+          value={runBId}
+          onChange={(e) => setRunBId(e.target.value)}
+          className="px-2.5 py-1.5 border border-[#E2E8F0] rounded-[7px] text-[12px] bg-white"
+        >
+          <option value="">Select comparison run (B)...</option>
+          {experimentRuns.map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.label} · {r.problemType || 'regression'} · {r.targetColumn || 'no target'} · {r.datasetVersion}
+            </option>
+          ))}
+        </select>
+      </Card>
 
-      {latest && previous && (
+      {compatibilityError && <InfoBanner tone="amber">{compatibilityError}</InfoBanner>}
+      {!runA || !runB ? (
+        <InfoBanner tone="blue">
+          Explicitly select two compatible runs (same ML category, target, and validation strategy) to view metric deltas.
+        </InfoBanner>
+      ) : null}
+
+      {runA && runB && !compatibilityError && (
         <Card className="p-4 border-t-[3px] border-t-[#2563EB]">
           <div className="flex items-center justify-between mb-3">
-            <h3 className="text-[13.5px] font-semibold">Latest vs Previous Experiment Delta</h3>
-            <span className="text-[11.5px] text-slate-500">Direction-aware improvement indicators</span>
+            <h3 className="text-[13.5px] font-semibold">
+              {runB.label} vs {runA.label} ({runA.problemType})
+            </h3>
+            <span className="text-[11.5px] text-slate-500">
+              Dataset versions: {runA.datasetVersion} → {runB.datasetVersion}
+            </span>
           </div>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            {[
-              { label: 'Best Validation R²', prev: previous.bestR2, curr: latest.bestR2, higherBetter: true, d: 3 },
-              { label: 'Best RMSE', prev: previous.bestRmse, curr: latest.bestRmse, higherBetter: false, d: 2 },
-              { label: 'Generalization Gap', prev: previous.generalizationGap, curr: latest.generalizationGap, higherBetter: false, d: 2 },
-              { label: 'CV Stability (Std)', prev: previous.cvStd, curr: latest.cvStd, higherBetter: false, d: 3 },
-            ].map((m) => {
-              if (m.curr == null || m.prev == null) return null;
-              const diff = m.curr - m.prev;
-              const improved = m.higherBetter ? diff > 0 : diff < 0;
-              return (
-                <div key={m.label} className="bg-slate-50 border border-slate-200 rounded-[8px] p-3">
-                  <div className="text-[11px] text-slate-500">{m.label}</div>
-                  <div className="flex items-baseline gap-2 mt-1">
-                    <span className="font-mono font-bold text-[18px] text-[#0F172A]">{m.curr.toFixed(m.d)}</span>
-                    <span className={`inline-flex items-center text-[11.5px] font-mono font-semibold ${improved ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
-                      {improved ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
-                      {diff >= 0 ? '+' : ''}{diff.toFixed(m.d)}
-                    </span>
+          {runA.problemType === 'regression' ? (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              {[
+                { label: 'Best Validation R²', prev: runA.bestR2, curr: runB.bestR2, higherBetter: true, d: 3 },
+                { label: 'Best RMSE', prev: runA.bestRmse, curr: runB.bestRmse, higherBetter: false, d: 2 },
+                { label: 'Generalization Gap', prev: runA.generalizationGap, curr: runB.generalizationGap, higherBetter: false, d: 2 },
+                { label: 'CV Stability (Std)', prev: runA.cvStd, curr: runB.cvStd, higherBetter: false, d: 3 },
+              ].map((m) => {
+                if (typeof m.curr !== 'number' || typeof m.prev !== 'number') return null;
+                const diff = m.curr - m.prev;
+                const improved = m.higherBetter ? diff > 0 : diff < 0;
+                return (
+                  <div key={m.label} className="bg-slate-50 border border-slate-200 rounded-[8px] p-3">
+                    <div className="text-[11px] text-slate-500">{m.label}</div>
+                    <div className="flex items-baseline gap-2 mt-1">
+                      <span className="font-mono font-bold text-[18px] text-[#0F172A]">{m.curr.toFixed(m.d)}</span>
+                      <span className={`inline-flex items-center text-[11.5px] font-mono font-semibold ${improved ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
+                        {improved ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
+                        {diff >= 0 ? '+' : ''}{diff.toFixed(m.d)}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-slate-400 font-mono mt-0.5">A: {m.prev.toFixed(m.d)}</div>
                   </div>
-                  <div className="text-[10.5px] text-slate-400 font-mono mt-0.5">prev: {m.prev.toFixed(m.d)}</div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="text-[12px] text-slate-600">
+              Leading models: <strong>{runA.bestModel}</strong> vs <strong>{runB.bestModel}</strong> · Metric: <code>{runA.optimizationMetric || runA.bestMetricName || 'N/A'}</code> · Durations: {runA.durationMs} ms vs {runB.durationMs} ms.
+            </div>
+          )}
         </Card>
       )}
 

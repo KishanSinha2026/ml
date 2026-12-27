@@ -4,7 +4,7 @@ import { TrainingChat } from './TrainingChat';
 import { useNavigate } from 'react-router-dom';
 import { Check, AlertTriangle, Terminal } from 'lucide-react';
 import { Badge, Button, Drawer, TabsBar } from '../components/ui/primitives';
-import { useAutoMLStore } from '../stores/useAutoMLStore';
+import { useAutoMLStore, buildFeatureConfig } from '../stores/useAutoMLStore';
 import type { WorkflowStageId, WorkspaceId } from '../types/automl';
 import { DetailsStepV2 } from '../features/wizard/DetailsStepV2';
 import { UploadCsvSourceStepV2 } from '../features/wizard/UploadCsvSourceStepV2';
@@ -37,6 +37,11 @@ const METRIC_LABELS: Record<string, string> = {
   mae: 'MAE',
   neg_mse: 'Neg MSE',
 };
+
+const formatMetric = (value: unknown) =>
+  typeof value === 'number' && Number.isFinite(value)
+    ? value.toFixed(4)
+    : 'Unavailable';
 
 export function AutoMLWorkspacePage() {
   const navigate = useNavigate();
@@ -86,35 +91,38 @@ export function AutoMLWorkspacePage() {
     addStepLogs([{ stage: stageOverride || STAGES[activeStage - 1].label, level, message }]);
   };
 
-  // Automatically log real Evaluation summary when leaderboard loads
+  // Automatically log real Evaluation summary using category-aware metric formatting
   useEffect(() => {
     if (leaderboardModels.length > 0 && activeStage === 7) {
       const top = leaderboardModels.find((m) => !m.isBaseline) || leaderboardModels[0];
       if (top) {
-        addStepLogs([
-          {
-            stage: 'Evaluation',
-            level: 'OK',
-            message: `Evaluated ${leaderboardModels.length} model(s) — top candidate: ${top.name} (CV R² ${top.r2.toFixed(3)}, RMSE ${top.rmse.toFixed(2)}, Gap ${top.generalizationGap.toFixed(2)}, Health: ${top.health}).`,
-          },
-        ]);
+        const msg =
+          mlCategory === 'regression'
+            ? `Evaluated ${leaderboardModels.length} model(s) — top candidate: ${top.name} (CV R² ${formatMetric(top.r2)}, RMSE ${formatMetric(top.rmse)}, Gap ${formatMetric(top.generalizationGap)}, Health: ${top.health}).`
+            : `Evaluated ${leaderboardModels.length} model(s) for ${mlCategory} — top candidate: ${top.name}.`;
+        addStepLogs([{ stage: 'Evaluation', level: 'OK', message: msg }]);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeStage, leaderboardModels.length]);
+  }, [activeStage, leaderboardModels.length, mlCategory]);
 
   useEffect(() => {
     if (finalTestMetrics) {
+      const summary = Object.entries(finalTestMetrics)
+        .filter(([k, v]) => typeof v === 'number' && Number.isFinite(v) && k !== 'n_rows')
+        .slice(0, 4)
+        .map(([k, v]) => `${k}=${formatMetric(v)}`)
+        .join(', ');
       addStepLogs([
         {
           stage: 'Evaluation',
           level: 'OK',
-          message: `Locked holdout evaluation complete (${finalTestMetrics.n_rows ?? '?'} rows): R² ${finalTestMetrics.r2.toFixed(3)}, RMSE ${finalTestMetrics.rmse.toFixed(2)}, MAE ${finalTestMetrics.mae.toFixed(2)}.`,
+          message: `Locked holdout evaluation complete (${finalTestMetrics.n_rows ?? '?'} rows)${summary ? `: ${summary}` : ''}.`,
         },
       ]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [finalTestMetrics?.r2, finalTestMetrics?.rmse]);
+  }, [finalTestMetrics]);
 
   // Combine stepLogs + real trainingLogs into a unified right-side stream
   const unifiedLogs = useMemo(() => {
@@ -187,19 +195,48 @@ export function AutoMLWorkspacePage() {
 
   const approve = async () => {
     if (busy || isTraining) return;
+    if (activeStage === 2 && datasetRows.length === 0) {
+      log('Upload or select a CSV dataset to continue.', 'Source', 'WARN');
+      return;
+    }
+    if (activeStage === 4 && readiness.blockers.length > 0) {
+      log(readiness.blockers[0], 'Features', 'WARN');
+      return;
+    }
     if (activeStage === 6 && (!activeJobId || activeJobStatus !== 'completed')) {
       log('Start training and wait for this run to complete.', 'Training', 'WARN');
       return;
     }
     const state = useAutoMLStore.getState();
-    const args = { connection_id: state.selectedConnectionId, schema_name: state.selectedSchema,
-      table_name: selectedTable, selected_columns: state.selectedDatasetColumns, target_column: targetColumn,
-      excluded_columns: excludedColumns, training_job_id: activeJobId };
+    const activeSnapshotId =
+      state.uploadedSnapshot &&
+      state.uploadedSnapshot.connection === state.selectedConnectionId &&
+      state.uploadedSnapshot.schema === state.selectedSchema &&
+      state.uploadedSnapshot.table === state.selectedTable &&
+      !state.rowFilterSql.trim() &&
+      !state.customSqlMode &&
+      state.samplingStrategy === 'none'
+        ? state.uploadedSnapshot.id
+        : undefined;
+    const args = {
+      connection_id: state.selectedConnectionId,
+      schema_name: state.selectedSchema,
+      table_name: selectedTable,
+      snapshot_id: activeSnapshotId,
+      selected_columns: state.selectedDatasetColumns,
+      target_column: targetColumn,
+      excluded_columns: excludedColumns,
+      ml_category: state.mlCategory,
+      time_column: state.timeColumn || undefined,
+      user_column: state.entityIdColumn || undefined,
+      item_column: state.itemColumn || undefined,
+      training_job_id: activeJobId || undefined,
+    };
     const tools: Partial<Record<WorkflowStageId, string[]>> = {
       2: ['analyze_dataset_metadata'], 3: ['recommend_validation_strategy'],
       4: ['detect_data_leakage', 'recommend_preprocessing_and_algorithms'],
       5: ['auto_select_training_parameters'], 6: ['compare_models_and_select_champion'],
-      7: ['diagnose_overfitting'],
+      7: ['diagnose_model_health'],
     };
     const stageName = STAGES[activeStage - 1].label;
     setBusy(true);
@@ -207,40 +244,46 @@ export function AutoMLWorkspacePage() {
       // Real backend preprocessing preview logs right before moving from Step 5 → Step 6
       if (activeStage === 5 && backendConnected && selectedTable) {
         log('Running real preprocessing dry-run before Training...', 'Preprocessing', 'INFO');
-        const prepRes = await api.previewPreprocessing({
-          connection_id: state.selectedConnectionId,
-          schema_name: state.selectedSchema,
-          table_name: selectedTable,
-          selected_columns: state.selectedDatasetColumns,
-          target_column: targetColumn || undefined,
-          excluded_columns: excludedColumns,
-          global_prep: { ...state.globalPrep, removeDuplicates: state.removeDuplicates } as unknown as Record<string, unknown>,
-          feature_eng: state.featureEng as unknown as Record<string, unknown>,
-        });
-        addStepLogs(prepRes.logs);
+        try {
+          const prepRes = await api.previewPreprocessing({
+            connection_id: state.selectedConnectionId,
+            schema_name: state.selectedSchema,
+            table_name: selectedTable,
+            snapshot_id: activeSnapshotId,
+            selected_columns: state.selectedDatasetColumns,
+            target_column: targetColumn || undefined,
+            excluded_columns: excludedColumns,
+            prep_configs: state.prepConfigs,
+            global_prep: { ...state.globalPrep, removeDuplicates: state.removeDuplicates } as unknown as Record<string, unknown>,
+            feature_eng: state.featureEng as unknown as Record<string, unknown>,
+            feature_engineering: buildFeatureConfig(state),
+          });
+          addStepLogs(prepRes.logs);
+        } catch (prepErr) {
+          log(`Preprocessing preview skipped: ${prepErr instanceof Error ? prepErr.message : String(prepErr)}`, 'Preprocessing', 'WARN');
+        }
       }
+      // Recommendations remain advisory and non-blocking for valid navigation!
       for (const tool of tools[activeStage] || []) {
-        log('Running ProvAI Suggestion · ' + tool.replaceAll('_', ' '), stageName, 'INFO');
-        const response = await api.invokeTool(tool, args);
-        log(response.summary, stageName, 'OK');
-        const detail = response.result as { recommendations?: { title: string }[]; leakage_findings?: { message: string }[] };
-        detail.leakage_findings?.slice(0, 5).forEach(item => log(item.message, stageName, 'WARN'));
-        detail.recommendations?.slice(0, 5).forEach(item => log(item.title, stageName, 'INFO'));
-        if (activeStage === 5) {
-          const { parameters: p } = response.result as { parameters: {
-            algorithms: typeof selectedAlgorithms; cv_folds: number; tree_max_depth: number;
-            tree_min_samples_leaf: number; reg_l2_lambda: number; tree_subsample: number } };
-          useAutoMLStore.setState({ selectedAlgorithms: p.algorithms, cvFolds: p.cv_folds,
-            treeMaxDepth: p.tree_max_depth, treeMinSamplesLeaf: p.tree_min_samples_leaf,
-            regL2Lambda: p.reg_l2_lambda, treeSubsample: p.tree_subsample });
-          setTrainingSubTab('configure');
+        if (['diagnose_model_health', 'compare_models_and_select_champion'].includes(tool) && !activeJobId) continue;
+        try {
+          log('Running ProvAI Suggestion · ' + tool.replaceAll('_', ' '), stageName, 'INFO');
+          const response = await api.invokeTool(tool, args);
+          log(`${response.summary} (${response.execution_mode})`, stageName, 'OK');
+          const detail = response.result as { recommendations?: { title: string }[]; leakage_findings?: { message: string }[]; reasons?: string[] };
+          detail.leakage_findings?.slice(0, 5).forEach(item => log(item.message, stageName, 'WARN'));
+          detail.recommendations?.slice(0, 5).forEach(item => log(item.title, stageName, 'INFO'));
+          if (activeStage === 5) {
+            log('Recommendation ready — use "Auto-Select (ProvAI Suggestion)" in Training Config to apply it. Manual settings preserved.', stageName, 'INFO');
+            setTrainingSubTab('configure');
+          }
+        } catch (recErr) {
+          log(`Recommendation unavailable (${tool}): ${recErr instanceof Error ? recErr.message : String(recErr)}`, stageName, 'WARN');
         }
       }
       log('Approved · ' + stageName, stageName, 'OK');
       goStage((activeStage + 1) as WorkflowStageId);
       void state.refreshMcpTraces();
-    } catch (error) {
-      log('Error · ' + (error instanceof Error ? error.message : String(error)), stageName, 'ERR');
     } finally {
       setBusy(false);
     }

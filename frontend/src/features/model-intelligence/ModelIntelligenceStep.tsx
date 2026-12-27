@@ -98,9 +98,10 @@ export function ModelIntelligenceStep({
       return b.r2 - a.r2;
     })[0];
 
-  const meetsCriteria = (bestCandidate?.r2 ?? 0) >= 0.2;
+  const meetsCriteria = Boolean(bestCandidate && !bestCandidate.isBaseline && typeof bestCandidate.r2 === 'number' && Number.isFinite(bestCandidate.r2) && bestCandidate.r2 > 0);
   const [registration, setRegistration] = useState('');
   const [selectedClsRunId, setSelectedClsRunId] = useState<string>('');
+  const [clsBusy, setClsBusy] = useState(false);
 
   if (
     mlCategory === 'clustering' ||
@@ -164,6 +165,50 @@ export function ModelIntelligenceStep({
         setRegistration(String(err));
       }
     };
+    const handleClsSelect = async () => {
+      if (!activeCls || !classificationRun) return;
+      setClsBusy(true);
+      try {
+        await api.selectChampion({
+          training_job_id: classificationRun.id,
+          model_run_id: activeCls.runId,
+          model_name: activeCls.name,
+          priority: championPriority,
+        });
+        await useAutoMLStore.getState().refreshChampionState(classificationRun.id);
+        setRegistration(`Selected champion: ${activeCls.name}`);
+      } catch (err) {
+        setRegistration(err instanceof Error ? err.message : String(err));
+      } finally {
+        setClsBusy(false);
+      }
+    };
+    const handleClsFinalize = async () => {
+      if (!activeCls || !classificationRun) return;
+      setClsBusy(true);
+      try {
+        await api.finalizeChampion({ training_job_id: classificationRun.id, model_run_id: activeCls.runId });
+        await useAutoMLStore.getState().refreshChampionState(classificationRun.id);
+        setRegistration(`Finalized champion: ${activeCls.name}`);
+      } catch (err) {
+        setRegistration(err instanceof Error ? err.message : String(err));
+      } finally {
+        setClsBusy(false);
+      }
+    };
+    const handleClsEvaluateHoldout = async () => {
+      if (!activeCls || !classificationRun) return;
+      setClsBusy(true);
+      try {
+        const res = await api.evaluateHoldout(classificationRun.id, activeCls.runId);
+        await useAutoMLStore.getState().refreshChampionState(classificationRun.id);
+        setRegistration(`Holdout evaluated (n=${res.n_rows ?? '?'}): F1=${fNum(res.f1)}, Accuracy=${fNum(res.accuracy)}, ROC-AUC=${fNum(res.roc_auc)}`);
+      } catch (err) {
+        setRegistration(err instanceof Error ? err.message : String(err));
+      } finally {
+        setClsBusy(false);
+      }
+    };
     const fNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(4) : '—');
     return (
       <div className="space-y-4">
@@ -175,11 +220,28 @@ export function ModelIntelligenceStep({
             </p>
           </div>
           {activeCls && !activeCls.isBaseline && (
-            <Button variant="primary" size="sm" disabled={registration === 'Registering…'} onClick={register}>
-              Register {activeCls.name} in MLflow
-            </Button>
+            <div className="flex flex-wrap gap-1.5">
+              <Button variant="secondary" size="xs" disabled={clsBusy || championFinalized || holdoutConsumed} onClick={handleClsSelect}>
+                1. Select Champion
+              </Button>
+              <Button variant="secondary" size="xs" disabled={clsBusy || !championModelId || championFinalized || holdoutConsumed} onClick={handleClsFinalize}>
+                2. Finalize
+              </Button>
+              <Button variant="secondary" size="xs" disabled={clsBusy || !championFinalized} onClick={handleClsEvaluateHoldout}>
+                3. {holdoutConsumed ? 'View Holdout' : 'Evaluate Holdout'}
+              </Button>
+              <Button variant="primary" size="xs" disabled={registration === 'Registering…' || clsBusy} onClick={register}>
+                Register in MLflow
+              </Button>
+            </div>
           )}
         </Card>
+        {finalTestEvaluated && finalTestMetrics && (
+          <InfoBanner tone="green">
+            <strong>Final Holdout Results:</strong> F1 = <strong>{fNum(finalTestMetrics.f1)}</strong> · Precision = <strong>{fNum(finalTestMetrics.precision)}</strong> · Recall = <strong>{fNum(finalTestMetrics.recall)}</strong> · ROC-AUC = <strong>{fNum(finalTestMetrics.roc_auc)}</strong>
+            {holdoutFingerprint && <> · SHA-256 <code>{holdoutFingerprint.slice(0, 12)}</code></>}
+          </InfoBanner>
+        )}
         {registration && <InfoBanner tone={registration.startsWith('Registered') ? 'green' : 'amber'}>{registration}</InfoBanner>}
         {!activeCls ? (
           <Card className="p-8 text-center text-[13px] text-[#64748B]">
@@ -497,7 +559,7 @@ export function ModelIntelligenceStep({
               variant="secondary"
               size="sm"
               disabled={!championModelId || championFinalized || holdoutConsumed}
-              onClick={finalizeChampion}
+              onClick={() => void finalizeChampion()}
             >
               2. Finalize Champion
             </Button>
@@ -505,7 +567,7 @@ export function ModelIntelligenceStep({
               variant="primary"
               size="sm"
               disabled={!championFinalized || holdoutStatus === 'evaluating'}
-              onClick={runFinalTestEvaluation}
+              onClick={() => void runFinalTestEvaluation()}
             >
               <Lock className="w-3.5 h-3.5" /> {holdoutConsumed ? 'View Consumed Holdout Result' : '3. Evaluate Locked Holdout'}
             </Button>
@@ -521,11 +583,11 @@ export function ModelIntelligenceStep({
         {finalTestEvaluated && finalTestMetrics && (
           <InfoBanner tone="green">
             <strong>Final Holdout Results{finalTestMetrics.idempotent_replay ? ' (Persisted Replay)' : ''}:</strong>{' '}
-            R² = <strong>{finalTestMetrics.r2.toFixed(3)}</strong> · RMSE = <strong>{finalTestMetrics.rmse.toFixed(2)}</strong> · MAE = <strong>{finalTestMetrics.mae.toFixed(2)}</strong>
+            R² = <strong>{typeof finalTestMetrics.r2 === 'number' ? finalTestMetrics.r2.toFixed(3) : 'Unavailable'}</strong> · RMSE = <strong>{typeof finalTestMetrics.rmse === 'number' ? finalTestMetrics.rmse.toFixed(2) : 'Unavailable'}</strong> · MAE = <strong>{typeof finalTestMetrics.mae === 'number' ? finalTestMetrics.mae.toFixed(2) : 'Unavailable'}</strong>
             {holdoutFingerprint && <> · SHA-256 <code>{holdoutFingerprint.slice(0, 12)}</code></>}
-            {finalTestMetrics.mlflow_logged === false && <> · <em>MLflow offline (persisted in DB only)</em></>}
+            {finalTestMetrics.mlflow_logged === false && <> · <em>MLflow sync pending{finalTestMetrics.mlflow_sync_error ? `: ${finalTestMetrics.mlflow_sync_error}` : ''}</em></>}
             {finalTestMetrics.mlflow_logged === true && <> · <em>Logged to MLflow holdout_* namespace</em></>}
-            {' — '}{finalTestMetrics.note}
+            {finalTestMetrics.note ? ` — ${finalTestMetrics.note}` : ''}
           </InfoBanner>
         )}
       </Card>

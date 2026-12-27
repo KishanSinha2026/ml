@@ -62,7 +62,7 @@ export interface BackendHealth {
 
 export interface TrainJobStatusResponse {
   job_id: string;
-  status: 'running' | 'completed' | 'cancelled' | 'failed';
+  status: 'queued' | 'running' | 'cancelling' | 'completed' | 'cancelled' | 'failed' | 'timed_out' | 'interrupted';
   stage: string;
   progress: number;
   logs: string[];
@@ -103,12 +103,26 @@ export interface MonitoringResponse {
     alerts: Array<{ severity: string; metric: string; feature?: string; value: number; threshold: number; message: string }>;
     [key: string]: unknown;
   };
-  config: { psi_threshold: number; ks_alpha: number; frequency: 'Manual' | 'Hourly' | 'Daily' | 'Weekly' };
+  config: {
+    psi_threshold: number;
+    ks_alpha: number;
+    frequency: 'Manual' | 'Hourly' | 'Daily' | 'Weekly';
+    last_status?: string;
+    last_error?: string;
+    mlflow_sync_status?: string;
+    mlflow_sync_error?: string;
+  };
   metrics: {
     prediction_volume: number;
+    current_version_predictions?: number;
+    current_version_requests?: number;
     lifetime_predictions?: number;
+    lifetime_requests?: number;
     window_predictions?: number;
+    window_requests?: number;
+    window_records?: number;
     window_limit?: number;
+    outcome_counts?: Record<string, number>;
     success_rate: number | null;
     error_rate: number | null;
     p50_latency_ms?: number | null;
@@ -123,6 +137,8 @@ export interface MonitoringResponse {
     model_name: string;
     model_version: string;
     run_url: string;
+    reference_scope?: string;
+    reference_warning?: string;
     training_metrics: Record<string, number>;
     artifacts: string[];
     execution_logs: string[];
@@ -283,14 +299,20 @@ export const api = {
         status: string;
         experimentId: string;
         parentRunId: string;
+        connectionId?: string;
+        schemaName?: string;
+        snapshotId?: string;
         datasetVersion: string;
         featureCount: number;
         excludedFeatures: string[];
         durationMs: number;
         bestModel: string;
-        bestR2: number;
-        bestRmse: number;
-        bestMae: number;
+        bestMetricName?: string;
+        optimizationMetric?: string;
+        validationStrategy?: string;
+        bestR2: number | null;
+        bestRmse: number | null;
+        bestMae: number | null;
         generalizationGap: number;
         cvStd: number;
         engine: string;
@@ -300,7 +322,11 @@ export const api = {
         problemType: string;
         targetColumn: string;
         tableName: string;
-        models: ModelCandidateResult[] | ClassificationCandidate[];
+        timeColumn?: string;
+        userColumn?: string;
+        itemColumn?: string;
+        holdoutStatus?: string;
+        models: Array<ModelCandidateResult | ClassificationCandidate | Record<string, unknown>>;
       }>;
     }>('/experiments'),
   getChampionState: (trainingJobId: string) =>
@@ -316,22 +342,15 @@ export const api = {
       } | null;
       finalized: boolean;
       finalized_at?: string | null;
-      holdout_status: 'locked' | 'evaluating' | 'completed' | 'failed';
+      holdout_status: 'locked' | 'evaluating' | 'completed' | 'completed_pending_mlflow_sync' | 'failed';
       holdout_evaluated: boolean;
       holdout_consumed: boolean;
       holdout_error: string;
       holdout_fingerprint: string;
       holdout_evaluated_at?: string | null;
-      holdout_metrics: {
-        r2: number;
-        rmse: number;
-        mae: number;
-        n_rows?: number;
-        note: string;
-        holdout_fingerprint?: string;
-        mlflow_logged?: boolean;
-        idempotent_replay?: boolean;
-      } | null;
+      mlflow_sync_status?: string;
+      mlflow_sync_error?: string;
+      holdout_metrics: Record<string, unknown> | null;
     }>(`/automl/champion/${encodeURIComponent(trainingJobId)}`),
   selectChampion: (payload: { training_job_id: string; model_run_id: string; model_name: string; priority: string }) =>
     apiFetch<{ id: string; status: string; finalized: boolean; holdout_status: string }>('/automl/champion/select', {
@@ -342,7 +361,7 @@ export const api = {
     apiFetch<{
       champion: { id: string; model_run_id: string; model_name: string; status: string } | null;
       finalized: boolean;
-      holdout_status: 'locked' | 'evaluating' | 'completed' | 'failed';
+      holdout_status: 'locked' | 'evaluating' | 'completed' | 'completed_pending_mlflow_sync' | 'failed';
       holdout_consumed: boolean;
       idempotent_replay?: boolean;
     }>('/automl/champion/finalize', {
@@ -350,17 +369,17 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   evaluateHoldout: (trainingJobId: string, modelRunId: string) =>
-    apiFetch<{
-      r2: number;
-      rmse: number;
-      mae: number;
-      n_rows: number;
-      note: string;
-      holdout_status?: 'locked' | 'evaluating' | 'completed' | 'failed';
+    apiFetch<Record<string, unknown> & {
+      problem_type?: string;
+      n_rows?: number;
+      note?: string;
+      holdout_status?: 'locked' | 'evaluating' | 'completed' | 'completed_pending_mlflow_sync' | 'failed';
       holdout_consumed?: boolean;
       holdout_fingerprint?: string;
       holdout_evaluated_at?: string;
       mlflow_logged?: boolean;
+      mlflow_sync_status?: string;
+      mlflow_sync_error?: string;
       idempotent_replay?: boolean;
     }>(
       `/automl/champion/evaluate-holdout?training_job_id=${encodeURIComponent(trainingJobId)}&model_run_id=${encodeURIComponent(modelRunId)}`,
@@ -368,7 +387,7 @@ export const api = {
     ),
 
   // Registry
-  listModels: () => apiFetch<{ models: RegisteredModelRecord[] }>('/models'),
+  listModels: () => apiFetch<{ models: RegisteredModelRecord[]; sync_errors?: Record<string, string> }>('/models'),
   registerModel: (payload: { training_job_id: string; run_id: string; model_name: string; alias: string }) =>
     apiFetch<{ id: string; name: string; version: string; alias: string; run_id: string }>('/models/register', {
       method: 'POST',
@@ -439,12 +458,18 @@ export const api = {
   // Monitoring
   getMonitoring: (deploymentId = '') =>
     apiFetch<MonitoringResponse>(`/monitoring${deploymentId ? `?deployment_id=${encodeURIComponent(deploymentId)}` : ''}`),
+  recordFeedback: (depId: string, requestId: string, actualValue: number | string) =>
+    apiFetch<{ status: string; request_id: string; actual_value: number | string }>(
+      `/deployments/${encodeURIComponent(depId)}/feedback`,
+      { method: 'POST', body: JSON.stringify({ request_id: requestId, actual_value: actualValue }) }
+    ),
   saveMonitoringConfig: (payload: { deployment_id?: string; psi_threshold: number; ks_alpha: number; frequency: string }) =>
     apiFetch<{ status: string; deployment_id?: string }>('/monitoring/config', { method: 'POST', body: JSON.stringify(payload) }),
   runMonitoringCheck: (deploymentId = '') =>
-    apiFetch<{ status: string; new_alerts: number }>(`/monitoring/run${deploymentId ? `?deployment_id=${encodeURIComponent(deploymentId)}` : ''}`, {
-      method: 'POST',
-    }),
+    apiFetch<{ status: string; new_alerts: number; mlflow_sync_status?: string; mlflow_sync_error?: string }>(
+      `/monitoring/run${deploymentId ? `?deployment_id=${encodeURIComponent(deploymentId)}` : ''}`,
+      { method: 'POST' }
+    ),
   ackAlert: (id: string) => apiFetch<{ id: string; status: string }>(`/monitoring/alerts/${id}/ack`, { method: 'POST' }),
   resolveAlert: (id: string) => apiFetch<{ id: string; status: string }>(`/monitoring/alerts/${id}/resolve`, { method: 'POST' }),
 
@@ -511,8 +536,12 @@ export const api = {
     snapshot_id?: string;
     selected_columns?: string[];
     excluded_columns?: string[];
+    row_filter_sql?: string;
+    custom_sql?: string;
+    sampling_strategy?: string;
+    sample_size?: number;
     algorithms?: string[];
-    n_clusters: number;
+    n_clusters?: number;
     random_seed?: number;
     optuna_enabled?: boolean;
     optuna_trials?: number;
@@ -539,13 +568,19 @@ export const api = {
     snapshot_id?: string;
     selected_columns?: string[];
     excluded_columns?: string[];
+    row_filter_sql?: string;
+    custom_sql?: string;
+    sampling_strategy?: string;
+    sample_size?: number;
     algorithms?: string[];
-    contamination: number;
+    contamination?: number;
     random_seed?: number;
     optuna_enabled?: boolean;
     optuna_trials?: number;
     label_column?: string;
     optimization_metric?: string;
+    prep_configs?: Record<string, unknown>;
+    feature_engineering?: Record<string, unknown>;
   }) =>
     apiFetch<{
       problem_type: string;
@@ -566,17 +601,25 @@ export const api = {
     schema_name: string;
     table_name: string;
     snapshot_id?: string;
+    selected_columns?: string[];
+    excluded_columns?: string[];
+    row_filter_sql?: string;
+    custom_sql?: string;
+    sampling_strategy?: string;
+    sample_size?: number;
     time_column: string;
     target_column: string;
     algorithms?: string[];
-    n_lags: number;
-    horizon: number;
+    n_lags?: number;
+    horizon?: number;
     cv_folds: number;
     test_size?: number;
     random_seed?: number;
     optuna_enabled?: boolean;
     optuna_trials?: number;
     optimization_metric?: 'rmse' | 'mae' | 'smape';
+    prep_configs?: Record<string, unknown>;
+    feature_engineering?: Record<string, unknown>;
   }) =>
     apiFetch<{
       problem_type: string;
@@ -596,16 +639,24 @@ export const api = {
     schema_name: string;
     table_name: string;
     snapshot_id?: string;
+    selected_columns?: string[];
+    excluded_columns?: string[];
+    row_filter_sql?: string;
+    custom_sql?: string;
+    sampling_strategy?: string;
+    sample_size?: number;
     user_column: string;
     item_column: string;
     rating_column?: string;
     algorithms?: string[];
-    top_k: number;
+    top_k?: number;
     n_factors?: number;
     random_seed?: number;
     optuna_enabled?: boolean;
     optuna_trials?: number;
     optimization_metric?: 'ndcg_at_k' | 'recall_at_k';
+    prep_configs?: Record<string, unknown>;
+    feature_engineering?: Record<string, unknown>;
   }) =>
     apiFetch<{
       problem_type: string;
@@ -628,6 +679,7 @@ export const api = {
     connection_id: string;
     schema_name: string;
     table_name: string;
+    snapshot_id?: string;
     selected_columns: string[];
     target_column?: string;
     excluded_columns: string[];
@@ -647,11 +699,14 @@ export const api = {
     connection_id: string;
     schema_name: string;
     table_name: string;
+    snapshot_id?: string;
     selected_columns: string[];
     target_column?: string;
     excluded_columns: string[];
+    prep_configs?: Record<string, unknown>;
     global_prep: Record<string, unknown>;
     feature_eng: Record<string, unknown>;
+    feature_engineering?: Record<string, unknown>;
   }) =>
     apiFetch<{
       sampled_for_preview: boolean;

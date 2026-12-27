@@ -24,7 +24,10 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
   const {
     registeredModels,
     leaderboardModels,
+    selectedModelId,
     championModelId,
+    activeJobId,
+    mlCategory,
     experimentRuns,
     selectedTable,
     backendConnected,
@@ -34,12 +37,16 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
-  const champ = leaderboardModels.find((m) => m.id === championModelId) || leaderboardModels[0];
-  const latestJob = experimentRuns[0];
+  const selectedCandidate =
+    leaderboardModels.find((m) => m.id === selectedModelId) ||
+    leaderboardModels.find((m) => m.id === championModelId);
+  const owningJob =
+    (activeJobId ? experimentRuns.find((r) => r.id === activeJobId) : undefined) ||
+    experimentRuns.find((r) => r.problemType === mlCategory && r.tableName === selectedTable);
 
   const handleRegisterCurrent = async () => {
-    if (!champ || !latestJob) {
-      setFeedback({ ok: false, msg: 'No real trained model run available to register. Complete a training run first.' });
+    if (!selectedCandidate || !owningJob) {
+      setFeedback({ ok: false, msg: 'Explicitly select a trained candidate model and its owning training job first.' });
       return;
     }
     setBusy('register');
@@ -47,13 +54,13 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
     const dynamicModelName = `${(selectedTable || 'dataset').replace(/[^a-zA-Z0-9_]/g, '_')}_model`;
     try {
       const res = await api.registerModel({
-        training_job_id: latestJob.id,
-        run_id: champ.runId,
+        training_job_id: owningJob.id,
+        run_id: selectedCandidate.runId,
         model_name: dynamicModelName,
         alias: 'Candidate',
       });
       await refreshModels();
-      setFeedback({ ok: true, msg: `Registered ${res.name} ${res.version} in MLflow Model Registry (alias: ${res.alias}).` });
+      setFeedback({ ok: true, msg: `Registered ${res.name} ${res.version} in MLflow Model Registry (alias: ${res.alias || 'none'}).` });
     } catch (err) {
       setFeedback({ ok: false, msg: `Registration failed (nothing saved locally): ${err instanceof Error ? err.message : String(err)}` });
     } finally {
@@ -111,11 +118,11 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
         <Button
           variant="primary"
           size="sm"
-          disabled={!backendConnected || !champ || !latestJob || busy === 'register'}
+          disabled={!backendConnected || !selectedCandidate || !owningJob || busy === 'register'}
           onClick={handleRegisterCurrent}
         >
           <Plus className="w-3.5 h-3.5" />
-          {busy === 'register' ? 'Registering in MLflow...' : champ ? `Register ${champ.name}` : 'Train a model first'}
+          {busy === 'register' ? 'Registering in MLflow...' : selectedCandidate ? `Register ${selectedCandidate.name}` : 'Select a trained candidate'}
         </Button>
       </div>
 
@@ -166,9 +173,17 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
                       {m.problemType && <div className="text-[10.5px] text-slate-500 capitalize">{m.problemType.replace('_', ' ')}</div>}
                     </td>
                     <td className="px-2.5 py-2.5">
-                      <Badge tone={m.alias === 'Production' ? 'green' : m.alias === 'Champion' ? 'blue' : 'slate'}>
-                        {m.alias}
-                      </Badge>
+                      <div className="flex flex-wrap gap-1">
+                        {(m.aliases && m.aliases.length > 0 ? m.aliases : (m.alias ? [m.alias] : [])).map((al) => (
+                          <Badge key={al} tone={al === 'Production' ? 'green' : al === 'Champion' ? 'blue' : 'slate'}>
+                            {al}
+                          </Badge>
+                        ))}
+                        {(!m.alias && (!m.aliases || m.aliases.length === 0)) && <Badge tone="slate">No alias</Badge>}
+                      </div>
+                      {m.mlflowSyncStatus === 'failed' && (
+                        <div className="text-[10.5px] text-red-600 mt-0.5" title={m.mlflowSyncError}>Sync error</div>
+                      )}
                     </td>
                     <td className="px-2.5 py-2.5">
                       <Badge tone={m.approvalStatus === 'Approved' ? 'green' : m.approvalStatus === 'Rejected' ? 'red' : 'amber'}>

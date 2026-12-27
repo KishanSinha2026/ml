@@ -124,6 +124,8 @@ class ChampionSelection(Base):
     holdout_rmse = Column(Float, nullable=True)
     holdout_mae = Column(Float, nullable=True)
     holdout_n = Column(Integer, nullable=True)
+    mlflow_sync_status = Column(String(40), default="pending")
+    mlflow_sync_error = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -143,6 +145,17 @@ class HoldoutReservation(Base):
     evaluated_at = Column(DateTime, nullable=True)
 
 
+class HoldoutObservation(Base):
+    __tablename__ = "holdout_observations"
+
+    observation_key = Column(String(64), primary_key=True)
+    dataset_source_key = Column(String(180), index=True, nullable=False, default="")
+    reservation_id = Column(String(64), index=True, nullable=False, default="")
+    training_job_id = Column(String(64), index=True, nullable=False)
+    consumed = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class RegisteredModelEntry(Base):
     __tablename__ = "registered_model_references"
 
@@ -158,7 +171,10 @@ class RegisteredModelEntry(Base):
     run_id = Column(String(64), nullable=False)
     dataset_version = Column(String(32), default="v1.0")
     algorithm = Column(String(80), nullable=False)
-    alias = Column(String(32), default="Candidate")
+    alias = Column(String(32), default="")
+    aliases_json = Column(Text, default="[]")
+    mlflow_sync_status = Column(String(32), default="synced")
+    mlflow_sync_error = Column(Text, default="")
     approval_status = Column(String(32), default="Pending Approval")
     approved_by = Column(String(120), default="")
     owner = Column(String(120), nullable=False)
@@ -215,6 +231,10 @@ class DeploymentEntry(Base):
     artifact_path = Column(Text, nullable=False)
     artifact_sha256 = Column(String(64), default="")
     input_schema_json = Column(Text, default="[]")
+    input_schema_meta_json = Column(Text, default="[]")
+    input_example_json = Column(Text, default="null")
+    previous_registered_model_id = Column(String(64), default="")
+    deployment_history_json = Column(Text, default="[]")
     replicas = Column(Integer, default=1)
     rate_limit_rpm = Column(Integer, default=60)
     timeout_sec = Column(Integer, default=30)
@@ -227,6 +247,9 @@ class InferenceRequestLog(Base):
 
     id = Column(String(64), primary_key=True)
     deployment_id = Column(String(64), index=True, nullable=False)
+    batch_id = Column(String(64), index=True, default="")
+    request_type = Column(String(16), default="single")
+    outcome = Column(String(32), default="succeeded")
     actor = Column(String(120), default="")
     input_json = Column(Text, nullable=False)
     prediction_value = Column(Float, nullable=True)
@@ -236,6 +259,8 @@ class InferenceRequestLog(Base):
     actual_value = Column(Float, nullable=True)
     ground_truth_at = Column(DateTime, nullable=True)
     latency_ms = Column(Float, nullable=False)
+    batch_latency_ms = Column(Float, nullable=True)
+    prediction_count = Column(Integer, default=1)
     success = Column(Integer, default=1)
     error_message = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -256,8 +281,11 @@ class MonitoringConfigEntry(Base):
     last_run_at = Column(DateTime, nullable=True)
     duration_ms = Column(Integer, nullable=True)
     next_run_at = Column(DateTime, nullable=True)
-    last_status = Column(String(32), default="never_run")
+    last_status = Column(String(40), default="never_run")
     last_error = Column(Text, default="")
+    mlflow_sync_status = Column(String(40), default="not_run")
+    mlflow_sync_error = Column(Text, default="")
+    pending_monitoring_payload_json = Column(Text, default="{}")
     updated_at = Column(DateTime, default=datetime.utcnow)
 
 

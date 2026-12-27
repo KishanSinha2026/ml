@@ -8,8 +8,12 @@ split and real Precision@K, Recall@K, HitRate@K, and Catalog Coverage metrics.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from pathlib import Path
+import pickle
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import mlflow
 import numpy as np
@@ -80,7 +84,15 @@ def train_recommendation_suite(
     optimization_metric: str = "ndcg_at_k",
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_recommendation",
+    artifact_dir: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[str, int, str], None] | None = None,
 ) -> dict[str, Any]:
+    def _check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            from .trainer import TrainingCancelledError
+            raise TrainingCancelledError("Recommendation training cancelled by user.")
+
     if optimization_metric not in ("ndcg_at_k", "recall_at_k"):
         raise ValueError(f"Unsupported recommendation optimization_metric '{optimization_metric}'. Choose one of: ndcg_at_k, recall_at_k.")
     opt_metric = optimization_metric
@@ -137,6 +149,43 @@ def train_recommendation_suite(
             inner_val_by_user[u_int] = {pick_i}
             inner_train_mat[u_int, pick_i] = 0.0
 
+    # Reject insufficient interaction history BEFORE expensive training or MLflow logging!
+    if not inner_val_by_user:
+        raise ValueError(
+            "Insufficient user interaction history to form an independent inner validation split "
+            "(requires users with >= 3 distinct items to separate tuning, comparison, and final holdout)."
+        )
+
+    art_dir = Path(artifact_dir) if artifact_dir is not None else Path("data/artifacts") / f"rec_{int(time.time() * 1000)}"
+    eval_dir = art_dir / "eval"
+    ref_dir = art_dir / "reference"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    obs_keys = sorted(
+        f"rec:{user_column}={users[u]}:{item_column}={items[i]}"
+        for u, it_set in holdout_by_user.items()
+        for i in it_set
+    )
+    eval_holdout_path = str(eval_dir / "holdout.pkl")
+    with open(eval_holdout_path, "wb") as _ef:
+        pickle.dump({
+            "problem_type": "recommendation",
+            "user_column": user_column,
+            "item_column": item_column,
+            "users": users,
+            "items": items,
+            "holdout_by_user": holdout_by_user,
+            "top_k": int(top_k),
+            "observation_keys": obs_keys,
+        }, _ef)
+
+    ref_rows = []
+    nz_u, nz_i = np.nonzero(train_mat)
+    for ui, ii in zip(nz_u.tolist(), nz_i.tolist()):
+        ref_rows.append({user_column: users[ui], item_column: items[ii], "weight": float(train_mat[ui, ii])})
+    train_ref_path = str(ref_dir / "train_ref.csv.gz")
+    pd.DataFrame(ref_rows).to_csv(train_ref_path, index=False, compression="gzip")
+
     def _fit_scores(aid: str, mat: np.ndarray, p: dict[str, Any] | None = None) -> np.ndarray:
         hp = p or {}
         if aid == "popularity_baseline":
@@ -172,27 +221,35 @@ def train_recommendation_suite(
         mlflow.set_experiment(experiment_id=exp_id)
 
     parent_run_id = ""
-    parent_ctx = mlflow.start_run(experiment_id=exp_id, run_name=f"rec_{item_column}", log_system_metrics=False) if mlflow_tracking_uri else None
+    run_context = (
+        mlflow.start_run(experiment_id=exp_id, run_name=f"rec_{item_column}", log_system_metrics=False)
+        if mlflow_tracking_uri
+        else nullcontext()
+    )
     results: list[dict[str, Any]] = []
-    try:
-        if parent_ctx is not None:
-            parent_run_id = parent_ctx.__enter__().info.run_id
+    with run_context as active_parent:
+        if active_parent is not None:
+            parent_run_id = active_parent.info.run_id
             mlflow.log_params({
                 "user_column": user_column, "item_column": item_column, "top_k": int(top_k),
                 "n_users": len(users), "n_items": len(items),
                 "optimization_metric": opt_metric, "optuna_enabled": bool(optuna_enabled),
             })
 
-        for aid, is_base in plan:
+        for idx_p, (aid, is_base) in enumerate(plan):
+            _check_cancel()
+            if progress_cb:
+                progress_cb("Recommendation", 10 + int((idx_p / max(1, len(plan))) * 80), f"Training {SUPPORTED_RECOMMENDERS[aid]}")
             mt0 = time.perf_counter()
             best_params: dict[str, Any] = {}
             optuna_history: list[dict[str, Any]] = []
-            if not is_base and optuna_enabled and int(optuna_trials) >= 2 and inner_val_by_user:
+            if not is_base and optuna_enabled and int(optuna_trials) >= 2:
                 import optuna
                 optuna.logging.set_verbosity(optuna.logging.WARNING)
                 study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
 
                 def _rec_obj(trial):
+                    _check_cancel()
                     tp: dict[str, Any] = {}
                     if aid == "item_knn_cosine":
                         max_nb = max(2, min(30, len(items) - 1))
@@ -209,19 +266,15 @@ def train_recommendation_suite(
                 study.optimize(_rec_obj, n_trials=int(optuna_trials))
                 best_params = dict(study.best_params or {})
 
-            # Compare candidates strictly on INNER validation split; evaluate untouched final holdout separately
-            if inner_val_by_user:
-                val_score_mat = _fit_scores(aid, inner_train_mat, best_params)
-                validation_metrics = _eval_topk(users, items, inner_train_mat, val_score_mat, inner_val_by_user, top_k)
-            else:
-                validation_metrics = {}
+            # Candidate evaluation uses strictly INNER validation split; final holdout stays LOCKED!
+            val_score_mat = _fit_scores(aid, inner_train_mat, best_params)
+            validation_metrics = _eval_topk(users, items, inner_train_mat, val_score_mat, inner_val_by_user, top_k)
+            metrics = dict(validation_metrics)
             score_mat = _fit_scores(aid, train_mat, best_params)
-            holdout_metrics = _eval_topk(users, items, train_mat, score_mat, holdout_by_user, top_k)
-            metrics = holdout_metrics
             pop_order = np.argsort(train_mat.sum(axis=0))[::-1]
-            # Sample real Top-K recommendations for up to 5 evaluated users
+            # Sample real Top-K recommendations for up to 5 training-active users (never revealing holdout items)
             sample_recs = []
-            for u_idx in list(holdout_by_user.keys())[:5]:
+            for u_idx in list(inner_val_by_user.keys())[:5]:
                 sc = score_mat[u_idx].copy()
                 sc[train_mat[u_idx] > 0] = -np.inf
                 top_i = np.argsort(sc)[::-1][:max(1, min(int(top_k), len(items)))]
@@ -229,18 +282,36 @@ def train_recommendation_suite(
                     "user": users[u_idx],
                     "items": [{"item": items[int(ii)], "score": round(float(sc[int(ii)]), 4)} for ii in top_i if np.isfinite(sc[int(ii)])],
                 })
+
+            cand_artifact_path = str(art_dir / f"rec_{aid}.pkl")
+            with open(cand_artifact_path, "wb") as _cf:
+                pickle.dump({
+                    "problem_type": "recommendation",
+                    "algorithm_id": aid,
+                    "model_name": SUPPORTED_RECOMMENDERS[aid],
+                    "is_baseline": is_base,
+                    "users": users,
+                    "items": items,
+                    "train_mat": train_mat,
+                    "score_mat": score_mat,
+                    "pop_order": pop_order,
+                    "top_k": int(top_k),
+                }, _cf)
+
             run_id = ""
             pyfunc_uri = None
             if mlflow_tracking_uri:
                 with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as ch:
                     run_id = ch.info.run_id
-                    mlflow.log_metrics(metrics)
+                    mlflow.log_metrics({f"validation_{k}": float(v) for k, v in validation_metrics.items()})
+                    mlflow.log_metrics(validation_metrics)
                     if best_params:
                         mlflow.log_params({f"hp_{k}": v for k, v in best_params.items()})
                     if optuna_history:
                         mlflow.log_param("optuna_trials", len(optuna_history))
                         mlflow.log_dict(optuna_history, "diagnostics/optuna_trials.json")
                     mlflow.log_dict({"cold_start_policy": "popularity_fallback", "sample_recommendations": sample_recs}, "evaluation/recommendations.json")
+                    mlflow.log_artifact(train_ref_path, artifact_path="reference")
                     # Log genuine MLflow PyFunc preserving mappings, fitted matrix, and cold-start popularity fallback
                     u_index = {u: i for i, u in enumerate(users)}
 
@@ -288,9 +359,11 @@ def train_recommendation_suite(
                 "isBaseline": is_base,
                 "runId": run_id,
                 "pyfuncUri": pyfunc_uri,
+                "artifactPath": cand_artifact_path,
+                "trainReferencePath": train_ref_path,
                 "metrics": metrics,
                 "validation_metrics": validation_metrics,
-                "holdout_metrics": holdout_metrics,
+                "holdout_locked": True,
                 "hyperparameters": best_params,
                 "optunaTrials": optuna_history,
                 "optimization_metric": opt_metric,
@@ -298,13 +371,6 @@ def train_recommendation_suite(
                 "cold_start_policy": "popularity_fallback",
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
             })
-
-        # Rank candidates strictly by INNER validation metrics — NEVER fall back to final holdout!
-        if not inner_val_by_user:
-            raise ValueError(
-                "Insufficient user interaction history to form an independent inner validation split "
-                "(requires users with >= 3 distinct items to separate tuning, comparison, and final holdout)."
-            )
 
         def _rank_key(r: dict[str, Any]):
             vm = r.get("validation_metrics")
@@ -315,9 +381,6 @@ def train_recommendation_suite(
         results.sort(key=_rank_key)
         for i, r in enumerate(results):
             r["rank"] = i + 1
-    finally:
-        if parent_ctx is not None:
-            parent_ctx.__exit__(None, None, None)
 
     return {
         "problem_type": "recommendation",
@@ -330,10 +393,15 @@ def train_recommendation_suite(
         "rating_column": rating_column or "",
         "n_users": len(users),
         "n_items": len(items),
-        "evaluated_users": len(holdout_by_user),
+        "evaluated_users": len(inner_val_by_user),
+        "holdout_users": len(holdout_by_user),
+        "holdout_locked": True,
         "top_k": int(top_k),
         "optimization_metric": opt_metric,
         "optuna_enabled": bool(optuna_enabled),
+        "artifact_dir": str(art_dir),
+        "eval_holdout_path": eval_holdout_path,
+        "train_reference_path": train_ref_path,
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
         "models": results,
     }

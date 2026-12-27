@@ -41,8 +41,13 @@ export function EdaTab() {
 
   const [drawerCol, setDrawerCol] = useState<string | null>(null);
   const [showFormula, setShowFormula] = useState(false);
+  const [selectedCategoricalColumn, setSelectedCategoricalColumn] = useState<string>('');
 
   const schemaCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
+  const categoricalCols = useMemo(() => schemaCols.filter((c) => c.kind === 'categorical'), [schemaCols]);
+  const activeCategoricalCol = categoricalCols.some((c) => c.name === selectedCategoricalColumn)
+    ? selectedCategoricalColumn
+    : categoricalCols[0]?.name || '';
 
   // Compute live EDA metrics from the active database dataset
   const eda = useMemo(() => {
@@ -162,17 +167,22 @@ export function EdaTab() {
   }, [datasetRows, targetColumn]);
 
   const missingChartData = eda.colProfiles
-    .filter((c) => c.missingCount > 0 || c.name === 'age' || c.name === 'contract_type')
+    .filter((c) => c.missingCount > 0)
+    .sort((a, b) => b.missingPct - a.missingPct)
     .map((c) => ({ name: c.name, pct: Number(c.missingPct.toFixed(2)) }));
 
   const catFreqData = useMemo(() => {
+    if (!activeCategoricalCol) return [];
     const counts = new Map<string, number>();
-    datasetRows.forEach((r) => {
-      const k = String(r.contract_type ?? 'NULL');
-      counts.set(k, (counts.get(k) || 0) + 1);
-    });
-    return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
-  }, [datasetRows]);
+    for (const row of datasetRows) {
+      const value = String(row[activeCategoricalCol] ?? 'NULL');
+      counts.set(value, (counts.get(value) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 15)
+      .map(([name, count]) => ({ name, count }));
+  }, [datasetRows, activeCategoricalCol]);
 
   const activeProfile = drawerCol ? eda.colProfiles.find((c) => c.name === drawerCol) : null;
   const drawerDist = useMemo(() => {
@@ -231,7 +241,7 @@ export function EdaTab() {
 
       {showFormula && (
         <InfoBanner tone="blue">
-          <strong>Transparent Quality Score Formula:</strong> Weighted composite of Completeness (35% = {eda.quality.completeness}), Uniqueness (20% = {eda.quality.uniqueness}), Validity & Outlier Health (20% = {eda.quality.validity}), and Schema/Leakage Readiness (25% = {eda.quality.readiness}). Calculated deterministically from the active 600-row dataset snapshot.
+          <strong>Transparent Quality Score Formula:</strong> Weighted composite of Completeness (35% = {eda.quality.completeness}), Uniqueness (20% = {eda.quality.uniqueness}), Validity &amp; Outlier Health (20% = {eda.quality.validity}), and Schema/Leakage Readiness (25% = {eda.quality.readiness}). Computed from the loaded preview sample ({datasetRows.length.toLocaleString()} rows{datasetRows.length === 1500 ? '; full dataset size may be larger — run backend Validation for exact counts' : ''}).
         </InfoBanner>
       )}
 
@@ -251,11 +261,12 @@ export function EdaTab() {
             variant="secondary"
             size="xs"
             onClick={() => {
-              updateColumnPrep('monthly_charges', { imputation: 'median', outlierTreatment: 'cap', accepted: true });
-              updateColumnPrep('support_tickets', { imputation: 'median', accepted: true });
+              eda.colProfiles
+                .filter((c) => c.missingCount > 0 && c.name !== targetColumn)
+                .forEach((c) => updateColumnPrep(c.name, { imputation: c.kind === 'numeric' ? 'median' : 'mode', accepted: true }));
             }}
           >
-            <CheckCircle2 className="w-3 h-3 text-emerald-600" /> Fill Missing Values (Median)
+            <CheckCircle2 className="w-3 h-3 text-emerald-600" /> Fill Missing Values
           </Button>
           <Button
             variant="secondary"
@@ -268,7 +279,9 @@ export function EdaTab() {
             <AlertTriangle className="w-3 h-3 text-amber-600" /> Exclude ID Columns
           </Button>
         </div>
-        <Badge tone="slate">Live stats · {selectedTable || 'No dataset'} ({datasetRows.length.toLocaleString()} rows)</Badge>
+        <Badge tone="slate">
+          Preview stats · {selectedTable || 'No dataset'} ({datasetRows.length.toLocaleString()} loaded rows{datasetRows.length >= 1500 ? ', capped preview' : ''})
+        </Badge>
       </div>
 
       {/* Distributions Grid */}
@@ -316,20 +329,40 @@ export function EdaTab() {
         </Card>
 
         <Card className="p-3">
-          <div className="flex items-center justify-between mb-2">
-            <h4 className="text-[12.5px] font-semibold text-[#0F172A]">Category Freq (contract_type)</h4>
-            <Badge tone="slate">Frequency</Badge>
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <h4 className="text-[12.5px] font-semibold text-[#0F172A] truncate">
+              Category Freq {activeCategoricalCol ? `(${activeCategoricalCol})` : ''}
+            </h4>
+            {categoricalCols.length > 0 ? (
+              <select
+                value={activeCategoricalCol}
+                onChange={(e) => setSelectedCategoricalColumn(e.target.value)}
+                className="px-1.5 py-0.5 border border-[#E2E8F0] rounded text-[11px] bg-white font-mono max-w-[130px]"
+              >
+                {categoricalCols.map((c) => (
+                  <option key={c.name} value={c.name}>{c.name}</option>
+                ))}
+              </select>
+            ) : (
+              <Badge tone="slate">No cat cols</Badge>
+            )}
           </div>
           <div className="h-[175px]">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={catFreqData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
-                <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#64748B' }} />
-                <YAxis tick={{ fontSize: 10, fill: '#64748B' }} width={32} />
-                <Tooltip contentStyle={{ fontSize: 11, borderRadius: 6 }} />
-                <Bar dataKey="count" fill="#475569" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+            {catFreqData.length === 0 ? (
+              <div className="h-full flex items-center justify-center text-[11.5px] text-slate-400">
+                No categorical column available in current preview.
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={catFreqData}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+                  <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#64748B' }} />
+                  <YAxis tick={{ fontSize: 10, fill: '#64748B' }} width={32} />
+                  <Tooltip contentStyle={{ fontSize: 11, borderRadius: 6 }} />
+                  <Bar dataKey="count" fill="#475569" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
           </div>
         </Card>
       </div>

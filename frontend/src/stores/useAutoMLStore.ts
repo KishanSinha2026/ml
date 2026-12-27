@@ -151,7 +151,7 @@ export interface AutoMLStore {
   activeJobId: string | null;
   activeJobStage: string;
   activeJobProgress: number;
-  activeJobStatus: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed';
+  activeJobStatus: 'idle' | 'queued' | 'running' | 'cancelling' | 'completed' | 'cancelled' | 'failed' | 'timed_out' | 'interrupted';
   trainingRunComplete: boolean;
   trainingElapsedMs: number;
   trainingLogs: string[];
@@ -167,19 +167,18 @@ export interface AutoMLStore {
   decisionThreshold: number;
   championModelId: string | null;
   championFinalized: boolean;
-  holdoutStatus: 'locked' | 'evaluating' | 'completed' | 'failed';
+  holdoutStatus: 'locked' | 'evaluating' | 'completed' | 'completed_pending_mlflow_sync' | 'failed';
   holdoutError: string;
   holdoutFingerprint: string;
   holdoutConsumed: boolean;
   finalTestEvaluated: boolean;
-  finalTestMetrics: {
-    r2: number;
-    rmse: number;
-    mae: number;
+  finalTestMetrics: Record<string, unknown> & {
     n_rows?: number;
-    note: string;
+    note?: string;
     holdout_fingerprint?: string;
     mlflow_logged?: boolean;
+    mlflow_sync_status?: string;
+    mlflow_sync_error?: string;
     idempotent_replay?: boolean;
   } | null;
 
@@ -205,8 +204,10 @@ export interface AutoMLStore {
   refreshMonitoring: () => Promise<void>;
   refreshRecommendations: () => Promise<void>;
   refreshMcpTraces: () => Promise<void>;
+  startJobPolling: (jobId: string) => void;
   executeRealTraining: (label?: string) => Promise<void>;
   cancelActiveTraining: () => Promise<void>;
+  restoreDraft: () => boolean;
   applyUploadedDataset: (payload: {
     snapshot_id?: string;
     connection_id: string;
@@ -273,18 +274,122 @@ export interface AutoMLStore {
   setHealthThresholds: (gap: number, low: number) => void;
   setBiasVarianceIterations: (n: number) => void;
   setDecisionThreshold: (t: number) => void;
-  nominateChampion: (id: string) => Promise<void>;
-  finalizeChampion: () => Promise<void>;
+  nominateChampion: (id: string, jobId?: string) => Promise<void>;
+  finalizeChampion: (jobId?: string) => Promise<void>;
   refreshChampionState: (jobId?: string) => Promise<void>;
   rejectCandidate: (id: string) => void;
-  runFinalTestEvaluation: () => Promise<void>;
+  runFinalTestEvaluation: (jobId?: string) => Promise<void>;
 }
 
-const DEFAULT_PREP_CONFIGS: Record<string, ColumnPrepConfig> = {};
+const DRAFT_KEY = 'provai.automl.draft.v1';
+const ACTIVE_JOB_KEY = 'provai.automl.activeJobId';
 
+const DEFAULT_PREP_CONFIGS: Record<string, ColumnPrepConfig> = {};
 const DEFAULT_ROLES: Record<string, ColumnRole> = {};
 
+const resetEvaluationContext = () => ({
+  leaderboardModels: [] as ModelCandidateResult[],
+  classificationRun: undefined,
+  categoryRunResult: null,
+  selectedModelId: '',
+  championModelId: null,
+  championFinalized: false,
+  holdoutConsumed: false,
+  holdoutStatus: 'locked' as const,
+  holdoutError: '',
+  holdoutFingerprint: '',
+  finalTestEvaluated: false,
+  finalTestMetrics: null,
+  trainingRunComplete: false,
+  activeJobId: null,
+  activeJobStage: 'Idle',
+  activeJobProgress: 0,
+  activeJobStatus: 'idle' as const,
+  lastTrainError: null,
+  workflowStatus: 'Draft' as const,
+});
+
+const resetDatasetContext = () => ({
+  datasetRows: [] as DatasetRow[],
+  selectedDatasetColumns: [] as string[],
+  targetColumn: '',
+  excludedColumns: [] as string[],
+  columnRoles: {} as Record<string, ColumnRole>,
+  prepConfigs: {} as Record<string, ColumnPrepConfig>,
+  engineeredFeatures: [] as EngineeredFeature[],
+  justifiedLeakageCols: [] as string[],
+  uploadedSnapshot: undefined,
+  fittedFeatures: undefined,
+  ...resetEvaluationContext(),
+});
+
+export function buildFeatureConfig(s: Pick<AutoMLStore, 'featureEng' | 'engineeredFeatures' | 'featureSelectionMethod' | 'selectionK' | 'selectionThreshold' | 'pcaEnabled' | 'pcaComponents' | 'corrThreshold'>) {
+  return {
+    ...s.featureEng,
+    derived: s.engineeredFeatures,
+    selection: s.featureSelectionMethod,
+    k: s.selectionK,
+    threshold: s.selectionThreshold ?? 0,
+    pcaEnabled: s.pcaEnabled,
+    pcaComponents: s.pcaComponents,
+    corrThreshold: s.corrThreshold,
+  };
+}
+
+export function buildDatasetConfig(
+  s: Pick<AutoMLStore, 'selectedConnectionId' | 'selectedSchema' | 'selectedTable' | 'selectedDatasetColumns' | 'excludedColumns' | 'rowFilterSql' | 'customSqlMode' | 'customSqlText' | 'samplingStrategy' | 'sampleSize' | 'randomSeed'>,
+  snapId?: string,
+) {
+  return {
+    connection_id: s.selectedConnectionId,
+    schema_name: s.selectedSchema,
+    table_name: s.selectedTable,
+    snapshot_id: snapId,
+    selected_columns: s.selectedDatasetColumns,
+    excluded_columns: s.excludedColumns,
+    row_filter_sql: s.rowFilterSql,
+    custom_sql: s.customSqlMode ? s.customSqlText : '',
+    sampling_strategy: s.samplingStrategy,
+    sample_size: s.samplingStrategy !== 'none' ? s.sampleSize : 0,
+    random_seed: s.randomSeed,
+  };
+}
+
+function getActiveSnapshotId(s: Pick<AutoMLStore, 'uploadedSnapshot' | 'selectedConnectionId' | 'selectedSchema' | 'selectedTable' | 'rowFilterSql' | 'customSqlMode' | 'samplingStrategy'>): string | undefined {
+  const snap = s.uploadedSnapshot;
+  if (
+    snap &&
+    snap.connection === s.selectedConnectionId &&
+    snap.schema === s.selectedSchema &&
+    snap.table === s.selectedTable &&
+    !s.rowFilterSql.trim() &&
+    !s.customSqlMode &&
+    s.samplingStrategy === 'none'
+  ) {
+    return snap.id;
+  }
+  return undefined;
+}
+
 let pollTimer: number | null = null;
+let activePollGeneration = 0;
+
+function stopJobPolling() {
+  activePollGeneration += 1;
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function persistActiveJobId(jobId: string | null) {
+  try {
+    if (jobId) sessionStorage.setItem(ACTIVE_JOB_KEY, jobId);
+    else sessionStorage.removeItem(ACTIVE_JOB_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   backendConnected: false,
@@ -488,6 +593,22 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       get().refreshMonitoring(),
       get().refreshMcpTraces(),
     ]);
+
+    // Resume polling if an active job was persisted prior to page refresh
+    try {
+      const savedJobId = sessionStorage.getItem(ACTIVE_JOB_KEY);
+      if (savedJobId && !get().isTraining) {
+        const st = await api.pollTraining(savedJobId);
+        if (st.status === 'running' || st.status === 'queued' || st.status === 'cancelling') {
+          set({ activeJobId: savedJobId, isTraining: true, activeJobStatus: st.status, activeJobStage: st.stage, activeJobProgress: st.progress, trainingLogs: st.logs, workflowStatus: 'Training' });
+          get().startJobPolling(savedJobId);
+        } else {
+          persistActiveJobId(null);
+        }
+      }
+    } catch {
+      persistActiveJobId(null);
+    }
   },
 
   refreshConnections: async () => {
@@ -509,44 +630,126 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
     try {
       const res = await api.listExperiments();
       const current = get();
-      const classifier = res.runs.find(r => r.problemType === 'classification' &&
-        r.tableName === current.selectedTable && r.targetColumn === current.targetColumn);
-      const mappedRuns: TrainingRunSnapshot[] = res.runs.filter(r => r.problemType !== 'classification').map((r) => ({
+      const allMapped: TrainingRunSnapshot[] = res.runs.map((r) => ({
         id: r.id,
         label: r.label,
         createdAt: r.createdAt,
         experimentId: r.experimentId,
+        parentRunId: r.parentRunId,
+        connectionId: r.connectionId,
+        schemaName: r.schemaName,
+        tableName: r.tableName,
+        snapshotId: r.snapshotId,
+        problemType: r.problemType,
+        targetColumn: r.targetColumn,
+        timeColumn: r.timeColumn,
+        userColumn: r.userColumn,
+        itemColumn: r.itemColumn,
+        optimizationMetric: r.optimizationMetric,
+        holdoutStatus: r.holdoutStatus,
         datasetVersion: r.datasetVersion,
         featureCount: r.featureCount,
         excludedFeatures: r.excludedFeatures,
-        validationStrategy: get().splitStrategy,
+        validationStrategy: (r.validationStrategy || get().splitStrategy) as SplitStrategy,
         durationMs: r.durationMs,
         bestModel: r.bestModel,
+        bestMetricName: r.bestMetricName,
         bestR2: r.bestR2,
         bestRmse: r.bestRmse,
         bestMae: r.bestMae,
-        baselineR2: (r.models as ModelCandidateResult[]).find((m) => m.isBaseline)?.r2 ?? 0,
+        baselineR2:
+          r.problemType === 'regression'
+            ? (r.models as ModelCandidateResult[]).find((m) => m.isBaseline)?.r2 ?? null
+            : null,
         generalizationGap: r.generalizationGap,
         cvStd: r.cvStd,
         hyperparameterNotes: `${r.engine} · ${r.hyperparameterNotes} · MLflow=${r.mlflowEnabled}`,
         isDemoReference: false,
-        models: r.models as ModelCandidateResult[],
+        models: r.problemType === 'regression' ? (r.models as ModelCandidateResult[]) : [],
       }));
-      const latest = current.mlCategory === 'classification' ? undefined : mappedRuns[0];
-      const completed = current.mlCategory === 'classification' ? !!classifier : !!latest;
-      set((s) => ({
-        experimentRuns: mappedRuns,
-        classificationRun: classifier ? { id: classifier.id, models: classifier.models as ClassificationCandidate[] } : undefined,
-        leaderboardModels: latest?.models ?? [],
-        selectedModelId: latest?.models?.some((m) => m.id === s.selectedModelId)
-          ? s.selectedModelId
-          : latest?.models?.[0]?.id ?? '',
-        trainingElapsedMs: latest?.durationMs ?? 0,
-        trainingRunComplete: completed,
-        workflowStatus: completed ? 'Evaluated' : 'Draft',
-      }));
-      if (latest?.id) {
-        await get().refreshChampionState(latest.id);
+
+      // Context-aware run matching across all 6 categories (never treating non-classification as regression!)
+      const activeSnap = getActiveSnapshotId(current);
+      const matchingRuns = res.runs.filter((run) => {
+        if (run.problemType !== current.mlCategory) return false;
+        if (current.selectedConnectionId && run.connectionId && run.connectionId !== current.selectedConnectionId) return false;
+        if (current.selectedSchema && run.schemaName && run.schemaName !== current.selectedSchema) return false;
+        if (current.selectedTable && run.tableName !== current.selectedTable) return false;
+        if (['regression', 'classification'].includes(current.mlCategory)) {
+          return run.targetColumn === current.targetColumn;
+        }
+        if (current.mlCategory === 'forecasting') {
+          return run.targetColumn === current.targetColumn && (!current.timeColumn || !run.timeColumn || run.timeColumn === current.timeColumn);
+        }
+        if (current.mlCategory === 'recommendation') {
+          return (!current.entityIdColumn || !run.userColumn || run.userColumn === current.entityIdColumn) &&
+                 (!current.itemColumn || !run.itemColumn || run.itemColumn === current.itemColumn);
+        }
+        return true;
+      });
+
+      const activeRun = current.activeJobId ? matchingRuns.find((r) => r.id === current.activeJobId) : undefined;
+      const snapRun = activeSnap ? matchingRuns.find((r) => r.snapshotId === activeSnap) : undefined;
+      const selectedRun = activeRun || snapRun || matchingRuns[0];
+
+      switch (current.mlCategory) {
+        case 'regression': {
+          const models = (selectedRun?.models as ModelCandidateResult[] | undefined) ?? [];
+          set((s) => ({
+            experimentRuns: allMapped,
+            leaderboardModels: models,
+            classificationRun: undefined,
+            categoryRunResult: null,
+            selectedModelId: models.some((m) => m.id === s.selectedModelId) ? s.selectedModelId : models[0]?.id ?? '',
+            trainingElapsedMs: selectedRun?.durationMs ?? 0,
+            trainingRunComplete: Boolean(selectedRun),
+            workflowStatus: selectedRun ? 'Evaluated' : s.isTraining ? 'Training' : 'Draft',
+          }));
+          if (selectedRun?.id) await get().refreshChampionState(selectedRun.id);
+          break;
+        }
+        case 'classification': {
+          set((s) => ({
+            experimentRuns: allMapped,
+            leaderboardModels: [],
+            classificationRun: selectedRun ? { id: selectedRun.id, models: selectedRun.models as ClassificationCandidate[] } : undefined,
+            categoryRunResult: null,
+            trainingElapsedMs: selectedRun?.durationMs ?? 0,
+            trainingRunComplete: Boolean(selectedRun),
+            workflowStatus: selectedRun ? 'Evaluated' : s.isTraining ? 'Training' : 'Draft',
+          }));
+          if (selectedRun?.id) await get().refreshChampionState(selectedRun.id);
+          break;
+        }
+        default: {
+          set((s) => ({
+            experimentRuns: allMapped,
+            leaderboardModels: [],
+            classificationRun: undefined,
+            categoryRunResult: selectedRun
+              ? {
+                  category: current.mlCategory,
+                  data: {
+                    job_id: selectedRun.id,
+                    experiment_id: selectedRun.experimentId,
+                    parent_run_id: selectedRun.parentRunId,
+                    dataset_snapshot_id: selectedRun.snapshotId,
+                    engine: selectedRun.engine,
+                    optimization_metric: selectedRun.optimizationMetric,
+                    duration_ms: selectedRun.durationMs,
+                    models: selectedRun.models,
+                  },
+                }
+              : null,
+            trainingElapsedMs: selectedRun?.durationMs ?? 0,
+            trainingRunComplete: Boolean(selectedRun),
+            workflowStatus: selectedRun ? 'Evaluated' : s.isTraining ? 'Training' : 'Draft',
+          }));
+          if (selectedRun?.id && (current.mlCategory === 'forecasting' || current.mlCategory === 'recommendation')) {
+            await get().refreshChampionState(selectedRun.id);
+          }
+          break;
+        }
       }
     } catch (err) {
       set({ apiError: err instanceof Error ? err.message : String(err) });
@@ -611,16 +814,98 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
     }
   },
 
+  startJobPolling: (jobId: string) => {
+    stopJobPolling();
+    const myGen = activePollGeneration;
+    persistActiveJobId(jobId);
+    let consecutiveFailures = 0;
+
+    const tick = async () => {
+      if (myGen !== activePollGeneration) return;
+      if (get().activeJobId !== jobId) return;
+      try {
+        const st = await api.pollTraining(jobId);
+        if (myGen !== activePollGeneration || get().activeJobId !== jobId) return;
+        consecutiveFailures = 0;
+        set({
+          activeJobStage: st.stage,
+          activeJobProgress: st.progress,
+          activeJobStatus: st.status,
+          trainingLogs: st.logs,
+        });
+        const terminal =
+          st.status === 'completed' ||
+          st.status === 'failed' ||
+          st.status === 'cancelled' ||
+          st.status === 'timed_out' ||
+          st.status === 'interrupted';
+        if (terminal) {
+          stopJobPolling();
+          persistActiveJobId(null);
+          const isOk = st.status === 'completed';
+          const cat = get().mlCategory;
+          set({
+            isTraining: false,
+            lastTrainError:
+              st.error ||
+              (st.status === 'timed_out'
+                ? 'Training timed out.'
+                : st.status === 'interrupted'
+                  ? 'Training was interrupted by backend restart.'
+                  : null),
+            trainingRunComplete: isOk,
+            fittedFeatures: st.result?.preprocessing_summary,
+            categoryRunResult:
+              isOk && ['clustering', 'anomaly_detection', 'forecasting', 'recommendation'].includes(cat) && st.result
+                ? { category: cat, data: st.result }
+                : get().categoryRunResult,
+            workflowStatus: isOk ? 'Evaluated' : 'Draft',
+          });
+          if (isOk) {
+            await Promise.all([
+              get().refreshExperiments(),
+              get().refreshRecommendations(),
+              get().refreshMcpTraces(),
+            ]);
+          }
+          return;
+        }
+        pollTimer = window.setTimeout(tick, 750);
+      } catch (err) {
+        if (myGen !== activePollGeneration || get().activeJobId !== jobId) return;
+        consecutiveFailures += 1;
+        // Preserve last confirmed backend status; retry transient network errors with bounded backoff!
+        if (consecutiveFailures <= 6) {
+          const delayMs = Math.min(8000, 1000 * Math.pow(2, consecutiveFailures - 1));
+          set({
+            lastTrainError: `Temporary polling error (attempt ${consecutiveFailures}/6): ${err instanceof Error ? err.message : String(err)}`,
+          });
+          pollTimer = window.setTimeout(tick, delayMs);
+        } else {
+          stopJobPolling();
+          set({
+            lastTrainError: `Stopped polling after repeated network errors. Backend job '${jobId}' status preserved as '${get().activeJobStatus}'. Refresh to reconnect.`,
+          });
+        }
+      }
+    };
+
+    pollTimer = window.setTimeout(tick, 350);
+  },
+
   executeRealTraining: async (label = 'ProvAI Live Training Run') => {
     const s = get();
     if (!s.backendConnected) {
       set({ lastTrainError: `Backend unavailable. Start FastAPI (${API_BASE}) before training.` });
       return;
     }
-    if (pollTimer) {
-      window.clearInterval(pollTimer);
-      pollTimer = null;
+    if (['regression', 'classification', 'forecasting'].includes(s.mlCategory)) {
+      if (!s.targetColumn || s.excludedColumns.includes(s.targetColumn)) {
+        set({ lastTrainError: 'Select a valid non-excluded target column (Y) before training.' });
+        return;
+      }
     }
+    stopJobPolling();
     set({
       isTraining: true,
       activeJobStatus: 'running',
@@ -634,162 +919,36 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
     try {
       const health = await api.health();
       if (health.training_dependency_error) throw new Error(health.training_dependency_error);
+      const snapId = getActiveSnapshotId(s);
+      const datasetConfig = buildDatasetConfig(s, snapId);
+      const featureConfig = buildFeatureConfig(s);
       const classification = s.mlCategory === 'classification';
-      const snapshot = s.uploadedSnapshot;
-      const snapId =
-        snapshot &&
-        snapshot.connection === s.selectedConnectionId &&
-        snapshot.schema === s.selectedSchema &&
-        snapshot.table === s.selectedTable &&
-        !s.rowFilterSql.trim() &&
-        !s.customSqlMode &&
-        s.samplingStrategy === 'none'
-          ? snapshot.id
-          : undefined;
 
-      // Category-aware dispatch for all 6 genuine ML categories
-      if (s.mlCategory === 'clustering') {
-        const res = await api.runClustering({
-          connection_id: s.selectedConnectionId,
-          schema_name: s.selectedSchema,
-          table_name: s.selectedTable,
-          snapshot_id: snapId,
-          selected_columns: s.selectedDatasetColumns,
-          excluded_columns: s.excludedColumns,
-          algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
-          n_clusters: 3,
-          random_seed: s.randomSeed,
-          optuna_enabled: s.optunaEnabled,
-          optuna_trials: s.optunaTrials,
-          prep_configs: s.prepConfigs,
-          feature_engineering: {
-            ...s.featureEng,
-            derived: s.engineeredFeatures,
-            selection: s.featureSelectionMethod,
-          },
-        });
-        set({
-          isTraining: false,
-          activeJobId: res.job_id || '',
-          activeJobStatus: 'completed',
-          activeJobStage: 'Completed',
-          activeJobProgress: 100,
-          trainingRunComplete: true,
-          workflowStatus: 'Evaluated',
-          categoryRunResult: { category: 'clustering', data: res },
-          trainingLogs: [`Clustering completed: job=${res.job_id || 'n/a'}, ${res.models.length} algorithm(s) across ${res.rows} rows (metric=${res.optimization_metric || 'silhouette'}, optuna=${s.optunaEnabled}, snapshot ${res.dataset_snapshot_id || 'auto'}).`],
-        });
-        return;
+      if (s.mlCategory === 'forecasting' && (!s.timeColumn || !s.targetColumn)) {
+        throw new Error('Forecasting requires both a Time column and a Target column.');
       }
-      if (s.mlCategory === 'anomaly_detection') {
-        const anomMetric = s.targetColumn && ['f1', 'pr_auc'].includes(s.optimizationMetric) ? s.optimizationMetric : undefined;
-        const res = await api.runAnomaly({
-          connection_id: s.selectedConnectionId,
-          schema_name: s.selectedSchema,
-          table_name: s.selectedTable,
-          snapshot_id: snapId,
-          selected_columns: s.selectedDatasetColumns,
-          excluded_columns: s.excludedColumns,
-          algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
-          contamination: 0.05,
-          random_seed: s.randomSeed,
-          optuna_enabled: s.optunaEnabled,
-          optuna_trials: s.optunaTrials,
-          label_column: s.targetColumn || undefined,
-          optimization_metric: anomMetric,
-        });
-        set({
-          isTraining: false,
-          activeJobId: res.job_id || '',
-          activeJobStatus: 'completed',
-          activeJobStage: 'Completed',
-          activeJobProgress: 100,
-          trainingRunComplete: true,
-          workflowStatus: 'Evaluated',
-          categoryRunResult: { category: 'anomaly_detection', data: res },
-          trainingLogs: [`Anomaly detection completed: job=${res.job_id || 'n/a'}, ${res.models.length} algorithm(s) across ${res.rows} rows (metric=${res.optimization_metric || 'unsupervised_score_margin'}, labeled=${Boolean(res.labeled_evaluation)}, optuna=${s.optunaEnabled}).`],
-        });
-        return;
+      if (s.mlCategory === 'recommendation' && (!s.entityIdColumn || !s.itemColumn)) {
+        throw new Error('Recommendation requires both a User ID column and an Item column.');
       }
-      if (s.mlCategory === 'forecasting') {
-        if (!s.timeColumn || !s.targetColumn) {
-          throw new Error('Forecasting requires both a Time column and a Target column.');
-        }
-        const fcMetric = (['rmse', 'mae', 'smape'].includes(s.optimizationMetric) ? s.optimizationMetric : 'rmse') as 'rmse' | 'mae' | 'smape';
-        const res = await api.runForecasting({
-          connection_id: s.selectedConnectionId,
-          schema_name: s.selectedSchema,
-          table_name: s.selectedTable,
-          snapshot_id: snapId,
-          time_column: s.timeColumn,
-          target_column: s.targetColumn,
-          algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
-          n_lags: 4,
-          horizon: 3,
-          cv_folds: Math.min(5, Math.max(2, s.cvFolds)),
-          test_size: s.testPct / 100,
-          random_seed: s.randomSeed,
-          optuna_enabled: s.optunaEnabled,
-          optuna_trials: s.optunaTrials,
-          optimization_metric: fcMetric,
-        });
-        set({
-          isTraining: false,
-          activeJobId: res.job_id || '',
-          activeJobStatus: 'completed',
-          activeJobStage: 'Completed',
-          activeJobProgress: 100,
-          trainingRunComplete: true,
-          workflowStatus: 'Evaluated',
-          categoryRunResult: { category: 'forecasting', data: res },
-          trainingLogs: [`Forecasting completed: job=${res.job_id || 'n/a'}, ${res.models.length} model(s), horizon=${res.horizon}, metric=${res.optimization_metric || fcMetric}, optuna=${s.optunaEnabled}, MLflow exp=${res.experiment_id}.`],
-        });
-        return;
-      }
-      if (s.mlCategory === 'recommendation') {
-        if (!s.entityIdColumn || !s.itemColumn) {
-          throw new Error('Recommendation requires both a User ID column and an Item column.');
-        }
-        const recMetric = (['ndcg_at_k', 'recall_at_k'].includes(s.optimizationMetric) ? s.optimizationMetric : 'ndcg_at_k') as 'ndcg_at_k' | 'recall_at_k';
-        const res = await api.runRecommendation({
-          connection_id: s.selectedConnectionId,
-          schema_name: s.selectedSchema,
-          table_name: s.selectedTable,
-          snapshot_id: snapId,
-          user_column: s.entityIdColumn,
-          item_column: s.itemColumn,
-          rating_column: s.targetColumn || undefined,
-          algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
-          top_k: 5,
-          random_seed: s.randomSeed,
-          optuna_enabled: s.optunaEnabled,
-          optuna_trials: s.optunaTrials,
-          optimization_metric: recMetric,
-        });
-        set({
-          isTraining: false,
-          activeJobId: res.job_id || '',
-          activeJobStatus: 'completed',
-          activeJobStage: 'Completed',
-          activeJobProgress: 100,
-          trainingRunComplete: true,
-          workflowStatus: 'Evaluated',
-          categoryRunResult: { category: 'recommendation', data: res },
-          trainingLogs: [`Recommendation completed: job=${res.job_id || 'n/a'}, ${res.models.length} model(s), top_k=${res.top_k}, metric=${res.optimization_metric || recMetric}, optuna=${s.optunaEnabled}, MLflow exp=${res.experiment_id}.`],
-        });
-        return;
+      if (s.mlCategory === 'association_rules') {
+        throw new Error('Use the Run Association Rules action for association rules mining.');
       }
 
-      if (!classification && s.mlCategory !== 'regression') {
-        throw new Error(`Unsupported ML category: ${s.mlCategory}`);
-      }
-      const supported = classification ? health.supported_classifiers : health.supported_algorithms;
       const allowedStrategies = ['kfold', 'stratified_kfold', 'group_kfold', 'repeated_kfold', 'timeseries_split'];
-      if (!allowedStrategies.includes(s.splitStrategy)) {
+      if (['regression', 'classification'].includes(s.mlCategory) && !allowedStrategies.includes(s.splitStrategy)) {
         throw new Error(`Unsupported validation strategy '${s.splitStrategy}'.`);
       }
-      let validAlgos: string[] = s.selectedAlgorithms.filter((a) => supported.includes(a));
-      if (!validAlgos.length) {
+
+      const supported =
+        classification
+          ? health.supported_classifiers
+          : s.mlCategory === 'regression'
+            ? health.supported_algorithms
+            : [];
+      let validAlgos: string[] = supported.length
+        ? s.selectedAlgorithms.filter((a) => supported.includes(a))
+        : [...s.selectedAlgorithms];
+      if (supported.length && !validAlgos.length) {
         const defaults = classification
           ? ['logistic_regression', 'decision_tree', 'random_forest', 'gradient_boosting']
           : ['linear_regression', 'ridge', 'decision_tree', 'random_forest', 'gradient_boosting'];
@@ -806,42 +965,46 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         set({ selectedAlgorithms: validAlgos as AlgorithmId[] });
       }
 
+      const optMetric =
+        classification
+          ? 'cv_f1_mean'
+          : s.mlCategory === 'forecasting'
+            ? (['rmse', 'mae', 'smape'].includes(s.optimizationMetric) ? s.optimizationMetric : 'rmse')
+            : s.mlCategory === 'recommendation'
+              ? (['ndcg_at_k', 'recall_at_k'].includes(s.optimizationMetric) ? s.optimizationMetric : 'ndcg_at_k')
+              : s.mlCategory === 'anomaly_detection'
+                ? (s.targetColumn && ['f1', 'pr_auc'].includes(s.optimizationMetric) ? s.optimizationMetric : 'unsupervised_score_margin')
+                : s.optimizationMetric;
+
+      // Single unified async training lifecycle across all 6 ML categories!
       const startRes = await api.startTraining({
+        ...datasetConfig,
+        problem_type: s.mlCategory,
         classification,
-        snapshot_id: snapId,
-        connection_id: s.selectedConnectionId,
-        schema_name: s.selectedSchema,
-        table_name: s.selectedTable,
         dataset_name: s.datasetName || s.selectedTable,
-        selected_columns: s.selectedDatasetColumns,
-        row_filter_sql: s.rowFilterSql,
-        custom_sql: s.customSqlMode ? s.customSqlText : '',
-        sample_size: s.samplingStrategy !== 'none' ? s.sampleSize : 0,
-        target_column: s.targetColumn,
-        excluded_columns: s.excludedColumns,
+        target_column: s.targetColumn || '',
+        label_column: s.mlCategory === 'anomaly_detection' ? (s.targetColumn || undefined) : undefined,
         prep_configs: s.prepConfigs,
-        feature_engineering: {
-          ...s.featureEng, derived: s.engineeredFeatures, selection: s.featureSelectionMethod,
-          k: s.selectionK, threshold: s.selectionThreshold ?? 0,
-          pcaEnabled: s.pcaEnabled, pcaComponents: s.pcaComponents, corrThreshold: s.corrThreshold,
-        },
+        feature_engineering: featureConfig,
         algorithms: validAlgos,
         training_mode: s.trainingMode,
         cv_folds: s.cvFolds,
         validation_strategy: s.splitStrategy,
         group_column: s.entityIdColumn || '',
+        user_column: s.mlCategory === 'recommendation' ? s.entityIdColumn : '',
+        item_column: s.mlCategory === 'recommendation' ? s.itemColumn : '',
+        rating_column: s.mlCategory === 'recommendation' ? (s.targetColumn || undefined) : undefined,
         time_column: s.timeColumn || '',
         test_size: s.testPct / 100,
         val_size: s.valPct / 100,
-        random_seed: s.randomSeed,
         shuffle_split: s.shuffleSplit,
         remove_duplicates: s.removeDuplicates,
         optuna_enabled: s.optunaEnabled,
         optuna_trials: s.optunaTrials,
-        optimization_metric: classification ? 'cv_f1_mean' : s.optimizationMetric,
+        optimization_metric: optMetric,
         timeout_sec: s.timeoutSec,
-        batch_size: !classification && s.batchEnabled ? s.batchSize : 0,
-        max_batches: s.batchEnabled ? s.maxBatches : 0,
+        batch_size: s.mlCategory === 'regression' && s.batchEnabled ? s.batchSize : 0,
+        max_batches: s.mlCategory === 'regression' && s.batchEnabled ? s.maxBatches : 0,
         reg_l1_alpha: s.regL1Alpha,
         reg_l2_lambda: s.regL2Lambda,
         elastic_l1_ratio: s.elasticL1Ratio,
@@ -857,49 +1020,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       });
 
       set({ activeJobId: startRes.job_id });
-
-      pollTimer = window.setInterval(async () => {
-        try {
-          const st = await api.pollTraining(startRes.job_id);
-          set({
-            activeJobStage: st.stage,
-            activeJobProgress: st.progress,
-            activeJobStatus: st.status,
-            trainingLogs: st.logs,
-          });
-          if (
-            st.status === 'completed' ||
-            st.status === 'failed' ||
-            st.status === 'cancelled' ||
-            (st.status as string) === 'timed_out'
-          ) {
-            if (pollTimer) {
-              window.clearInterval(pollTimer);
-              pollTimer = null;
-            }
-            set({
-              isTraining: false,
-              lastTrainError: st.error || ((st.status as string) === 'timed_out' ? 'Training timed out.' : null),
-              trainingRunComplete: st.status === 'completed',
-              fittedFeatures: st.result?.preprocessing_summary,
-              workflowStatus: st.status === 'completed' ? 'Evaluated' : 'Draft',
-            });
-            if (st.status === 'completed') {
-              await Promise.all([
-                get().refreshExperiments(),
-                get().refreshRecommendations(),
-                get().refreshMcpTraces(),
-              ]);
-            }
-          }
-        } catch (err) {
-          if (pollTimer) {
-            window.clearInterval(pollTimer);
-            pollTimer = null;
-          }
-          set({ isTraining: false, activeJobStatus: 'failed', lastTrainError: err instanceof Error ? err.message : String(err) });
-        }
-      }, 650);
+      get().startJobPolling(startRes.job_id);
     } catch (err) {
       set({
         isTraining: false,
@@ -1017,11 +1138,162 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   setDataIntelTab: (dataIntelTab) => set({ dataIntelTab }),
   setModelInspectTab: (modelInspectTab) => set({ modelInspectTab }),
   setAiDrawerOpen: (aiDrawerOpen) => set({ aiDrawerOpen }),
-  saveDraft: () => set({ draftSavedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }),
+  saveDraft: () => {
+    const s = get();
+    const draft = {
+      version: 1,
+      selectedConnectionId: s.selectedConnectionId,
+      selectedSchema: s.selectedSchema,
+      selectedTable: s.selectedTable,
+      uploadedSnapshot: s.uploadedSnapshot,
+      datasetName: s.datasetName,
+      datasetVersion: s.datasetVersion,
+      selectedDatasetColumns: s.selectedDatasetColumns,
+      rowFilterSql: s.rowFilterSql,
+      customSqlMode: s.customSqlMode,
+      customSqlText: s.customSqlText,
+      samplingStrategy: s.samplingStrategy,
+      sampleSize: s.sampleSize,
+      modelName: s.modelName,
+      modelDescription: s.modelDescription,
+      mlCategory: s.mlCategory,
+      paradigm: s.paradigm,
+      targetColumn: s.targetColumn,
+      entityIdColumn: s.entityIdColumn,
+      timeColumn: s.timeColumn,
+      itemColumn: s.itemColumn,
+      columnRoles: s.columnRoles,
+      excludedColumns: s.excludedColumns,
+      prepConfigs: s.prepConfigs,
+      globalPrep: s.globalPrep,
+      featureEng: s.featureEng,
+      engineeredFeatures: s.engineeredFeatures,
+      featureSelectionMethod: s.featureSelectionMethod,
+      selectionK: s.selectionK,
+      selectionThreshold: s.selectionThreshold,
+      pcaEnabled: s.pcaEnabled,
+      pcaComponents: s.pcaComponents,
+      corrMethod: s.corrMethod,
+      corrThreshold: s.corrThreshold,
+      trainingMode: s.trainingMode,
+      selectedAlgorithms: s.selectedAlgorithms,
+      splitStrategy: s.splitStrategy,
+      trainPct: s.trainPct,
+      valPct: s.valPct,
+      testPct: s.testPct,
+      cvFolds: s.cvFolds,
+      optunaEnabled: s.optunaEnabled,
+      optunaTrials: s.optunaTrials,
+      optimizationMetric: s.optimizationMetric,
+      randomSeed: s.randomSeed,
+      timeoutSec: s.timeoutSec,
+      batchEnabled: s.batchEnabled,
+      batchSize: s.batchSize,
+      maxBatches: s.maxBatches,
+      regL1Alpha: s.regL1Alpha,
+      regL2Lambda: s.regL2Lambda,
+      elasticL1Ratio: s.elasticL1Ratio,
+      treeMaxDepth: s.treeMaxDepth,
+      treeMinSamplesLeaf: s.treeMinSamplesLeaf,
+      treeSubsample: s.treeSubsample,
+      treeCcpAlpha: s.treeCcpAlpha,
+      shuffleSplit: s.shuffleSplit,
+      removeDuplicates: s.removeDuplicates,
+    };
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
+      set({
+        draftSavedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        apiError: null,
+      });
+    } catch (err) {
+      set({ apiError: `Failed to save draft: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  },
 
-  selectConnection: (selectedConnectionId) => set({ selectedConnectionId }),
-  setSelectedSchema: (selectedSchema) => set({ selectedSchema }),
-  setSelectedTable: (selectedTable) => set({ selectedTable }),
+  restoreDraft: () => {
+    try {
+      const raw = localStorage.getItem(DRAFT_KEY);
+      if (!raw) return false;
+      const d = JSON.parse(raw) as Record<string, unknown>;
+      if (d.version !== 1 || !d.selectedConnectionId || !d.selectedTable) return false;
+      set({
+        selectedConnectionId: String(d.selectedConnectionId),
+        selectedSchema: String(d.selectedSchema || 'main'),
+        selectedTable: String(d.selectedTable),
+        uploadedSnapshot: d.uploadedSnapshot as AutoMLStore['uploadedSnapshot'],
+        datasetName: String(d.datasetName || ''),
+        datasetVersion: String(d.datasetVersion || 'v1.0'),
+        selectedDatasetColumns: Array.isArray(d.selectedDatasetColumns) ? d.selectedDatasetColumns as string[] : [],
+        rowFilterSql: String(d.rowFilterSql || ''),
+        customSqlMode: Boolean(d.customSqlMode),
+        customSqlText: String(d.customSqlText || ''),
+        samplingStrategy: (d.samplingStrategy as AutoMLStore['samplingStrategy']) || 'none',
+        sampleSize: Number(d.sampleSize || 0),
+        modelName: String(d.modelName || 'Untitled Experiment'),
+        modelDescription: String(d.modelDescription || ''),
+        mlCategory: (d.mlCategory as MLCategory) || 'regression',
+        paradigm: (d.paradigm as ProblemParadigm) || 'supervised',
+        targetColumn: String(d.targetColumn || ''),
+        entityIdColumn: String(d.entityIdColumn || ''),
+        timeColumn: String(d.timeColumn || ''),
+        itemColumn: String(d.itemColumn || ''),
+        columnRoles: (d.columnRoles as Record<string, ColumnRole>) || {},
+        excludedColumns: Array.isArray(d.excludedColumns) ? d.excludedColumns as string[] : [],
+        prepConfigs: (d.prepConfigs as Record<string, ColumnPrepConfig>) || {},
+        globalPrep: (d.globalPrep as GlobalPreprocessingSettings) || get().globalPrep,
+        featureEng: (d.featureEng as FeatureEngineeringSettings) || get().featureEng,
+        engineeredFeatures: Array.isArray(d.engineeredFeatures) ? d.engineeredFeatures as EngineeredFeature[] : [],
+        featureSelectionMethod: String(d.featureSelectionMethod || 'manual'),
+        selectionK: typeof d.selectionK === 'number' ? d.selectionK : undefined,
+        selectionThreshold: typeof d.selectionThreshold === 'number' ? d.selectionThreshold : undefined,
+        pcaEnabled: Boolean(d.pcaEnabled),
+        pcaComponents: Number(d.pcaComponents || 5),
+        trainingMode: (d.trainingMode as AutoMLStore['trainingMode']) || 'guided',
+        selectedAlgorithms: Array.isArray(d.selectedAlgorithms) ? d.selectedAlgorithms as AlgorithmId[] : get().selectedAlgorithms,
+        splitStrategy: (d.splitStrategy as SplitStrategy) || 'kfold',
+        cvFolds: Number(d.cvFolds || 5),
+        randomSeed: Number(d.randomSeed || 42),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  selectConnection: (connectionId) =>
+    set((s) => {
+      if (s.selectedConnectionId === connectionId) return s;
+      if (s.isTraining) stopJobPolling(); // Safely detach UI without cancelling backend job
+      return {
+        ...resetDatasetContext(),
+        isTraining: false,
+        selectedConnectionId: connectionId,
+        selectedSchema: '',
+        selectedTable: '',
+      };
+    }),
+  setSelectedSchema: (schema) =>
+    set((s) => {
+      if (s.selectedSchema === schema) return s;
+      if (s.isTraining) stopJobPolling();
+      return {
+        ...resetDatasetContext(),
+        isTraining: false,
+        selectedSchema: schema,
+        selectedTable: '',
+      };
+    }),
+  setSelectedTable: (table) =>
+    set((s) => {
+      if (s.selectedTable === table) return s;
+      if (s.isTraining) stopJobPolling();
+      return {
+        ...resetDatasetContext(),
+        isTraining: false,
+        selectedTable: table,
+      };
+    }),
   toggleAddedTable: (fullTable) =>
     set((s) => ({
       addedTables: s.addedTables.includes(fullTable)
@@ -1033,10 +1305,17 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       selectedDatasetColumns: s.selectedDatasetColumns.includes(col)
         ? s.selectedDatasetColumns.filter((c) => c !== col)
         : [...s.selectedDatasetColumns, col],
+      uploadedSnapshot: undefined,
+      ...resetEvaluationContext(),
     })),
-  addJoin: (join) => set((s) => ({ joins: [...s.joins, join] })),
-  removeJoin: (id) => set((s) => ({ joins: s.joins.filter((j) => j.id !== id) })),
-  setDatasetMeta: (patch) => set(patch),
+  addJoin: (join) => set((s) => ({ joins: [...s.joins, join], uploadedSnapshot: undefined })),
+  removeJoin: (id) => set((s) => ({ joins: s.joins.filter((j) => j.id !== id), uploadedSnapshot: undefined })),
+  setDatasetMeta: (patch) =>
+    set(() => {
+      const invalidatesSnap =
+        'rowFilterSql' in patch || 'customSqlMode' in patch || 'customSqlText' in patch || 'samplingStrategy' in patch || 'sampleSize' in patch;
+      return invalidatesSnap ? { ...patch, uploadedSnapshot: undefined, ...resetEvaluationContext() } : patch;
+    }),
 
   setRegularization: (patch) => set({ ...patch, regPreset: patch.regPreset ?? 'custom' }),
   applyRegularizationPreset: (preset) => {
@@ -1057,27 +1336,45 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   setMLCategory: (mlCategory) =>
     set({
       mlCategory,
-      splitStrategy: mlCategory === 'classification' ? 'stratified_kfold' : 'kfold',
+      splitStrategy: mlCategory === 'classification' ? 'stratified_kfold' : mlCategory === 'forecasting' ? 'timeseries_split' : 'kfold',
       selectedAlgorithms: mlCategory === 'classification' ? ['logistic_regression', 'random_forest'] :
         mlCategory === 'regression' ? ['ridge', 'decision_tree', 'random_forest', 'gradient_boosting'] : [],
-      paradigm: mlCategory === 'clustering' || mlCategory === 'anomaly_detection' || mlCategory === 'recommendation' ? 'unsupervised' : 'supervised',
+      paradigm: mlCategory === 'clustering' || mlCategory === 'anomaly_detection' || mlCategory === 'recommendation' || mlCategory === 'association_rules' ? 'unsupervised' : 'supervised',
+      ...resetEvaluationContext(),
     }),
   setTargetColumn: (targetColumn) =>
     set((s) => {
       const roles = { ...s.columnRoles };
       Object.keys(roles).forEach((k) => { if (roles[k] === 'Target') roles[k] = 'Feature'; });
       if (targetColumn) roles[targetColumn] = 'Target';
-      return { targetColumn, columnRoles: roles, excludedColumns: s.excludedColumns.filter((c) => c !== targetColumn) };
+      return {
+        targetColumn,
+        columnRoles: roles,
+        excludedColumns: s.excludedColumns.filter((c) => c !== targetColumn),
+        ...(targetColumn !== s.targetColumn ? resetEvaluationContext() : {}),
+      };
     }),
   setColumnRole: (col, role) =>
     set((s) => {
       const roles = { ...s.columnRoles };
       if (role === 'Target') Object.keys(roles).forEach((k) => { if (roles[k] === 'Target') roles[k] = 'Feature'; });
       roles[col] = role;
-      const excludedColumns = role === 'Excluded' || role === 'Identifier'
-        ? Array.from(new Set([...s.excludedColumns, col]))
-        : s.excludedColumns.filter((c) => c !== col);
-      return { columnRoles: roles, excludedColumns, targetColumn: role === 'Target' ? col : s.targetColumn };
+      const excludedColumns =
+        role === 'Excluded' || role === 'Identifier'
+          ? Array.from(new Set([...s.excludedColumns, col]))
+          : s.excludedColumns.filter((c) => c !== col);
+      const nextTarget =
+        role === 'Target'
+          ? col
+          : s.targetColumn === col
+            ? ''
+            : s.targetColumn;
+      return {
+        columnRoles: roles,
+        excludedColumns,
+        targetColumn: nextTarget,
+        ...(nextTarget !== s.targetColumn ? resetEvaluationContext() : {}),
+      };
     }),
   setSimpleColumnRole: (col, simple) => get().setColumnRole(col, simple === 'Y' ? 'Target' : simple === 'X' ? 'Feature' : 'Excluded'),
   selectAllFeatures: () =>
@@ -1121,7 +1418,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           outlierTreatment: isNum ? nextGlobal.outlierHandling : 'keep',
         };
       });
-      return { globalPrep: nextGlobal, prepConfigs: nextPrep };
+      return { globalPrep: nextGlobal, prepConfigs: nextPrep, fittedFeatures: undefined };
     }),
   setFeatureEng: (patch) =>
     set((s) => {
@@ -1142,7 +1439,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           if (isNum) nextPrep[col] = { ...cur, transform: tx };
         });
       }
-      return { featureEng: nextFe, prepConfigs: nextPrep };
+      return { featureEng: nextFe, prepConfigs: nextPrep, fittedFeatures: undefined };
     }),
   setCorrSettings: (patch) => set(patch),
   updateColumnPrep: (col, patch) =>
@@ -1158,10 +1455,10 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   resetPrepConfigs: () => set({ prepConfigs: DEFAULT_PREP_CONFIGS }),
   setRemoveDuplicates: (removeDuplicates) => set({ removeDuplicates }),
   setImbalanceMethod: (imbalanceMethod) => set({ imbalanceMethod }),
-  setFeatureSettings: (patch) => set(patch),
+  setFeatureSettings: (patch) => set({ ...patch, fittedFeatures: undefined }),
   toggleEngineeredFeature: (id) =>
-    set((s) => ({ engineeredFeatures: s.engineeredFeatures.map((f) => (f.id === id ? { ...f, enabled: !f.enabled } : f)) })),
-  addEngineeredFeature: (feat) => set((s) => ({ engineeredFeatures: [...s.engineeredFeatures, feat] })),
+    set((s) => ({ engineeredFeatures: s.engineeredFeatures.map((f) => (f.id === id ? { ...f, enabled: !f.enabled } : f)), fittedFeatures: undefined })),
+  addEngineeredFeature: (feat) => set((s) => ({ engineeredFeatures: [...s.engineeredFeatures, feat], fittedFeatures: undefined })),
 
   setTrainingSettings: (patch) => set(patch),
   toggleAlgorithm: (id) =>
@@ -1215,7 +1512,12 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
 
   refreshChampionState: async (jobId) => {
     const s = get();
-    const targetJobId = jobId || s.experimentRuns[0]?.id;
+    const targetJobId =
+      jobId ||
+      s.activeJobId ||
+      s.classificationRun?.id ||
+      (s.categoryRunResult?.data as { job_id?: string } | undefined)?.job_id ||
+      s.experimentRuns.find((r) => r.problemType === s.mlCategory)?.id;
     if (!targetJobId) return;
     try {
       const st = await api.getChampionState(targetJobId);
@@ -1223,7 +1525,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         ? s.leaderboardModels.find((m) => m.runId === st.champion?.model_run_id)
         : undefined;
       set({
-        championModelId: matched?.id ?? null,
+        championModelId: matched?.id ?? st.champion?.model_run_id ?? null,
         championFinalized: st.finalized,
         holdoutStatus: st.holdout_status,
         holdoutError: st.holdout_error || '',
@@ -1242,14 +1544,14 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
     }
   },
 
-  nominateChampion: async (id) => {
+  nominateChampion: async (id, jobIdOverride) => {
     const s = get();
     const model = s.leaderboardModels.find((m) => m.id === id);
-    const job = s.experimentRuns[0];
-    if (!model || !job) return;
+    const jobId = jobIdOverride || s.experimentRuns.find((r) => r.problemType === s.mlCategory && r.id === s.activeJobId)?.id || s.experimentRuns[0]?.id;
+    if (!model || !jobId) return;
     try {
       await api.selectChampion({
-        training_job_id: job.id,
+        training_job_id: jobId,
         model_run_id: model.runId,
         model_name: model.name,
         priority: s.championPriority,
@@ -1267,19 +1569,20 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           approvalStatus: m.id === id ? 'Champion' : m.approvalStatus === 'Champion' ? 'Candidate' : m.approvalStatus,
         })),
       });
+      await get().refreshChampionState(jobId);
     } catch (err) {
       set({ apiError: err instanceof Error ? err.message : String(err) });
     }
   },
 
-  finalizeChampion: async () => {
+  finalizeChampion: async (jobIdOverride) => {
     const s = get();
     const model = s.leaderboardModels.find((m) => m.id === s.championModelId);
-    const job = s.experimentRuns[0];
-    if (!model || !job) return;
+    const jobId = jobIdOverride || s.experimentRuns.find((r) => r.problemType === s.mlCategory && r.id === s.activeJobId)?.id || s.experimentRuns[0]?.id;
+    if (!model || !jobId) return;
     try {
       const res = await api.finalizeChampion({
-        training_job_id: job.id,
+        training_job_id: jobId,
         model_run_id: model.runId,
       });
       set({
@@ -1289,6 +1592,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         holdoutError: '',
         apiError: null,
       });
+      await get().refreshChampionState(jobId);
     } catch (err) {
       set({ apiError: err instanceof Error ? err.message : String(err) });
     }
@@ -1299,23 +1603,24 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       leaderboardModels: s.leaderboardModels.map((m) => (m.id === id ? { ...m, approvalStatus: 'Rejected', isChampion: false } : m)),
     })),
 
-  runFinalTestEvaluation: async () => {
+  runFinalTestEvaluation: async (jobIdOverride) => {
     const s = get();
     const model = s.leaderboardModels.find((m) => m.id === s.championModelId);
-    const job = s.experimentRuns[0];
-    if (!model || !job) return;
+    const jobId = jobIdOverride || s.experimentRuns.find((r) => r.problemType === s.mlCategory && r.id === s.activeJobId)?.id || s.experimentRuns[0]?.id;
+    if (!model || !jobId) return;
     set({ holdoutStatus: 'evaluating', holdoutError: '', apiError: null });
     try {
-      const res = await api.evaluateHoldout(job.id, model.runId);
+      const res = await api.evaluateHoldout(jobId, model.runId);
       set({
         finalTestEvaluated: true,
         holdoutConsumed: true,
-        holdoutStatus: 'completed',
+        holdoutStatus: res.holdout_status || 'completed',
         holdoutFingerprint: res.holdout_fingerprint || '',
         holdoutError: '',
         finalTestMetrics: res,
         apiError: null,
       });
+      await get().refreshChampionState(jobId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ holdoutStatus: 'failed', holdoutError: msg, apiError: msg });

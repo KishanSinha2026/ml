@@ -14,6 +14,9 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
     selectedConnectionId,
     selectedSchema,
     selectedTable,
+    uploadedSnapshot,
+    selectedDatasetColumns,
+    excludedColumns,
     targetColumn,
     timeColumn,
     entityIdColumn,
@@ -117,8 +120,16 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
           ? 'No target baseline'
           : 'Mean Regressor';
 
+  const activeSnapshotId =
+    uploadedSnapshot &&
+    uploadedSnapshot.connection === selectedConnectionId &&
+    uploadedSnapshot.schema === selectedSchema &&
+    uploadedSnapshot.table === selectedTable
+      ? uploadedSnapshot.id
+      : undefined;
+
   const handleRecommendSplit = async () => {
-    if (!backendConnected || !selectedTable || !targetColumn) return;
+    if (!backendConnected || !selectedTable || (!targetColumn && !['clustering', 'anomaly_detection', 'recommendation'].includes(mlCategory))) return;
     setMcpSplitLoading(true);
     setMcpSplitNote(null);
     try {
@@ -126,7 +137,12 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         connection_id: selectedConnectionId,
         schema_name: selectedSchema,
         table_name: selectedTable,
+        snapshot_id: activeSnapshotId,
+        selected_columns: selectedDatasetColumns,
+        excluded_columns: excludedColumns,
         target_column: targetColumn,
+        time_column: timeColumn || undefined,
+        ml_category: mlCategory,
       });
       const r = res.result as {
         recommended_strategy: SplitStrategy;
@@ -134,8 +150,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         recommended_split: { train_pct: number; val_pct: number; test_pct: number };
         reason: string;
       };
-      const rawStrat = String(r.recommended_strategy || 'kfold');
-      const strategy = (rawStrat === 'timeseries_cv' ? 'timeseries_split' : rawStrat) as SplitStrategy;
+      const strategy = String(r.recommended_strategy || 'kfold') as SplitStrategy;
       setTrainingSettings({
         splitStrategy: strategy,
         cvFolds: r.recommended_cv_folds,
@@ -143,7 +158,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         valPct: r.recommended_split.val_pct,
         testPct: r.recommended_split.test_pct,
       });
-      setMcpSplitNote(`ProvAI Suggestion applied ${strategy} (${r.recommended_cv_folds}-fold): ${r.reason}`);
+      setMcpSplitNote(`ProvAI Suggestion (${res.execution_mode}) applied ${strategy} (${r.recommended_cv_folds}-fold): ${r.reason}`);
       await refreshMcpTraces();
     } catch (err) {
       setMcpSplitNote(err instanceof Error ? err.message : String(err));
@@ -161,12 +176,15 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         connection_id: selectedConnectionId,
         schema_name: selectedSchema,
         table_name: selectedTable,
+        snapshot_id: activeSnapshotId,
+        selected_columns: selectedDatasetColumns,
+        excluded_columns: excludedColumns,
         target_column: targetColumn || '',
         ml_category: mlCategory,
         time_column: timeColumn || undefined,
         user_column: entityIdColumn || undefined,
         item_column: itemColumn || undefined,
-        training_job_id: experimentRuns[0]?.id || undefined,
+        training_job_id: experimentRuns.find((r) => r.problemType === mlCategory && r.tableName === selectedTable)?.id || undefined,
       });
       const r = res.result as {
         rows: number;
@@ -194,7 +212,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         reasons: string[];
       };
       const p = r.parameters;
-      const strategy = (p.split_strategy === 'timeseries_cv' ? 'timeseries_split' : p.split_strategy) as SplitStrategy;
+      const strategy = String(p.split_strategy || 'kfold') as SplitStrategy;
       const catPool = ALGORITHM_CATALOG.filter((a) => a.category === (p.ml_category || mlCategory)).map((a) => a.id);
       const safeAlgos = p.algorithms.filter((id) => (supportedList.length ? supportedList.includes(id) : catPool.includes(id as typeof selectedAlgorithms[number])));
       setTrainingSettings({
@@ -221,7 +239,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
       if (safeAlgos.length) {
         useAutoMLStore.setState({ selectedAlgorithms: safeAlgos as typeof selectedAlgorithms, lastTrainError: null });
       }
-      setMcpAutoSummary({ rows: r.rows, reasons: [...r.reasons, 'All selections applied as defaults — you can change any setting manually.'] });
+      setMcpAutoSummary({ rows: r.rows, reasons: [...r.reasons, `Transport: ${res.execution_mode}. All selections remain editable.`] });
       await refreshMcpTraces();
     } catch (err) {
       setMcpSplitNote(err instanceof Error ? err.message : String(err));
@@ -354,7 +372,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
           <Button
             variant="outline"
             size="sm"
-            disabled={!backendConnected || mcpAutoLoading || !targetColumn}
+            disabled={!backendConnected || mcpAutoLoading || !selectedTable}
             onClick={handleMcpAutoConfigure}
           >
             {mcpAutoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}

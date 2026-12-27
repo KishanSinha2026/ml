@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   BarChart,
   Bar,
@@ -32,27 +32,51 @@ export function MonitoringView({
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [feedbackDraft, setFeedbackDraft] = useState<Record<string, string>>({});
+  const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
 
   const load = async (depId = selectedDepId) => {
     if (!backendConnected) return;
+    const reqId = ++requestIdRef.current;
     try {
       const res = await api.getMonitoring(depId);
+      if (reqId !== requestIdRef.current) return;
       setData(res);
       setPsiDraft(res.config.psi_threshold.toFixed(2));
       const featNames = res.drift.features.map((f) => f.feature);
       setSelectedFeature((prev) => (prev && featNames.includes(prev) ? prev : featNames[0] || ''));
       setError(null);
     } catch (err) {
+      if (reqId !== requestIdRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
   useEffect(() => {
     if (!backendConnected) return;
+    setData(null);
+    setSelectedFeature('');
+    setFeedbackMsg(null);
     refreshDeployments();
-    load(selectedDepId);
+    void load(selectedDepId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backendConnected, selectedDepId]);
+
+  const handleSubmitFeedback = async (depId: string, requestId: string) => {
+    const raw = (feedbackDraft[requestId] || '').trim();
+    if (!raw) return;
+    const num = Number(raw);
+    const val: number | string = Number.isFinite(num) && raw !== '' ? num : raw;
+    try {
+      await api.recordFeedback(depId, requestId, val);
+      setFeedbackMsg(`Recorded ground-truth feedback for ${requestId}.`);
+      setFeedbackDraft((p) => ({ ...p, [requestId]: '' }));
+      await load(selectedDepId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const handleRunCheck = async () => {
     setBusy(true);
@@ -155,16 +179,23 @@ export function MonitoringView({
       {!backendConnected && <InfoBanner tone="red">Backend unavailable. No mock monitoring metrics displayed.</InfoBanner>}
       {error && <InfoBanner tone="red">{error}</InfoBanner>}
       {saveMsg && <InfoBanner tone="green">{saveMsg}</InfoBanner>}
+      {feedbackMsg && <InfoBanner tone="green">{feedbackMsg}</InfoBanner>}
+      {data?.config.last_status === 'computed_pending_mlflow_sync' && (
+        <InfoBanner tone="amber">
+          <strong>MLflow Sync Pending:</strong> Monitoring metrics and alerts are persisted locally, but MLflow sync failed
+          {data.config.mlflow_sync_error ? ` (${data.config.mlflow_sync_error})` : ''}. Click <strong>Run Drift Check</strong> to retry sync without duplicating alerts.
+        </InfoBanner>
+      )}
 
       {data && (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
             <MetricTile
-              label="Lifetime Predictions"
-              value={data.metrics.lifetime_predictions ?? data.metrics.prediction_volume}
+              label="Current Version / Lifetime"
+              value={`${data.metrics.current_version_predictions ?? 0} / ${data.metrics.lifetime_predictions ?? data.metrics.prediction_volume}`}
               sub={
                 data.metrics.window_predictions !== undefined
-                  ? `Window: ${data.metrics.window_predictions} (max ${data.metrics.window_limit ?? 500}) · ${data.drift.reference_rows.toLocaleString()} ref rows`
+                  ? `Window: ${data.metrics.window_predictions} preds (${data.metrics.window_requests ?? data.metrics.window_predictions} reqs, max ${data.metrics.window_limit ?? 500})`
                   : `${data.drift.reference_rows.toLocaleString()} ref rows`
               }
             />
@@ -519,6 +550,7 @@ export function MonitoringView({
                       <th className="px-3 py-2">Input Features</th>
                       <th className="px-3 py-2 text-right">Prediction</th>
                       <th className="px-3 py-2 text-right">Latency</th>
+                      <th className="px-3 py-2">Ground Truth</th>
                       <th className="px-4 py-2">Status</th>
                     </tr>
                   </thead>
@@ -526,13 +558,28 @@ export function MonitoringView({
                     {data.recent_requests.map((r) => (
                       <tr key={r.id} className="border-b last:border-b-0 border-slate-100">
                         <td className="px-4 py-2 font-mono text-[11px] text-[#64748B] whitespace-nowrap">{r.created_at}</td>
-                        <td className="px-3 py-2 font-mono text-[11px] text-[#334155] max-w-[380px] truncate">
+                        <td className="px-3 py-2 font-mono text-[11px] text-[#334155] max-w-[300px] truncate">
                           {JSON.stringify(r.input)}
                         </td>
                         <td className="px-3 py-2 text-right font-mono font-semibold text-[#2563EB]">
                           {typeof r.prediction === 'number' ? r.prediction.toFixed(2) : r.prediction ? JSON.stringify(r.prediction) : '—'}
                         </td>
                         <td className="px-3 py-2 text-right font-mono text-[#64748B]">{r.latency_ms.toFixed(2)} ms</td>
+                        <td className="px-3 py-2">
+                          {r.success ? (
+                            <div className="flex items-center gap-1">
+                              <input
+                                value={feedbackDraft[r.id] || ''}
+                                onChange={(e) => setFeedbackDraft((p) => ({ ...p, [r.id]: e.target.value }))}
+                                placeholder="actual"
+                                className="w-20 px-1.5 py-0.5 border border-slate-200 rounded text-[11px] font-mono"
+                              />
+                              <Button variant="secondary" size="xs" disabled={!feedbackDraft[r.id]?.trim()} onClick={() => handleSubmitFeedback(r.deployment_id, r.id)}>
+                                Save
+                              </Button>
+                            </div>
+                          ) : '—'}
+                        </td>
                         <td className="px-4 py-2">
                           <Badge tone={r.success ? 'green' : 'red'}>{r.success ? '200 OK' : 'Error'}</Badge>
                         </td>

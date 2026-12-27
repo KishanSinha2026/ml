@@ -8,8 +8,12 @@ multi-step forecasting (Ridge, Random Forest, Gradient Boosting + Naive Baseline
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from pathlib import Path
+import pickle
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import mlflow
 import numpy as np
@@ -62,6 +66,37 @@ def _build_lag_frame(values: np.ndarray, n_lags: int) -> tuple[np.ndarray, np.nd
     return np.asarray(rows, dtype=float), np.asarray(targets, dtype=float)
 
 
+def _recursive_rollout(
+    values: np.ndarray,
+    start_idx: int,
+    count: int,
+    n_lags: int,
+    horizon: int,
+    est: Any | None,
+    is_baseline: bool,
+) -> np.ndarray:
+    """
+    Strictly recursive multi-step forecasting rollout matching configured horizon.
+    Never peeks at future observed target values inside a horizon window.
+    """
+    preds: list[float] = []
+    h_step = max(1, int(horizon))
+    for offset in range(0, count, h_step):
+        origin = start_idx + offset
+        buf = list(values[max(0, origin - n_lags) : origin])
+        chunk_len = min(h_step, count - offset)
+        for _ in range(chunk_len):
+            if is_baseline or est is None:
+                nxt = float(buf[-1])
+            else:
+                win = np.asarray(buf[-n_lags:], dtype=float)
+                feat = np.asarray([list(win[::-1]) + [float(np.mean(win)), float(np.std(win))]], dtype=float)
+                nxt = float(est.predict(feat)[0])
+            preds.append(nxt)
+            buf.append(nxt)
+    return np.asarray(preds, dtype=float)
+
+
 def train_forecasting_suite(
     df: pd.DataFrame,
     *,
@@ -79,12 +114,20 @@ def train_forecasting_suite(
     expose_holdout: bool = False,
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_forecasting",
+    artifact_dir: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[str, int, str], None] | None = None,
 ) -> dict[str, Any]:
     from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
     from sklearn.linear_model import Ridge
     from sklearn.model_selection import TimeSeriesSplit
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import StandardScaler
+
+    def _check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            from .trainer import TrainingCancelledError
+            raise TrainingCancelledError("Forecasting training cancelled by user.")
 
     if optimization_metric not in ("rmse", "mae", "smape"):
         raise ValueError(f"Unsupported forecasting optimization_metric '{optimization_metric}'. Choose one of: rmse, mae, smape.")
@@ -100,6 +143,7 @@ def train_forecasting_suite(
     # Aggregate duplicate timestamps honestly by mean so the series is strictly ordered
     series_df = work.groupby("__t__", as_index=False)["__y__"].mean().sort_values("__t__").reset_index(drop=True)
     values = series_df["__y__"].to_numpy(dtype=float)
+    timestamps = series_df["__t__"].astype(str).tolist()
 
     eff_lags = max(1, min(int(n_lags), max(1, len(values) // 6)))
     if len(values) < max(20, eff_lags + 12):
@@ -114,6 +158,34 @@ def train_forecasting_suite(
     X_hold, y_hold = X_all[split_idx:], y_all[split_idx:]
     eff_folds = max(2, min(int(cv_folds), len(y_train) // 3))
     tscv = TimeSeriesSplit(n_splits=eff_folds)
+    raw_hold_start = eff_lags + split_idx
+    in_sample_naive_mae = float(np.mean(np.abs(np.diff(y_train)))) if len(y_train) >= 2 else None
+
+    # Persist separate restricted evaluation data & training-partition reference
+    art_dir = Path(artifact_dir) if artifact_dir is not None else Path("data/artifacts") / f"fc_{int(time.time() * 1000)}"
+    eval_dir = art_dir / "eval"
+    ref_dir = art_dir / "reference"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    obs_keys = [f"fc:{time_column}:{ts}" for ts in timestamps[raw_hold_start:]]
+    eval_holdout_path = str(eval_dir / "holdout.pkl")
+    with open(eval_holdout_path, "wb") as _ef:
+        pickle.dump({
+            "problem_type": "forecasting",
+            "time_column": time_column,
+            "target_column": target_column,
+            "values_full": values.tolist(),
+            "holdout_y": y_hold,
+            "raw_hold_start": int(raw_hold_start),
+            "n_lags": int(eff_lags),
+            "horizon": int(horizon),
+            "in_sample_naive_mae": in_sample_naive_mae,
+            "observation_keys": obs_keys,
+        }, _ef)
+    train_ref_path = str(ref_dir / "train_ref.csv.gz")
+    series_df.iloc[:raw_hold_start].rename(columns={"__t__": time_column, "__y__": target_column}).to_csv(
+        train_ref_path, index=False, compression="gzip"
+    )
 
     requested = [a for a in (algorithms or ["ridge_lag", "random_forest_lag", "gradient_boosting_lag"]) if a != "naive_last"]
     unsupported = [a for a in requested if a not in SUPPORTED_FORECASTERS]
@@ -141,12 +213,17 @@ def train_forecasting_suite(
             )
         return None
 
-    def _cv_eval(aid: str, p: dict[str, Any] | None = None) -> dict[str, float]:
+    def _cv_eval(aid: str, p: dict[str, Any] | None = None, is_base: bool = False) -> dict[str, float]:
         maes, rmses, smapes = [], [], []
         for tr, va in tscv.split(X_train):
-            est_f = _build_model(aid, p)
-            est_f.fit(X_train[tr], y_train[tr])
-            pr = est_f.predict(X_train[va])
+            _check_cancel()
+            if is_base:
+                est_f = None
+            else:
+                est_f = _build_model(aid, p)
+                est_f.fit(X_train[tr], y_train[tr])
+            va_start = eff_lags + int(va[0])
+            pr = _recursive_rollout(values, va_start, len(va), eff_lags, int(horizon), est_f, is_base)
             fm = _metrics(y_train[va], pr)
             maes.append(fm["mae"])
             rmses.append(fm["rmse"])
@@ -168,47 +245,32 @@ def train_forecasting_suite(
         mlflow.set_experiment(experiment_id=exp_id)
 
     parent_run_id = ""
-    parent_ctx = mlflow.start_run(experiment_id=exp_id, run_name=f"forecast_{target_column}", log_system_metrics=False) if mlflow_tracking_uri else None
+    run_context = (
+        mlflow.start_run(experiment_id=exp_id, run_name=f"forecast_{target_column}", log_system_metrics=False)
+        if mlflow_tracking_uri
+        else nullcontext()
+    )
     results: list[dict[str, Any]] = []
-    try:
-        if parent_ctx is not None:
-            parent_run_id = parent_ctx.__enter__().info.run_id
+    with run_context as active_parent:
+        if active_parent is not None:
+            parent_run_id = active_parent.info.run_id
             mlflow.log_params({
                 "time_column": time_column, "target_column": target_column,
                 "n_lags": eff_lags, "horizon": int(horizon), "cv_folds": eff_folds,
                 "optimization_metric": opt_metric, "optuna_enabled": bool(optuna_enabled),
+                "evaluation_mode": "recursive_multi_step",
             })
 
-        in_sample_naive_mae = float(np.mean(np.abs(np.diff(y_train)))) if len(y_train) >= 2 else None
-        for aid, is_base in plan:
+        for idx_p, (aid, is_base) in enumerate(plan):
+            _check_cancel()
+            if progress_cb:
+                progress_cb("Forecasting", 10 + int((idx_p / max(1, len(plan))) * 80), f"Training {SUPPORTED_FORECASTERS[aid]}")
             mt0 = time.perf_counter()
             best_params: dict[str, Any] = {}
             optuna_history: list[dict[str, Any]] = []
+            est = None
             if is_base:
-                b_maes, b_rmses, b_smapes = [], [], []
-                for _, va in tscv.split(X_train):
-                    bm = _metrics(y_train[va], X_train[va, 0])
-                    b_maes.append(bm["mae"])
-                    b_rmses.append(bm["rmse"])
-                    if bm["smape"] is not None:
-                        b_smapes.append(bm["smape"])
-                cv_stats = {
-                    "cv_mae_mean": round(float(np.mean(b_maes)), 4),
-                    "cv_mae_std": round(float(np.std(b_maes)), 4),
-                    "cv_rmse_mean": round(float(np.mean(b_rmses)), 4),
-                    "cv_rmse_std": round(float(np.std(b_rmses)), 4),
-                    "cv_smape_mean": round(float(np.mean(b_smapes)), 4) if b_smapes else 0.0,
-                }
-                # Multi-step recursive naive baseline matching configured horizon (repeat last observed value before each origin)
-                b_hold_list: list[float] = []
-                raw_hold_start_b = eff_lags + split_idx
-                h_step_b = max(1, int(horizon))
-                for offset_b in range(0, len(y_hold), h_step_b):
-                    origin_b = raw_hold_start_b + offset_b
-                    anchor_val = float(values[origin_b - 1])
-                    chunk_b = min(h_step_b, len(y_hold) - offset_b)
-                    b_hold_list.extend([anchor_val] * chunk_b)
-                hold_pred = np.asarray(b_hold_list, dtype=float)
+                cv_stats = _cv_eval(aid, None, is_base=True)
                 history = list(values[-eff_lags:])
                 future_preds = [round(float(history[-1]), 4) for _ in range(max(1, int(horizon)))]
             else:
@@ -218,6 +280,7 @@ def train_forecasting_suite(
                     study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=random_seed))
 
                     def _fc_obj(trial):
+                        _check_cancel()
                         tp: dict[str, Any] = {}
                         if aid == "ridge_lag":
                             tp["alpha"] = trial.suggest_float("alpha", 0.01, 50.0, log=True)
@@ -229,7 +292,7 @@ def train_forecasting_suite(
                             tp["n_estimators"] = trial.suggest_int("n_estimators", 30, 120, step=15)
                             tp["max_depth"] = trial.suggest_int("max_depth", 2, 5)
                             tp["learning_rate"] = trial.suggest_float("learning_rate", 0.02, 0.2, log=True)
-                        st = _cv_eval(aid, tp)
+                        st = _cv_eval(aid, tp, is_base=False)
                         sc = float(st[f"cv_{opt_metric}_mean"])
                         optuna_history.append({"number": trial.number, "params": tp, "score": round(sc, 4), "metric": opt_metric})
                         return sc
@@ -237,38 +300,39 @@ def train_forecasting_suite(
                     study.optimize(_fc_obj, n_trials=int(optuna_trials))
                     best_params = dict(study.best_params or {})
 
-                cv_stats = _cv_eval(aid, best_params)
+                cv_stats = _cv_eval(aid, best_params, is_base=False)
                 est = _build_model(aid, best_params)
                 est.fit(X_train, y_train)
-                # Strictly recursive multi-step holdout rollout matching configured horizon
-                # (zero peeking at future observed target values inside each horizon window!)
-                hold_pred_list: list[float] = []
-                raw_hold_start = eff_lags + split_idx
-                h_step = max(1, int(horizon))
-                for offset in range(0, len(y_hold), h_step):
-                    origin = raw_hold_start + offset
-                    buf_h = list(values[origin - eff_lags : origin])
-                    chunk_len = min(h_step, len(y_hold) - offset)
-                    for _ in range(chunk_len):
-                        win_h = np.asarray(buf_h[-eff_lags:], dtype=float)
-                        feat_h = np.asarray([list(win_h[::-1]) + [float(np.mean(win_h)), float(np.std(win_h))]], dtype=float)
-                        nxt_h = float(est.predict(feat_h)[0])
-                        hold_pred_list.append(nxt_h)
-                        buf_h.append(nxt_h)
-                hold_pred = np.asarray(hold_pred_list, dtype=float)
                 # Recursive multi-step future forecast using ONLY past + own predicted values
-                buf = list(values[-eff_lags:])
-                future_preds = []
-                for _ in range(max(1, int(horizon))):
-                    win = np.asarray(buf[-eff_lags:], dtype=float)
-                    feat = np.asarray([list(win[::-1]) + [float(np.mean(win)), float(np.std(win))]], dtype=float)
-                    nxt = float(est.predict(feat)[0])
-                    future_preds.append(round(nxt, 4))
-                    buf.append(nxt)
+                future_preds = [
+                    round(float(v), 4)
+                    for v in _recursive_rollout(values, len(values), max(1, int(horizon)), eff_lags, max(1, int(horizon)), est, False)
+                ]
 
-            hold_m = _metrics(y_hold, hold_pred, in_sample_naive_mae=in_sample_naive_mae)
-            # Keep final holdout metrics gated until champion approval (unless expose_holdout=True)
-            metrics = {**hold_m, **cv_stats} if expose_holdout else {**cv_stats}
+            # Candidate training metrics contain strictly CV results; final holdout is evaluated ONLY after champion finalization.
+            if expose_holdout:
+                hold_pred = _recursive_rollout(values, raw_hold_start, len(y_hold), eff_lags, int(horizon), est, is_base)
+                hold_m = _metrics(y_hold, hold_pred, in_sample_naive_mae=in_sample_naive_mae)
+                metrics = {**hold_m, **cv_stats}
+            else:
+                metrics = dict(cv_stats)
+
+            # Persist candidate artifact for explicit post-finalization holdout evaluation
+            cand_artifact_path = str(art_dir / f"fc_{aid}.pkl")
+            with open(cand_artifact_path, "wb") as _cf:
+                pickle.dump({
+                    "problem_type": "forecasting",
+                    "algorithm_id": aid,
+                    "model_name": SUPPORTED_FORECASTERS[aid],
+                    "is_baseline": is_base,
+                    "model": est,
+                    "n_lags": int(eff_lags),
+                    "horizon": int(horizon),
+                    "time_column": time_column,
+                    "target_column": target_column,
+                    "values_tail": [float(v) for v in values[-eff_lags:]],
+                }, _cf)
+
             run_id = ""
             pyfunc_uri = None
             if mlflow_tracking_uri:
@@ -281,6 +345,7 @@ def train_forecasting_suite(
                         mlflow.log_param("optuna_trials", len(optuna_history))
                         mlflow.log_dict(optuna_history, "diagnostics/optuna_trials.json")
                     mlflow.log_dict({"horizon": int(horizon), "forecast": future_preds}, "evaluation/forecast.json")
+                    mlflow.log_artifact(train_ref_path, artifact_path="reference")
                     # Log genuine MLflow PyFunc preserving lag history & recursive forecasting state
                     tail_hist = [float(v) for v in values[-eff_lags:]]
 
@@ -331,6 +396,8 @@ def train_forecasting_suite(
                 "isBaseline": is_base,
                 "runId": run_id,
                 "pyfuncUri": pyfunc_uri,
+                "artifactPath": cand_artifact_path,
+                "trainReferencePath": train_ref_path,
                 "metrics": metrics,
                 "cv_metrics": cv_stats,
                 "holdout_locked": not expose_holdout,
@@ -344,9 +411,6 @@ def train_forecasting_suite(
         results.sort(key=lambda r: (1 if r["isBaseline"] else 0, r["metrics"][f"cv_{opt_metric}_mean"]))
         for i, r in enumerate(results):
             r["rank"] = i + 1
-    finally:
-        if parent_ctx is not None:
-            parent_ctx.__exit__(None, None, None)
 
     return {
         "problem_type": "forecasting",
@@ -367,6 +431,9 @@ def train_forecasting_suite(
         "holdout_locked": not expose_holdout,
         "optimization_metric": opt_metric,
         "optuna_enabled": bool(optuna_enabled),
+        "artifact_dir": str(art_dir),
+        "eval_holdout_path": eval_holdout_path,
+        "train_reference_path": train_ref_path,
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
         "models": results,
     }

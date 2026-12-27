@@ -39,7 +39,8 @@ class ManagedServer:
     deployment_id: str
     model_uri: str
     port: int
-    process: subprocess.Popen
+    process: subprocess.Popen | None
+    pid: int | None = None
     started_at: float = field(default_factory=time.time)
     rate_limit_hits: deque[float] = field(default_factory=deque)
 
@@ -90,6 +91,15 @@ class MlflowServingManager:
         if not metadata.signature or not metadata.signature.inputs or not metadata.signature.outputs:
             raise ValueError("Missing MLflow input/output signature")
         columns = metadata.signature.inputs.input_names()
+        input_schema: list[dict[str, Any]] = []
+        for spec in getattr(metadata.signature.inputs, "inputs", []) or []:
+            if hasattr(spec, "to_dict"):
+                d = dict(spec.to_dict())
+                if "required" not in d:
+                    d["required"] = bool(getattr(spec, "required", True))
+                input_schema.append(d)
+            else:
+                input_schema.append({"name": str(getattr(spec, "name", "")), "type": str(getattr(spec, "type", "any")), "required": bool(getattr(spec, "required", True))})
         example = metadata.load_input_example(folder)
         if example is None or example.empty or not columns:
             raise ValueError("Missing MLflow tabular input example or named columns")
@@ -97,7 +107,51 @@ class MlflowServingManager:
         sample_payload = json.loads(example[columns].head(1).to_json(orient="records"))[0]
         if not sample_payload:
             raise ValueError("Empty MLflow example")
-        return {"columns": columns, "sample_payload": sample_payload, "folder": folder}
+        return {
+            "columns": columns,
+            "input_schema": input_schema,
+            "sample_payload": sample_payload,
+            "folder": folder,
+        }
+
+    def reattach_server(
+        self,
+        deployment_id: str,
+        model_uri: str,
+        port: int,
+        pid: int | None,
+    ) -> bool:
+        """
+        Reattaches an existing serving process ONLY when PID liveness, process command line
+        ownership (exact mlflow serve + model_uri), and /ping readiness are all verified.
+        """
+        if not port or not pid:
+            return False
+        try:
+            import psutil
+            if not psutil.pid_exists(int(pid)):
+                return False
+            proc = psutil.Process(int(pid))
+            if not proc.is_running():
+                return False
+            cmdline = " ".join(proc.cmdline() or [])
+            if "mlflow" not in cmdline or "serve" not in cmdline or model_uri not in cmdline:
+                return False
+            with httpx.Client(timeout=1.5) as client:
+                r = client.get(f"http://127.0.0.1:{int(port)}/ping")
+                if r.status_code != 200:
+                    return False
+        except Exception:
+            return False
+        with self._lock:
+            self._servers[deployment_id] = ManagedServer(
+                deployment_id=deployment_id,
+                model_uri=model_uri,
+                port=int(port),
+                process=None,
+                pid=int(pid),
+            )
+        return True
 
     def start_server(
         self,
@@ -105,9 +159,11 @@ class MlflowServingManager:
         model_uri: str,
         tracking_uri: str,
         ready_timeout_sec: float = 45.0,
+        stop_previous: bool = True,
     ) -> dict[str, Any]:
         validated = self.validate_model_uri(model_uri, tracking_uri)
         columns = validated["columns"]
+        input_schema = validated["input_schema"]
         sample_payload = validated["sample_payload"]
         logs = DATA_DIR / "serving_logs"
         logs.mkdir(exist_ok=True)
@@ -202,12 +258,15 @@ class MlflowServingManager:
                 model_uri=model_uri,
                 port=port,
                 process=proc,
+                pid=proc.pid,
             )
 
-        if old:
-            self._terminate(old.process)
+        if old and stop_previous:
+            self._terminate_server(old)
         return {
             "columns": columns,
+            "input_schema": input_schema,
+            "sample_payload": sample_payload,
             "port": port,
             "pid": proc.pid,
             "serving_uri": base_url,
@@ -215,18 +274,38 @@ class MlflowServingManager:
             "smoke_result": smoke_result,
         }
 
+    def _is_alive(self, srv: ManagedServer) -> tuple[bool, str]:
+        if srv.process is not None:
+            if srv.process.poll() is not None:
+                return False, f"Serving process exited (code {srv.process.returncode})."
+            return True, ""
+        if srv.pid is not None:
+            try:
+                import psutil
+                if not psutil.pid_exists(int(srv.pid)):
+                    return False, f"Reattached process {srv.pid} no longer exists."
+                proc = psutil.Process(int(srv.pid))
+                cmdline = " ".join(proc.cmdline() or [])
+                if "mlflow" not in cmdline or srv.model_uri not in cmdline:
+                    return False, f"PID {srv.pid} no longer matches model URI {srv.model_uri}."
+                return True, ""
+            except Exception as exc:
+                return False, str(exc)
+        return False, "No active serving process handle."
+
     def check_health(self, deployment_id: str) -> dict[str, Any]:
         with self._lock:
             srv = self._servers.get(deployment_id)
         if not srv:
             return {"running": False, "status": "Stopped", "reason": "No active serving process registered."}
-        if srv.process.poll() is not None:
-            return {"running": False, "status": "Unhealthy", "reason": f"Serving process exited (code {srv.process.returncode})."}
+        alive, reason = self._is_alive(srv)
+        if not alive:
+            return {"running": False, "status": "Unhealthy", "reason": reason}
         try:
             with httpx.Client(timeout=2.0) as client:
                 r = client.get(f"http://127.0.0.1:{srv.port}/ping")
                 ok = r.status_code == 200
-                return {"running": ok, "status": "Running" if ok else "Unhealthy", "port": srv.port, "pid": srv.process.pid}
+                return {"running": ok, "status": "Running" if ok else "Unhealthy", "port": srv.port, "pid": srv.process.pid if srv.process else srv.pid}
         except Exception as exc:
             return {"running": False, "status": "Unhealthy", "reason": str(exc)}
 
@@ -246,7 +325,7 @@ class MlflowServingManager:
 
         with self._lock:
             srv = self._servers.get(deployment_id)
-            if not srv or srv.process.poll() is not None:
+            if not srv or not self._is_alive(srv)[0]:
                 raise RuntimeError("MLflow serving process is not running for this deployment.")
             now = time.time()
             while srv.rate_limit_hits and now - srv.rate_limit_hits[0] > 60.0:
@@ -289,7 +368,7 @@ class MlflowServingManager:
 
         with self._lock:
             srv = self._servers.get(deployment_id)
-            if not srv or srv.process.poll() is not None:
+            if not srv or not self._is_alive(srv)[0]:
                 raise RuntimeError("MLflow serving process is not running for this deployment.")
             now = time.time()
             while srv.rate_limit_hits and now - srv.rate_limit_hits[0] > 60.0:
@@ -318,7 +397,7 @@ class MlflowServingManager:
             srv = self._servers.pop(deployment_id, None)
         if not srv:
             return False
-        self._terminate(srv.process)
+        self._terminate_server(srv)
         return True
 
     def stop_all(self) -> None:
@@ -326,7 +405,27 @@ class MlflowServingManager:
             items = list(self._servers.values())
             self._servers.clear()
         for srv in items:
+            self._terminate_server(srv)
+
+    def _terminate_server(self, srv: ManagedServer) -> None:
+        if srv.process is not None:
             self._terminate(srv.process)
+            return
+        if srv.pid is not None:
+            try:
+                import psutil
+                proc = psutil.Process(int(srv.pid))
+                cmdline = " ".join(proc.cmdline() or [])
+                if "mlflow" in cmdline and srv.model_uri in cmdline:
+                    for child in proc.children(recursive=True):
+                        try:
+                            child.terminate()
+                        except Exception:
+                            pass
+                    proc.terminate()
+                    proc.wait(timeout=5)
+            except Exception:
+                pass
 
     @staticmethod
     def _terminate(proc: subprocess.Popen) -> None:

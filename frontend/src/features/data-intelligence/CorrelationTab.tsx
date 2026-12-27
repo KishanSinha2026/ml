@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   BarChart,
   Bar,
@@ -13,10 +13,19 @@ import {
 } from 'recharts';
 import { AlertTriangle, ShieldAlert, Check } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
-
+import { api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import { computeCorrelationValue, computeVIF, inferSchemaFromRows } from '../../utils/stats';
 import { cn } from '../../utils/cn';
+
+interface LeakageFinding {
+  feature?: string;
+  column?: string;
+  type?: string;
+  severity?: string;
+  metric?: number;
+  message?: string;
+}
 
 function corrCellColor(val: number): string {
   const abs = Math.min(1, Math.abs(val));
@@ -32,6 +41,11 @@ function corrCellColor(val: number): string {
 export function CorrelationTab() {
   const {
     datasetRows,
+    selectedConnectionId,
+    selectedSchema,
+    selectedTable,
+    uploadedSnapshot,
+    backendConnected,
     shuffleRows,
     targetColumn,
     excludedColumns,
@@ -49,6 +63,49 @@ export function CorrelationTab() {
   const [highOnly, setHighOnly] = useState(false);
   const [featureSearch, setFeatureSearch] = useState('');
   const [selectedPair, setSelectedPair] = useState<{ a: string; b: string } | null>(null);
+  const [leakageFindings, setLeakageFindings] = useState<LeakageFinding[]>([]);
+  const [leakageChecked, setLeakageChecked] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    if (!backendConnected || !selectedConnectionId || !selectedTable || !targetColumn) {
+      setLeakageFindings([]);
+      setLeakageChecked(false);
+      return;
+    }
+    const snapId =
+      uploadedSnapshot &&
+      uploadedSnapshot.connection === selectedConnectionId &&
+      uploadedSnapshot.schema === selectedSchema &&
+      uploadedSnapshot.table === selectedTable
+        ? uploadedSnapshot.id
+        : undefined;
+    api
+      .invokeTool('detect_data_leakage', {
+        connection_id: selectedConnectionId,
+        schema_name: selectedSchema,
+        table_name: selectedTable,
+        snapshot_id: snapId,
+        target_column: targetColumn,
+        excluded_columns: excludedColumns,
+        corr_method: corrMethod,
+        corr_threshold: corrThreshold,
+      })
+      .then((res) => {
+        if (!active) return;
+        const raw = (res.result as { leakage_findings?: LeakageFinding[] } | undefined)?.leakage_findings;
+        setLeakageFindings(Array.isArray(raw) ? raw : []);
+        setLeakageChecked(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setLeakageFindings([]);
+        setLeakageChecked(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [backendConnected, selectedConnectionId, selectedSchema, selectedTable, uploadedSnapshot, targetColumn, excludedColumns, corrMethod, corrThreshold]);
 
 
   const schemaCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
@@ -420,73 +477,70 @@ export function CorrelationTab() {
           </div>
         </Card>
 
-        {/* Data Leakage Detection */}
+        {/* Data Leakage Detection (Backend-Computed Findings Only) */}
         <Card className="xl:col-span-6 p-3.5 space-y-2.5">
           <div className="flex items-center justify-between">
             <h4 className="text-[13px] font-semibold text-[#0F172A] flex items-center gap-1.5">
               <ShieldAlert className="w-4 h-4 text-[#DC2626]" />
               Potential Data Leakage Diagnostics
             </h4>
-            <Badge tone="red">2 findings to review</Badge>
+            <Badge tone={leakageFindings.length > 0 ? 'red' : 'slate'}>
+              {leakageFindings.length > 0
+                ? `${leakageFindings.length} finding(s) to review`
+                : leakageChecked
+                  ? '0 findings detected'
+                  : 'Not evaluated'}
+            </Badge>
           </div>
 
-          <div className="border border-red-200 bg-red-50/50 rounded-[8px] p-3 space-y-1.5 text-[12px]">
-            {(() => {
-              const idCol = schemaCols.find((c) => /(^id$|_id$|uuid)/i.test(c.name))?.name;
-              if (!idCol) {
+          <p className="text-[11px] text-[#64748B]">
+            Correlation alone is not proof of temporal leakage — always verify whether flagged features are available at prediction time.
+          </p>
+
+          {leakageFindings.length === 0 ? (
+            <div className="border border-slate-200 bg-slate-50 rounded-[8px] p-3 text-[12px] text-slate-600">
+              {leakageChecked
+                ? 'No statistical leakage findings were detected by the executed backend analysis.'
+                : 'Select a dataset and target column with the backend connected to run statistical leakage diagnostics.'}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {leakageFindings.map((finding, idx) => {
+                const col = finding.feature || finding.column || `finding_${idx}`;
+                const isExcluded = excludedColumns.includes(col);
+                const isHigh = String(finding.severity || '').toLowerCase() === 'high';
                 return (
-                  <p className="text-[11.5px] text-slate-600">
-                    No identifier-like column detected by naming pattern in this dataset. Run backend Validation for full statistical leakage checks.
-                  </p>
-                );
-              }
-              return (
-                <>
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-red-900">
-                      Identifier-based Leakage · <code className="font-mono">{idCol}</code>
-                    </span>
-                    {excludedColumns.includes(idCol) ? (
-                      <Badge tone="green"><Check className="w-3 h-3" /> Excluded</Badge>
-                    ) : (
-                      <Badge tone="red">Active Risk</Badge>
+                  <div
+                    key={`${col}-${idx}`}
+                    className={cn(
+                      'border rounded-[8px] p-3 space-y-1.5 text-[12px]',
+                      isHigh ? 'border-red-200 bg-red-50/50' : 'border-amber-200 bg-amber-50/50'
                     )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={cn('font-semibold', isHigh ? 'text-red-900' : 'text-amber-900')}>
+                        {finding.type || 'Leakage Review'} · <code className="font-mono">{col}</code>
+                      </span>
+                      {isExcluded ? (
+                        <Badge tone="green"><Check className="w-3 h-3" /> Excluded</Badge>
+                      ) : (
+                        <Badge tone={isHigh ? 'red' : 'amber'}>{finding.severity || 'Review'}</Badge>
+                      )}
+                    </div>
+                    <p className="text-[11.5px] text-slate-700">{finding.message}</p>
+                    <div className="flex items-center gap-2 pt-1">
+                      <Button variant={isHigh ? 'danger' : 'secondary'} size="xs" disabled={isExcluded} onClick={() => setColumnRole(col, 'Excluded')}>
+                        Exclude {col}
+                      </Button>
+                      <Button variant="secondary" size="xs" onClick={() => toggleJustifyLeakage(col)}>
+                        {justifiedLeakageCols.includes(col) ? 'Justified ✓' : 'Keep with Justification'}
+                      </Button>
+                    </div>
                   </div>
-                  <p className="text-[11.5px] text-slate-700">
-                    An identifier column shows an unusually strong association with <code>{targetColumn || 'target'}</code>. Investigate whether it encodes target value or collection order.
-                  </p>
-                  <div className="flex items-center gap-2 pt-1">
-                    <Button variant="danger" size="xs" onClick={() => setColumnRole(idCol, 'Excluded')}>
-                      Exclude Feature
-                    </Button>
-                    <Button variant="secondary" size="xs" onClick={() => toggleJustifyLeakage(idCol)}>
-                      {justifiedLeakageCols.includes(idCol) ? 'Justified ✓' : 'Keep with Justification'}
-                    </Button>
-                  </div>
-                </>
-              );
-            })()}
-          </div>
-
-          <div className="border border-amber-200 bg-amber-50/50 rounded-[8px] p-3 space-y-1.5 text-[12px]">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-amber-900">
-                Post-outcome Timing Check · <code className="font-mono">churned</code>
-              </span>
-              <Badge tone="amber">Review Timing</Badge>
+                );
+              })}
             </div>
-            <p className="text-[11.5px] text-slate-700">
-              Strongest legitimate predictor (r ≈ 0.42). Confirm whether <code>churned</code> is known at prediction time; exclude if modeling prospective onboarding tenure.
-            </p>
-            <div className="flex items-center gap-2 pt-1">
-              <Button variant="secondary" size="xs" onClick={() => setColumnRole('churned', 'Excluded')}>
-                Exclude churned
-              </Button>
-              <Button variant="secondary" size="xs" onClick={() => toggleJustifyLeakage('churned')}>
-                {justifiedLeakageCols.includes('churned') ? 'Justified ✓' : 'Keep with Justification'}
-              </Button>
-            </div>
-          </div>
+          )}
         </Card>
       </div>
 

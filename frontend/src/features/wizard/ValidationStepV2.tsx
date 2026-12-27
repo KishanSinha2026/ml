@@ -37,6 +37,7 @@ export function ValidationStepV2() {
     selectedConnectionId,
     selectedSchema,
     selectedTable,
+    uploadedSnapshot,
     selectedDatasetColumns,
     targetColumn,
     mlCategory,
@@ -62,10 +63,18 @@ export function ValidationStepV2() {
     clearStepLogs('Validation');
     addStepLogs([{ stage: 'Validation', level: 'INFO', message: `Connecting to backend validator for '${selectedTable}'...` }]);
     try {
+      const activeSnapId =
+        uploadedSnapshot &&
+        uploadedSnapshot.connection === selectedConnectionId &&
+        uploadedSnapshot.schema === selectedSchema &&
+        uploadedSnapshot.table === selectedTable
+          ? uploadedSnapshot.id
+          : undefined;
       const res = await api.runValidation({
         connection_id: selectedConnectionId,
         schema_name: selectedSchema,
         table_name: selectedTable,
+        snapshot_id: activeSnapId,
         selected_columns: selectedDatasetColumns,
         target_column: targetColumn || undefined,
         excluded_columns: excludedColumns,

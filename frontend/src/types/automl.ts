@@ -234,6 +234,8 @@ export type SplitStrategy =
   | 'kfold'
   | 'stratified_kfold'
   | 'group_kfold'
+  | 'repeated_kfold'
+  | 'timeseries_split'
   | 'timeseries_cv';
 
 export type ComputeProfileId = 'small' | 'medium' | 'large' | 'custom';
@@ -348,16 +350,29 @@ export interface TrainingRunSnapshot {
   label: string;
   createdAt: string;
   experimentId: string;
+  parentRunId?: string;
+  connectionId?: string;
+  schemaName?: string;
+  tableName?: string;
+  snapshotId?: string;
+  problemType?: string;
+  targetColumn?: string;
+  timeColumn?: string;
+  userColumn?: string;
+  itemColumn?: string;
+  optimizationMetric?: string;
+  holdoutStatus?: string;
   datasetVersion: string;
   featureCount: number;
   excludedFeatures: string[];
   validationStrategy: SplitStrategy;
   durationMs: number;
   bestModel: string;
-  bestR2: number;
-  bestRmse: number;
-  bestMae: number;
-  baselineR2: number;
+  bestMetricName?: string;
+  bestR2: number | null;
+  bestRmse: number | null;
+  bestMae: number | null;
+  baselineR2: number | null;
   generalizationGap: number;
   cvStd: number;
   hyperparameterNotes: string;
@@ -380,32 +395,61 @@ export interface RegisteredModelRecord {
   id: string;
   name: string;
   version: string;
+  problemType?: string;
+  metrics?: Record<string, number | null>;
   experimentId: string;
+  trainingJobId?: string;
   runId: string;
   datasetVersion: string;
   algorithm: string;
-  alias: 'Candidate' | 'Champion' | 'Production';
+  alias: '' | 'Candidate' | 'Champion' | 'Production' | string;
+  aliases?: string[];
+  mlflowSyncStatus?: string;
+  mlflowSyncError?: string;
   approvalStatus: 'Pending Approval' | 'Approved' | 'Rejected' | 'Draft';
   owner: string;
-  r2: number;
-  rmse: number;
-  mae: number;
+  r2: number | null;
+  rmse: number | null;
+  mae: number | null;
   createdAt: string;
   tags: string[];
   limitations: string;
 }
 
+export interface DeploymentInputSchemaField {
+  name?: string;
+  type?: string;
+  required?: boolean;
+  [key: string]: unknown;
+}
+
 export interface DeploymentRecord {
   id: string;
   name: string;
+  registeredModelId?: string;
+  previousRegisteredModelId?: string;
+  deploymentHistory?: Array<{
+    registered_model_id: string;
+    model_name: string;
+    model_version: string;
+    activated_at: string;
+    action?: string;
+  }>;
   modelName: string;
   modelVersion: string;
   environment: 'Production' | 'Staging' | 'Shadow';
   type: 'REST API' | 'Batch Inference' | 'Scheduled Job';
-  status: 'Running' | 'Stopped' | 'Pending Approval' | 'Degraded';
+  status: 'Running' | 'Stopped' | 'Pending Approval' | 'Degraded' | 'Failed' | 'Unhealthy' | string;
+  lastError?: string;
+  servingMode?: string;
+  requestsCount?: number;
+  predictionsCount?: number;
+  inputSchema?: string[];
+  inputSchemaMeta?: DeploymentInputSchemaField[];
+  inputExample?: Record<string, unknown> | null;
   computeProfile: ComputeProfileId;
   endpointUrl: string;
-  requestsPerMin: number;
+  requestsPerMin?: number;
   errorRate: number;
   p95LatencyMs: number;
   replicas: number;

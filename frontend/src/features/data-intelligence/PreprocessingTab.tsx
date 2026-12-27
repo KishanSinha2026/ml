@@ -36,7 +36,14 @@ export function PreprocessingTab() {
     let outliersBefore = 0;
     let outliersAfter = 0;
     let encodedExpansion = 0;
-    let rowsAffected = removeDuplicates ? 3 : 0;
+    const seen = new Set<string>();
+    let realDuplicates = 0;
+    for (const r of datasetRows) {
+      const k = JSON.stringify(r);
+      if (seen.has(k)) realDuplicates++;
+      else seen.add(k);
+    }
+    let rowsAffected = removeDuplicates ? realDuplicates : 0;
 
     for (const meta of schemaCols) {
       if (meta.name === targetColumn) continue;
@@ -75,7 +82,7 @@ export function PreprocessingTab() {
 
     return {
       originalDims: `${datasetRows.length} × ${schemaCols.length}`,
-      preparedDims: `${removeDuplicates ? Math.max(0, datasetRows.length - 3) : datasetRows.length} × ${activeRawCols + encodedExpansion}`,
+      preparedDims: `${removeDuplicates ? Math.max(0, datasetRows.length - realDuplicates) : datasetRows.length} × ${activeRawCols + encodedExpansion}`,
       missingBefore,
       missingAfter,
       outliersBefore,

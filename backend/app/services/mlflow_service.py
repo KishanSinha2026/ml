@@ -72,6 +72,27 @@ def get_mlflow_status() -> dict[str, Any]:
         }
 
 
+def get_live_model_aliases(model_name: str, tracking_uri: str | None = None) -> dict[str, str]:
+    uri = tracking_uri or settings.mlflow_tracking_uri
+    mlflow.set_tracking_uri(uri)
+    client = MlflowClient(tracking_uri=uri)
+    live_model = client.get_registered_model(model_name)
+    raw = getattr(live_model, "aliases", {}) or {}
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def get_aliases_for_version(live_aliases: dict[str, str], version: str) -> list[str]:
+    ver = str(version).lstrip("v")
+    return sorted([alias for alias, v in live_aliases.items() if str(v) == ver])
+
+
+def pick_primary_alias(aliases: list[str]) -> str:
+    for preferred in ("Production", "Champion", "Candidate"):
+        if preferred in aliases:
+            return preferred
+    return aliases[0] if aliases else ""
+
+
 def register_mlflow_model(run_id: str, model_name: str, alias: str, *, model_uri: str,
                           snapshot_id: str, checksum: str, tracking_uri: str) -> dict[str, Any]:
     mlflow.set_tracking_uri(tracking_uri)
@@ -83,15 +104,42 @@ def register_mlflow_model(run_id: str, model_name: str, alias: str, *, model_uri
     lineage = {"dataset.snapshot_id": snapshot_id, "dataset.snapshot_sha256": checksum}
     if any(not value or tags.get(key) != value for key, value in lineage.items()):
         raise ValueError("MLflow run has missing or mismatched snapshot lineage.")
-    mv = mlflow.register_model(model_uri=model_uri, name=model_name, tags=lineage)
-    if mv.status != "READY":
-        raise RuntimeError(f"MLflow version {mv.version} is {mv.status}")
+
+    # Reuse existing version if same (model_name, run_id) already registered (prevents duplicate versions on retries/double-clicks)
+    existing_version = None
+    try:
+        token = None
+        while True:
+            page = client.search_model_versions(filter_string=f"name='{model_name}'", max_results=200, page_token=token)
+            for mv in page:
+                if mv.run_id == run_id and mv.status == "READY":
+                    existing_version = mv
+                    break
+            if existing_version is not None:
+                break
+            token = getattr(page, "token", None)
+            if not token:
+                break
+    except Exception:
+        existing_version = None
+
+    if existing_version is not None:
+        mv = existing_version
+    else:
+        mv = mlflow.register_model(model_uri=model_uri, name=model_name, tags=lineage)
+        if mv.status != "READY":
+            raise RuntimeError(f"MLflow version {mv.version} is {mv.status}")
+
     client.set_registered_model_alias(name=model_name, alias=alias, version=mv.version)
+    live_aliases = get_live_model_aliases(model_name, tracking_uri)
+    ver_aliases = get_aliases_for_version(live_aliases, str(mv.version))
     return {
         "name": model_name,
         "version": str(mv.version),
         "run_id": run_id,
-        "alias": alias,
+        "alias": pick_primary_alias(ver_aliases),
+        "aliases": ver_aliases,
+        "live_aliases": live_aliases,
         "status": mv.status,
     }
 
@@ -100,24 +148,34 @@ def list_registered_models() -> list[dict[str, Any]]:
     ok, _ = _tracking_uri_reachable(settings.mlflow_tracking_uri)
     if not ok:
         return []
-    try:
-        mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
-        client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
-        models = client.search_registered_models()
-        out = []
-        for rm in models:
-            aliases = getattr(rm, "aliases", {}) or {}
-            for mv in rm.latest_versions or []:
-                alias = next((k for k, v in aliases.items() if str(v) == str(mv.version)), "Candidate")
-                out.append(
-                    {
-                        "name": rm.name,
-                        "version": f"v{mv.version}",
-                        "run_id": mv.run_id,
-                        "alias": alias,
-                        "status": mv.status,
-                    }
-                )
-        return out
-    except Exception:
-        return []
+    mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+    client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
+    out: list[dict[str, Any]] = []
+    rm_token = None
+    while True:
+        models_page = client.search_registered_models(max_results=200, page_token=rm_token)
+        for rm in models_page:
+            live_aliases = {str(k): str(v) for k, v in (getattr(rm, "aliases", {}) or {}).items()}
+            mv_token = None
+            while True:
+                escaped = rm.name.replace("'", "\\'")
+                mv_page = client.search_model_versions(filter_string=f"name='{escaped}'", max_results=200, page_token=mv_token)
+                for mv in mv_page:
+                    ver_aliases = get_aliases_for_version(live_aliases, str(mv.version))
+                    out.append(
+                        {
+                            "name": rm.name,
+                            "version": f"v{mv.version}",
+                            "run_id": mv.run_id,
+                            "alias": pick_primary_alias(ver_aliases),
+                            "aliases": ver_aliases,
+                            "status": mv.status,
+                        }
+                    )
+                mv_token = getattr(mv_page, "token", None)
+                if not mv_token:
+                    break
+        rm_token = getattr(models_page, "token", None)
+        if not rm_token:
+            break
+    return out

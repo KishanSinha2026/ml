@@ -16,10 +16,12 @@ Guarantees:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import mlflow
 import numpy as np
@@ -323,16 +325,26 @@ def train_classification_suite(
     train_ref_path = ""
     if artifact_dir is not None:
         import pickle
+        from .trainer import compute_observation_keys
         art_dir = Path(artifact_dir)
         eval_dir = art_dir / "eval"
         ref_dir = art_dir / "reference"
         eval_dir.mkdir(parents=True, exist_ok=True)
         ref_dir.mkdir(parents=True, exist_ok=True)
+        obs_keys_all = compute_observation_keys(work)
+        if strategy == "timeseries_split":
+            holdout_obs_keys = obs_keys_all[val_end:]
+        elif strategy == "group_kfold":
+            holdout_obs_keys = [obs_keys_all[int(i)] for i in hold_i]
+        else:
+            # Align with exact holdout rows from train_test_split index
+            holdout_obs_keys = [obs_keys_all[int(i)] for i in X_holdout.index]
         ehp = eval_dir / "holdout.pkl"
         with open(ehp, "wb") as f:
             pickle.dump({
                 "holdout_df": X_holdout.reset_index(drop=True),
                 "holdout_y": np.asarray(y_holdout),
+                "observation_keys": holdout_obs_keys,
                 "problem_type": "classification",
                 "target_column": target_column,
             }, f)
@@ -407,6 +419,9 @@ def train_classification_suite(
             study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
 
             def _clf_obj(trial):
+                if cancelled is not None and cancelled.is_set():
+                    from .trainer import TrainingCancelledError
+                    raise TrainingCancelledError("Classification cancelled during Optuna tuning")
                 tp: dict[str, Any] = {}
                 if aid == "logistic_regression":
                     tp["C"] = trial.suggest_float("C", 0.05, 10.0, log=True)
@@ -607,8 +622,17 @@ def train_clustering_suite(
     feature_engineering: dict[str, Any] | None = None,
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_clustering",
+    artifact_dir: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[str, int, str], None] | None = None,
 ) -> dict[str, Any]:
     require_sklearn()
+
+    def _check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            from .trainer import TrainingCancelledError
+            raise TrainingCancelledError("Clustering training cancelled by user.")
+
     t0 = time.perf_counter()
     try:
         from sklearn.cluster import AgglomerativeClustering, DBSCAN, KMeans, MiniBatchKMeans
@@ -631,6 +655,12 @@ def train_clustering_suite(
         X = preprocessor.fit_transform(df[feature_cols])
     if len(X) < max(6, n_clusters + 2):
         raise ValueError("Dataset too small for clustering.")
+
+    art_dir = Path(artifact_dir) if artifact_dir is not None else Path("data/artifacts") / f"cl_{int(time.time() * 1000)}"
+    ref_dir = art_dir / "reference"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    train_ref_path = str(ref_dir / "train_ref.csv.gz")
+    df[feature_cols].to_csv(train_ref_path, index=False, compression="gzip")
 
     requested = algorithms or ["kmeans", "minibatch_kmeans", "gmm", "agglomerative", "dbscan"]
     unsupported = [a for a in requested if a not in SUPPORTED_CLUSTERERS]
@@ -676,11 +706,15 @@ def train_clustering_suite(
 
     max_k = max(2, min(10, len(X) // 3))
     parent_run_id = ""
-    parent_ctx = mlflow.start_run(experiment_id=exp_id, run_name=f"cluster_{len(feature_cols)}f", log_system_metrics=False) if mlflow_tracking_uri else None
+    run_context = (
+        mlflow.start_run(experiment_id=exp_id, run_name=f"cluster_{len(feature_cols)}f", log_system_metrics=False)
+        if mlflow_tracking_uri
+        else nullcontext()
+    )
     results = []
-    try:
-        if parent_ctx is not None:
-            parent_run_id = parent_ctx.__enter__().info.run_id
+    with run_context as active_parent:
+        if active_parent is not None:
+            parent_run_id = active_parent.info.run_id
             mlflow.log_params({
                 "n_clusters": int(n_clusters), "rows": int(len(X)),
                 "feature_count": len(feature_cols), "optimization_metric": "silhouette",
@@ -688,7 +722,10 @@ def train_clustering_suite(
             })
 
         sample_in = df[feature_cols].head(3).reset_index(drop=True)
-        for aid in requested:
+        for idx_a, aid in enumerate(requested):
+            _check_cancel()
+            if progress_cb:
+                progress_cb("Clustering", 10 + int((idx_a / max(1, len(requested))) * 80), f"Fitting {SUPPORTED_CLUSTERERS[aid]}")
             mt0 = time.perf_counter()
             best_params: dict[str, Any] = {}
             optuna_history: list[dict[str, Any]] = []
@@ -698,6 +735,7 @@ def train_clustering_suite(
                 study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
 
                 def _cl_obj(trial):
+                    _check_cancel()
                     tp: dict[str, Any] = {}
                     if aid in ("kmeans", "minibatch_kmeans"):
                         tp["n_clusters"] = trial.suggest_int("n_clusters", 2, max_k)
@@ -768,6 +806,7 @@ def train_clustering_suite(
                     if optuna_history:
                         mlflow.log_dict(optuna_history, "diagnostics/optuna_trials.json")
                     mlflow.log_dict(dist, "evaluation/cluster_distribution.json")
+                    mlflow.log_artifact(train_ref_path, artifact_path="reference")
                     if supports_predict:
                         pyfunc_uri = log_mlflow_pyfunc_model({
                             "model": fitted_model,
@@ -784,6 +823,7 @@ def train_clustering_suite(
                 "runId": run_id,
                 "pyfuncUri": pyfunc_uri,
                 "pyfuncStatus": pyfunc_status,
+                "trainReferencePath": train_ref_path,
                 "clusters_found": len(non_noise),
                 "noise_pct": noise_pct,
                 "silhouette": sil,
@@ -796,9 +836,6 @@ def train_clustering_suite(
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
             })
         results.sort(key=lambda r: (r["silhouette"] if r["silhouette"] is not None else -999), reverse=True)
-    finally:
-        if parent_ctx is not None:
-            parent_ctx.__exit__(None, None, None)
 
     return {
         "problem_type": "clustering",
@@ -811,6 +848,8 @@ def train_clustering_suite(
         "rows": int(len(X)),
         "optimization_metric": "silhouette",
         "optuna_enabled": bool(optuna_enabled),
+        "artifact_dir": str(art_dir),
+        "train_reference_path": train_ref_path,
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
         "models": results,
     }
@@ -827,10 +866,21 @@ def train_anomaly_suite(
     optuna_trials: int = 6,
     label_column: str | None = None,
     optimization_metric: str | None = None,
+    prep_configs: dict[str, Any] | None = None,
+    feature_engineering: dict[str, Any] | None = None,
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_anomaly",
+    artifact_dir: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[str, int, str], None] | None = None,
 ) -> dict[str, Any]:
     require_sklearn()
+
+    def _check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            from .trainer import TrainingCancelledError
+            raise TrainingCancelledError("Anomaly detection training cancelled by user.")
+
     t0 = time.perf_counter()
     excluded = set(excluded_columns or [])
     if label_column:
@@ -840,8 +890,13 @@ def train_anomaly_suite(
         raise ValueError("No feature columns available for anomaly detection.")
     num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
     cat_cols = [c for c in feature_cols if c not in num_cols]
-    preprocessor = build_column_transformer(num_cols, cat_cols)
-    X = preprocessor.fit_transform(df[feature_cols])
+
+    def _make_preprocessor():
+        if prep_configs or feature_engineering:
+            from .feature_engineering import FittedFeatures
+            fe_settings = {**(feature_engineering or {}), "problem_type": "anomaly_detection", "seed": random_seed}
+            return FittedFeatures(num_cols, cat_cols, prep_configs or {}, fe_settings), True
+        return build_column_transformer(num_cols, cat_cols), False
 
     y_true: np.ndarray | None = None
     if label_column:
@@ -865,7 +920,7 @@ def train_anomaly_suite(
 
     if y_true is not None:
         eff_metric = optimization_metric if optimization_metric in ("f1", "pr_auc") else "f1"
-        objective_note = f"Supervised ground-truth evaluation using '{label_column}' ({eff_metric})."
+        objective_note = f"Supervised ground-truth evaluation using '{label_column}' ({eff_metric}) with separate fit/tune/eval partitions."
     else:
         if optimization_metric in ("f1", "pr_auc"):
             raise ValueError("Metric 'f1' or 'pr_auc' requires a ground-truth binary label_column.")
@@ -880,28 +935,72 @@ def train_anomaly_suite(
     if unsupported:
         raise ValueError(f"Unsupported anomaly algorithm(s): {unsupported}.")
 
-    # When ground-truth labels are supplied, hold out a stratified evaluation split so
-    # fitting & Optuna tuning NEVER evaluate labeled F1/PR-AUC on the same rows!
-    eval_split_active = False
-    if y_true is not None and len(df) >= 20 and min(int(np.sum(y_true == 0)), int(np.sum(y_true == 1))) >= 2:
-        eval_split_active = True
-        idx_tr_a, idx_ev_a = train_test_split(
-            np.arange(len(df)), test_size=0.25, stratify=y_true, random_state=random_seed
-        )
-        preprocessor.fit(df[feature_cols].iloc[idx_tr_a])
-        X_fit = preprocessor.transform(df[feature_cols].iloc[idx_tr_a])
-        X_ev = preprocessor.transform(df[feature_cols].iloc[idx_ev_a])
-        y_fit_a = y_true[idx_tr_a]
-        y_ev_a = y_true[idx_ev_a]
-    else:
-        X_fit = X
-        X_ev = X
-        y_fit_a = y_true
-        y_ev_a = y_true
+    # Separate fit / tune / eval partitions for labeled inductive anomaly training so
+    # preprocessing, Optuna tuning, and final candidate evaluation NEVER share rows.
+    preprocessor, is_fitted_fe = _make_preprocessor()
+    full_prep, full_is_fe = _make_preprocessor()
+    X = full_prep.fit_transform(df[feature_cols], None) if full_is_fe else full_prep.fit_transform(df[feature_cols])
 
-    def _fit_anom(aid: str, p: dict[str, Any], use_holdout: bool = False):
+    eval_split_active = False
+    tune_split_active = False
+    idx_fit = np.arange(len(df))
+    idx_tune = np.arange(len(df))
+    idx_ev = np.arange(len(df))
+    if y_true is not None:
+        min_cls = min(int(np.sum(y_true == 0)), int(np.sum(y_true == 1)))
+        if len(df) >= 30 and min_cls >= 3:
+            idx_dev, idx_ev = train_test_split(
+                np.arange(len(df)), test_size=0.2, stratify=y_true, random_state=random_seed
+            )
+            min_dev_cls = min(int(np.sum(y_true[idx_dev] == 0)), int(np.sum(y_true[idx_dev] == 1)))
+            if min_dev_cls >= 2 and len(idx_dev) >= 16:
+                idx_fit, idx_tune = train_test_split(
+                    idx_dev, test_size=0.25, stratify=y_true[idx_dev], random_state=random_seed + 17
+                )
+                eval_split_active = True
+                tune_split_active = True
+        if eval_split_active and tune_split_active:
+            if is_fitted_fe:
+                preprocessor.fit(df[feature_cols].iloc[idx_fit], None)
+            else:
+                preprocessor.fit(df[feature_cols].iloc[idx_fit])
+            X_fit = preprocessor.transform(df[feature_cols].iloc[idx_fit])
+            X_tune = preprocessor.transform(df[feature_cols].iloc[idx_tune])
+            X_ev = preprocessor.transform(df[feature_cols].iloc[idx_ev])
+            y_tune_a = y_true[idx_tune]
+            y_ev_a = y_true[idx_ev]
+        else:
+            X_fit = X_tune = X_ev = X
+            y_tune_a = y_ev_a = y_true
+            objective_note = (
+                f"Labeled dataset too small for independent 3-way fit/tune/eval split (rows={len(df)}, min_class={min_cls}); "
+                "metrics are explicitly marked non-independent."
+            )
+    else:
+        X_fit = X_tune = X_ev = X
+        y_tune_a = y_ev_a = None
+
+    art_dir = Path(artifact_dir) if artifact_dir is not None else Path("data/artifacts") / f"an_{int(time.time() * 1000)}"
+    ref_dir = art_dir / "reference"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    train_ref_path = str(ref_dir / "train_ref.csv.gz")
+    df[feature_cols].iloc[idx_fit].to_csv(train_ref_path, index=False, compression="gzip")
+
+    def _fit_anom(aid: str, p: dict[str, Any], eval_target: str = "fit"):
         cont = float(p.get("contamination", contamination))
-        X_src = X_fit if (eval_split_active and aid != "lof") else X
+        if aid == "lof":
+            n_nb = max(2, min(int(p.get("n_neighbors", 20)), len(X) - 1))
+            model = LocalOutlierFactor(n_neighbors=n_nb, contamination=cont)
+            preds = model.fit_predict(X)
+            scores = -model.negative_outlier_factor_
+            return False, model, preds, np.asarray(scores, dtype=float)
+        X_src = X_fit if eval_split_active else X
+        if eval_target == "tune" and tune_split_active:
+            X_out = X_tune
+        elif eval_target == "eval" and eval_split_active:
+            X_out = X_ev
+        else:
+            X_out = X_src
         if aid == "isolation_forest":
             model = IsolationForest(
                 contamination=cont,
@@ -909,21 +1008,13 @@ def train_anomaly_suite(
                 random_state=random_seed,
             )
             model.fit(X_src)
-            X_out = X_ev if (use_holdout and eval_split_active) else X_src
             preds = model.predict(X_out)
             scores = -model.decision_function(X_out)
             return True, model, preds, np.asarray(scores, dtype=float)
-        if aid == "lof":
-            n_nb = max(2, min(int(p.get("n_neighbors", 20)), len(X) - 1))
-            model = LocalOutlierFactor(n_neighbors=n_nb, contamination=cont)
-            preds = model.fit_predict(X)
-            scores = -model.negative_outlier_factor_
-            return False, model, preds, np.asarray(scores, dtype=float)
         nu_val = max(0.01, min(0.5, float(p.get("nu", cont))))
         gamma_val = p.get("gamma", "scale")
         model = OneClassSVM(nu=nu_val, gamma=gamma_val)
         model.fit(X_src)
-        X_out = X_ev if (use_holdout and eval_split_active) else X_src
         preds = model.predict(X_out)
         scores = -model.decision_function(X_out)
         return True, model, preds, np.asarray(scores, dtype=float)
@@ -946,7 +1037,7 @@ def train_anomaly_suite(
         margin = float((np.percentile(scores, 95) - np.median(scores)) / std_s) if std_s > 1e-12 else 0.0
         return margin, {"unsupervised_score_margin": round(margin, 4)}
 
-    def _log_anomaly_pyfunc(fitted_model, sample_in: pd.DataFrame, aid: str) -> str:
+    def _log_anomaly_pyfunc(fitted_model, sample_in: pd.DataFrame, aid: str, prep_obj) -> str:
         from mlflow.models.signature import infer_signature
 
         class _AnomalyPyfunc(mlflow.pyfunc.PythonModel):
@@ -968,7 +1059,7 @@ def train_anomaly_suite(
                     "anomaly_score": np.asarray(sc, dtype=float),
                 })
 
-        wrapper = _AnomalyPyfunc(preprocessor, fitted_model, feature_cols, aid)
+        wrapper = _AnomalyPyfunc(prep_obj, fitted_model, feature_cols, aid)
         sample_out = wrapper.predict(None, sample_in)
         sig = infer_signature(sample_in, sample_out)
         info = mlflow.pyfunc.log_model(
@@ -989,21 +1080,29 @@ def train_anomaly_suite(
         mlflow.set_experiment(experiment_id=exp_id)
 
     parent_run_id = ""
-    parent_ctx = mlflow.start_run(experiment_id=exp_id, run_name=f"anomaly_{len(feature_cols)}f", log_system_metrics=False) if mlflow_tracking_uri else None
+    run_context = (
+        mlflow.start_run(experiment_id=exp_id, run_name=f"anomaly_{len(feature_cols)}f", log_system_metrics=False)
+        if mlflow_tracking_uri
+        else nullcontext()
+    )
     results = []
-    try:
-        if parent_ctx is not None:
-            parent_run_id = parent_ctx.__enter__().info.run_id
+    with run_context as active_parent:
+        if active_parent is not None:
+            parent_run_id = active_parent.info.run_id
             mlflow.log_params({
                 "contamination": float(contamination),
                 "labeled_evaluation": y_true is not None,
                 "label_column": label_column or "",
+                "independent_split": bool(eval_split_active and tune_split_active),
                 "optimization_metric": eff_metric,
                 "optuna_enabled": bool(optuna_enabled),
             })
 
         sample_in = df[feature_cols].head(3).reset_index(drop=True)
-        for aid in requested:
+        for idx_a, aid in enumerate(requested):
+            _check_cancel()
+            if progress_cb:
+                progress_cb("Anomaly Detection", 10 + int((idx_a / max(1, len(requested))) * 80), f"Fitting {SUPPORTED_ANOMALY_MODELS[aid]}")
             mt0 = time.perf_counter()
             best_params: dict[str, Any] = {}
             optuna_history: list[dict[str, Any]] = []
@@ -1013,6 +1112,7 @@ def train_anomaly_suite(
                 study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
 
                 def _an_obj(trial):
+                    _check_cancel()
                     tp: dict[str, Any] = {}
                     if aid == "isolation_forest":
                         tp["contamination"] = trial.suggest_float("contamination", 0.01, 0.25)
@@ -1023,8 +1123,10 @@ def train_anomaly_suite(
                     else:
                         tp["nu"] = trial.suggest_float("nu", 0.01, 0.35)
                         tp["gamma"] = trial.suggest_categorical("gamma", ["scale", "auto"])
-                    _, _, p_arr, s_arr = _fit_anom(aid, tp, use_holdout=False)
-                    y_ref_tune = None if y_true is None else (y_fit_a if (eval_split_active and aid != "lof") else y_true)
+                    # Score inductive models strictly on X_tune / y_tune (never on X_fit!)
+                    use_tune = bool(tune_split_active and aid != "lof")
+                    _, _, p_arr, s_arr = _fit_anom(aid, tp, eval_target="tune" if use_tune else "fit")
+                    y_ref_tune = None if y_true is None else (y_tune_a if use_tune else y_true)
                     if y_ref_tune is not None and len(p_arr) != len(y_ref_tune):
                         raise ValueError(f"Anomaly Optuna length mismatch for '{aid}': preds={len(p_arr)} vs labels={len(y_ref_tune)}.")
                     sc, _ = _score_anom(p_arr, s_arr, y_ref_tune)
@@ -1035,24 +1137,39 @@ def train_anomaly_suite(
                 best_params = dict(study.best_params or {})
 
             use_ho = bool(eval_split_active and aid != "lof")
-            supports_predict, fitted_model, preds, scores = _fit_anom(aid, best_params, use_holdout=use_ho)
+            supports_predict, fitted_model, preds, scores = _fit_anom(aid, best_params, eval_target="eval" if use_ho else "fit")
             eval_y_ref = (y_ev_a if use_ho else y_true) if y_true is not None else None
             if eval_y_ref is not None and len(preds) != len(eval_y_ref):
                 raise ValueError(f"Anomaly evaluation length mismatch for '{aid}': preds={len(preds)} vs labels={len(eval_y_ref)}.")
             obj_score, eval_metrics = _score_anom(preds, scores, eval_y_ref)
-            eval_scope = (
-                "independent_holdout"
-                if use_ho
-                else ("in_sample_transductive" if aid == "lof" else "unsupervised_in_sample")
-            )
+            if y_true is not None and not eval_split_active:
+                eval_scope = "insufficient_for_independent_eval"
+            elif use_ho:
+                eval_scope = "independent_holdout"
+            elif aid == "lof":
+                eval_scope = "in_sample_transductive"
+            else:
+                eval_scope = "unsupervised_in_sample"
             ranking_comparable = (not eval_split_active) or (aid != "lof")
+            if y_true is not None and not eval_split_active:
+                ranking_comparable = False
             n_anom = int(np.sum(preds == -1))
+
+            # Genuine fitting score distribution metadata for monitoring reference
+            fit_scores = scores if not use_ho else -fitted_model.decision_function(X_fit)
+            score_ref_stats = {
+                "score_mean": round(float(np.mean(fit_scores)), 4),
+                "score_std": round(float(np.std(fit_scores)), 4),
+                "score_p95": round(float(np.percentile(fit_scores, 95)), 4),
+                "evaluation_scope": eval_scope,
+            }
 
             run_id = ""
             pyfunc_uri = None
             pyfunc_status = "not_logged" if not mlflow_tracking_uri else (
                 "not_applicable_transductive" if not supports_predict else "logged"
             )
+            active_prep = preprocessor if eval_split_active else full_prep
             if mlflow_tracking_uri:
                 with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as ch_run:
                     run_id = ch_run.info.run_id
@@ -1067,13 +1184,16 @@ def train_anomaly_suite(
                     mlflow.log_params({
                         "supports_unseen_predict": supports_predict,
                         "pyfunc_status": pyfunc_status,
+                        "evaluation_scope": eval_scope,
                         "optimization_metric": eff_metric,
                         **{f"hp_{k}": v for k, v in best_params.items()},
                     })
                     if optuna_history:
                         mlflow.log_dict(optuna_history, "diagnostics/optuna_trials.json")
+                    mlflow.log_dict(score_ref_stats, "reference/score_distribution.json")
+                    mlflow.log_artifact(train_ref_path, artifact_path="reference")
                     if supports_predict:
-                        pyfunc_uri = _log_anomaly_pyfunc(fitted_model, sample_in, aid)
+                        pyfunc_uri = _log_anomaly_pyfunc(fitted_model, sample_in, aid, active_prep)
                         pyfunc_status = "logged"
 
             entry: dict[str, Any] = {
@@ -1083,6 +1203,8 @@ def train_anomaly_suite(
                 "runId": run_id,
                 "pyfuncUri": pyfunc_uri,
                 "pyfuncStatus": pyfunc_status,
+                "trainReferencePath": train_ref_path,
+                "score_reference": score_ref_stats,
                 "anomalies_detected": n_anom,
                 "anomaly_rate_pct": round((n_anom / max(1, len(preds))) * 100.0, 2),
                 "score_mean": round(float(np.mean(scores)), 4),
@@ -1098,11 +1220,7 @@ def train_anomaly_suite(
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
             }
             results.append(entry)
-        # Never rank in-sample transductive LOF ahead of independent holdout models!
         results.sort(key=lambda r: (1 if r.get("ranking_comparable", True) else 0, r["objective_score"]), reverse=True)
-    finally:
-        if parent_ctx is not None:
-            parent_ctx.__exit__(None, None, None)
 
     return {
         "problem_type": "anomaly_detection",
@@ -1115,10 +1233,13 @@ def train_anomaly_suite(
         "rows": int(len(X)),
         "contamination": contamination,
         "labeled_evaluation": y_true is not None,
+        "independent_split": bool(eval_split_active and tune_split_active),
         "label_column": label_column,
         "optimization_metric": eff_metric,
         "optimization_objective_note": objective_note,
         "optuna_enabled": bool(optuna_enabled),
+        "artifact_dir": str(art_dir),
+        "train_reference_path": train_ref_path,
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
         "models": results,
     }

@@ -153,7 +153,8 @@ def run_feature_selection(
 ) -> dict[str, Any]:
     if method not in SUPPORTED_SELECTION_METHODS:
         raise ValueError(f"Unsupported feature selection method '{method}'. Supported: {', '.join(SUPPORTED_SELECTION_METHODS)}")
-    if target_column not in df.columns:
+    is_unsupervised = method in ("variance_threshold", "correlation_filter")
+    if not is_unsupervised and target_column not in df.columns:
         raise ValueError(f"Target column '{target_column}' not found in dataset.")
 
     try:
@@ -174,14 +175,18 @@ def run_feature_selection(
     if not num_cols:
         raise ValueError("No numeric feature columns available for feature selection.")
 
-    sub = df[num_cols + [target_column]].dropna(subset=[target_column])
+    if is_unsupervised:
+        sub = df[num_cols].copy()
+        y = None
+    else:
+        sub = df[num_cols + [target_column]].dropna(subset=[target_column])
+        y = sub[target_column].to_numpy()
     if len(sub) < 12:
         raise ValueError("Insufficient rows (minimum 12) for feature selection.")
 
     if sub[num_cols].isna().all().any():
         raise ValueError("Remove all-missing columns before selection")
     X_raw = SimpleImputer(strategy="median").fit_transform(sub[num_cols])
-    y = sub[target_column].to_numpy()
     is_cls = problem_type == "classification"
     orig_count = len(num_cols)
     eff_k = min(orig_count, max(1, k if k is not None else max(1, orig_count // 2)))

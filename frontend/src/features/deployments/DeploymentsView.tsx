@@ -6,7 +6,7 @@ import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { DeploymentRecord } from '../../types/automl';
 
 export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
-  const { deployments, registeredModels, datasetRows, backendConnected, refreshDeployments, refreshMonitoring } =
+  const { deployments, registeredModels, backendConnected, refreshDeployments, refreshMonitoring } =
     useAutoMLStore();
 
   const [selectedModelId, setSelectedModelId] = useState<string>('');
@@ -18,36 +18,33 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
   const [testError, setTestError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [busyDepId, setBusyDepId] = useState<string | null>(null);
 
   const buildPayloadForDeployment = (dep: DeploymentRecord, isBatch = false) => {
-    const schemaCols = (dep as DeploymentRecord & { inputSchema?: string[] }).inputSchema || [];
-    const sampleRow = datasetRows[0] || {};
-    const sample: Record<string, unknown> = {};
-    for (const col of schemaCols) {
-      if (col in sampleRow && sampleRow[col] !== null && sampleRow[col] !== undefined) {
-        sample[col] = sampleRow[col];
-      } else if (col === 'horizon') {
-        sample[col] = 3;
-      } else if (col === 'top_k') {
-        sample[col] = 5;
-      } else if (/(region|type|name|city|state|category|neighborhood|churned|user_id|item_id)/.test(col.toLowerCase())) {
-        sample[col] = '';
-      } else {
-        sample[col] = 0;
-      }
+    const example = dep.inputExample;
+    if (!example || typeof example !== 'object') {
+      return '';
     }
-    return JSON.stringify(isBatch ? [sample, sample] : sample, null, 2);
+    return JSON.stringify(isBatch ? [example] : example, null, 2);
   };
 
   const handleDeployNew = async () => {
-    const model = registeredModels.find((m) => m.id === selectedModelId) || registeredModels[0];
+    const model = registeredModels.find((m) => m.id === selectedModelId);
     if (!model) {
-      setFeedback({ ok: false, msg: 'No registered MLflow model found. Register a model first.' });
+      setFeedback({ ok: false, msg: 'Explicitly select a registered MLflow model version before deploying.' });
       return;
     }
     setBusy(true);
     setFeedback(null);
     try {
+      if (selectedEnv === 'Production') {
+        const elig = await api.getModelEligibility(model.id);
+        if (!elig.eligible) {
+          setFeedback({ ok: false, msg: `Production eligibility blocked: ${elig.reasons.join('; ')}` });
+          setBusy(false);
+          return;
+        }
+      }
       const res = await api.createDeployment({
         registered_model_id: model.id,
         name: `${model.name}-${model.version}-${selectedEnv.toLowerCase()}`,
@@ -56,7 +53,7 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
         serving_mode: 'mlflow_models_serve',
       });
       await refreshDeployments();
-      setFeedback({ ok: true, msg: `Deployed real MLflow REST inference endpoint: ${res.endpoint_url}` });
+      setFeedback({ ok: true, msg: `Deployed real MLflow REST inference endpoint (${res.status}): ${res.endpoint_url}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setFeedback({ ok: false, msg: `${model.name} ${model.version}: ${msg}` });
@@ -66,7 +63,7 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
   };
 
   const handleRollback = async (dep: DeploymentRecord, targetModelId: string) => {
-    setBusy(true);
+    setBusyDepId(dep.id);
     setFeedback(null);
     try {
       const res = await api.rollbackDeployment(dep.id, targetModelId);
@@ -76,11 +73,12 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
       const msg = err instanceof Error ? err.message : String(err);
       setFeedback({ ok: false, msg: `${dep.name} rollback: ${msg}` });
     } finally {
-      setBusy(false);
+      setBusyDepId(null);
     }
   };
 
   const handleStatusToggle = async (dep: DeploymentRecord, status: 'Running' | 'Stopped') => {
+    setBusyDepId(dep.id);
     setFeedback(null);
     try {
       await api.updateDeploymentStatus(dep.id, status);
@@ -89,11 +87,13 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
       const msg = err instanceof Error ? err.message : String(err);
       setFeedback({ ok: false, msg: `${dep.name}: ${msg}` });
       await refreshDeployments();
+    } finally {
+      setBusyDepId(null);
     }
   };
 
   const handleDelete = async (dep: DeploymentRecord) => {
-    setBusy(true);
+    setBusyDepId(dep.id);
     setFeedback(null);
     try {
       await api.deleteDeployment(dep.id);
@@ -103,7 +103,7 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
       const msg = err instanceof Error ? err.message : String(err);
       setFeedback({ ok: false, msg: `${dep.name}: ${msg}` });
     } finally {
-      setBusy(false);
+      setBusyDepId(null);
     }
   };
 
@@ -139,13 +139,14 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
           {registeredModels.length > 0 && (
             <>
               <select
-                value={selectedModelId || registeredModels[0]?.id || ''}
+                value={selectedModelId}
                 onChange={(e) => setSelectedModelId(e.target.value)}
                 className="px-2.5 py-1.5 bg-white border border-[#E2E8F0] rounded-[7px] text-[12px] font-mono"
               >
+                <option value="">Select model version...</option>
                 {registeredModels.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.name} {m.version} ({m.alias})
+                    {m.name} {m.version} ({m.alias || 'no alias'})
                   </option>
                 ))}
               </select>
@@ -159,7 +160,7 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
               </select>
             </>
           )}
-          <Button variant="primary" size="sm" disabled={!backendConnected || registeredModels.length === 0 || busy} onClick={handleDeployNew}>
+          <Button variant="primary" size="sm" disabled={!backendConnected || !selectedModelId || busy} onClick={handleDeployNew}>
             <Plus className="w-3.5 h-3.5" /> {busy ? 'Deploying...' : 'Deploy Model'}
           </Button>
         </div>
@@ -189,11 +190,11 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           {deployments.map((dep) => {
-            const altVersions = registeredModels.filter(
-              (m) => m.name === dep.modelName && m.version !== dep.modelVersion
-            );
-            const depExtra = dep as DeploymentRecord & { lastError?: string; servingMode?: string; requestsCount?: number };
-            const isLegacyServing = Boolean(depExtra.servingMode && depExtra.servingMode !== 'mlflow_models_serve');
+            const prevModel = dep.previousRegisteredModelId
+              ? registeredModels.find((m) => m.id === dep.previousRegisteredModelId && m.name === dep.modelName && m.version !== dep.modelVersion)
+              : undefined;
+            const depBusy = busyDepId === dep.id;
+            const isLegacyServing = Boolean(dep.servingMode && dep.servingMode !== 'mlflow_models_serve');
             return (
               <Card key={dep.id} className="p-4 space-y-3">
                 <div className="flex items-start justify-between gap-2">
@@ -216,9 +217,9 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
                   {dep.endpointUrl}
                 </div>
 
-                {depExtra.lastError && dep.status !== 'Running' && (
+                {dep.lastError && dep.status !== 'Running' && (
                   <div className={`rounded-[7px] border px-2.5 py-1.5 text-[11.5px] ${String(dep.status) === 'Failed' ? 'bg-red-50 border-red-200 text-red-700' : 'bg-amber-50 border-amber-200 text-amber-800'}`}>
-                    {depExtra.lastError}
+                    {dep.lastError}
                   </div>
                 )}
 
@@ -257,15 +258,15 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
                   >
                     <Send className="w-3 h-3" /> Test Live Endpoint
                   </Button>
-                  {altVersions.length > 0 && !isLegacyServing && (
+                  {prevModel && !isLegacyServing && (
                     <Button
                       variant="outline"
                       size="xs"
-                      disabled={busy}
-                      onClick={() => handleRollback(dep, altVersions[0].id)}
-                      title={`Rollback to ${altVersions[0].name} ${altVersions[0].version}`}
+                      disabled={depBusy || busy}
+                      onClick={() => handleRollback(dep, prevModel.id)}
+                      title={`Rollback to previous deployed version ${prevModel.name} ${prevModel.version}`}
                     >
-                      <RotateCcw className="w-3 h-3" /> Rollback → {altVersions[0].version}
+                      <RotateCcw className="w-3 h-3" /> Rollback → {prevModel.version}
                     </Button>
                   )}
                   {dep.status !== 'Running' ? (
@@ -273,16 +274,16 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
                       <Button
                         variant="primary"
                         size="xs"
-                        disabled={isLegacyServing}
+                        disabled={isLegacyServing || depBusy || busy}
                         title={isLegacyServing ? 'Legacy shared-process deployment cannot be restarted; deploy a new MLflow PyFunc model.' : undefined}
                         onClick={() => handleStatusToggle(dep, 'Running')}
                       >
-                        <Play className="w-3 h-3" /> {isLegacyServing ? 'Legacy' : 'Start'}
+                        <Play className="w-3 h-3" /> {isLegacyServing ? 'Legacy' : depBusy ? 'Working...' : 'Start'}
                       </Button>
                       <Button
                         variant="ghost"
                         size="xs"
-                        disabled={busy}
+                        disabled={depBusy || busy}
                         onClick={() => handleDelete(dep)}
                         title="Remove this failed or legacy deployment card"
                       >
@@ -290,7 +291,7 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
                       </Button>
                     </>
                   ) : (
-                    <Button variant="ghost" size="xs" onClick={() => handleStatusToggle(dep, 'Stopped')}>
+                    <Button variant="ghost" size="xs" disabled={depBusy || busy} onClick={() => handleStatusToggle(dep, 'Stopped')}>
                       <Square className="w-3 h-3" /> Stop
                     </Button>
                   )}
@@ -344,14 +345,20 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
               Batch Predict
             </Button>
           </div>
+          {!testDep?.inputExample && (
+            <InfoBanner tone="amber">
+              No saved MLflow input example is available for this deployment. Supply a valid JSON payload matching the required schema below.
+            </InfoBanner>
+          )}
           <div>
             <label className="block text-[11.5px] font-semibold mb-1">
-              {batchMode ? 'JSON Array of Records (batch)' : 'JSON Input Payload (auto-generated from model schema)'}
+              {batchMode ? 'JSON Array of Records (batch)' : 'JSON Input Payload (from saved MLflow input example)'}
             </label>
             <textarea
               value={payloadText}
               onChange={(e) => setPayloadText(e.target.value)}
               rows={9}
+              placeholder={batchMode ? '[{ ... }]' : '{ ... }'}
               className="w-full p-2.5 bg-slate-950 text-blue-100 font-mono text-[11.5px] rounded-[8px]"
             />
           </div>

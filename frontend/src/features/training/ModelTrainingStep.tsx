@@ -46,6 +46,7 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
     nominateChampion,
     executeRealTraining,
     cancelActiveTraining,
+    startJobPolling,
   } = useAutoMLStore();
 
   const holdoutApprox = Math.max(1, Math.round((datasetRows.length * (valPct || 15)) / 100));
@@ -61,10 +62,13 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
       useAutoMLStore.setState({
         activeJobId: res.job_id,
         activeJobStatus: 'running',
+        activeJobStage: 'Queued',
+        activeJobProgress: 2,
         isTraining: true,
         lastTrainError: null,
         trainingLogs: [`Retried job ${activeJobId} -> new job ${res.job_id} (snapshot ${res.snapshot_id}).`],
       });
+      startJobPolling(res.job_id);
     } catch (err) {
       useAutoMLStore.setState({ lastTrainError: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -72,10 +76,15 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
     }
   };
 
-  const latestRun = experimentRuns[0];
+  const latestRun =
+    experimentRuns.find((r) => r.id === activeJobId) ||
+    experimentRuns.find((r) => r.problemType === mlCategory) ||
+    experimentRuns[0];
+  const selectedCandidate = leaderboardModels.find((m) => m.id === selectedModelId);
+  const mlflowRunId = selectedCandidate?.runId || latestRun?.parentRunId;
   const mlflowRunUrl =
-    latestRun && latestRun.experimentId
-      ? `${MLFLOW_UI_BASE}/#/experiments/${latestRun.experimentId}/runs/${latestRun.id}`
+    latestRun?.experimentId && mlflowRunId
+      ? `${MLFLOW_UI_BASE}/#/experiments/${latestRun.experimentId}/runs/${mlflowRunId}`
       : `${MLFLOW_UI_BASE}/`;
 
   const activePipeStep =
@@ -114,7 +123,7 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
             </Button>
           ) : (
             <>
-              {(activeJobStatus === 'failed' || activeJobStatus === 'cancelled') && activeJobId && (
+              {['failed', 'cancelled', 'timed_out', 'interrupted'].includes(activeJobStatus) && activeJobId && (
                 <Button variant="secondary" disabled={!backendConnected || retryBusy} onClick={handleRetryJob}>
                   <Play className="w-3.5 h-3.5 text-amber-600" /> {retryBusy ? 'Retrying...' : 'Retry Job'}
                 </Button>
@@ -134,8 +143,17 @@ export function ModelTrainingStep({ onViewLeaderboard }: { onViewLeaderboard: ()
         <InfoBanner tone="red">Backend unavailable. Start FastAPI on port 8008 to run real training jobs.</InfoBanner>
       )}
       {lastTrainError && <InfoBanner tone="red">{lastTrainError}</InfoBanner>}
+      {activeJobStatus === 'cancelling' && (
+        <InfoBanner tone="amber">Cancellation requested — waiting for backend worker to stop cleanly...</InfoBanner>
+      )}
       {activeJobStatus === 'cancelled' && (
         <InfoBanner tone="amber">Training job was cancelled on the backend before completion.</InfoBanner>
+      )}
+      {activeJobStatus === 'timed_out' && (
+        <InfoBanner tone="red">Training job exceeded its configured timeout budget and stopped.</InfoBanner>
+      )}
+      {activeJobStatus === 'interrupted' && (
+        <InfoBanner tone="amber">Training job was interrupted by a backend restart. Click <strong>Retry Job</strong> to resume from the saved snapshot.</InfoBanner>
       )}
 
       <Card className="p-4">

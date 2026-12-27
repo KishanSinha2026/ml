@@ -583,25 +583,95 @@ def compute_canonical_holdout_fingerprint(df_test: pd.DataFrame, y_test: Any) ->
     return h.hexdigest()
 
 
+def compute_observation_keys(df: pd.DataFrame, source_prefix: str = "") -> list[str]:
+    """
+    Deterministic per-row observation identities generated BEFORE feature projection.
+    Includes duplicate occurrence index so identical rows still get distinct stable keys.
+    """
+    cols = sorted(map(str, df.columns))
+    counts: dict[str, int] = {}
+    keys: list[str] = []
+    for rec in df[cols].itertuples(index=False, name=None):
+        norm = []
+        for v in rec:
+            if pd.isna(v):
+                norm.append("<NULL>")
+            elif isinstance(v, (float, np.floating)):
+                norm.append(f"{float(v):.10g}")
+            else:
+                norm.append(str(v))
+        raw = f"{source_prefix}|{json.dumps(cols)}|{json.dumps(norm, separators=(',', ':'))}"
+        occ = counts.get(raw, 0)
+        counts[raw] = occ + 1
+        keys.append(hashlib.sha256(f"{raw}#{occ}".encode("utf-8")).hexdigest())
+    return keys
+
+
 def evaluate_artifact_on_holdout(artifact_path: str) -> dict[str, Any]:
     bundle = _load_serving_bundle(artifact_path)
+    eval_path = Path(artifact_path).parent / "eval" / "holdout.pkl"
+    eval_bundle = None
+    if eval_path.exists():
+        with open(eval_path, "rb") as f:
+            eval_bundle = pickle.load(f)
+
+    problem_type = (eval_bundle or {}).get("problem_type") or bundle.get("problem_type") or "regression"
+
+    if problem_type == "forecasting":
+        if not eval_bundle:
+            raise ValueError("Locked forecasting holdout evaluation file not found.")
+        from .forecasting import _metrics as _fc_metrics, _recursive_rollout
+        values_full = np.asarray(eval_bundle["values_full"], dtype=float)
+        y_hold = np.asarray(eval_bundle["holdout_y"], dtype=float)
+        hold_pred = _recursive_rollout(
+            values_full,
+            int(eval_bundle["raw_hold_start"]),
+            len(y_hold),
+            int(eval_bundle["n_lags"]),
+            int(eval_bundle["horizon"]),
+            bundle.get("model"),
+            bool(bundle.get("is_baseline")),
+        )
+        m = _fc_metrics(y_hold, hold_pred, in_sample_naive_mae=eval_bundle.get("in_sample_naive_mae"))
+        return {
+            "problem_type": "forecasting",
+            **m,
+            "n_rows": int(len(y_hold)),
+            "evaluation_mode": "recursive_multi_step",
+            "note": "Evaluated via recursive multi-step rollout on the untouched locked chronological holdout.",
+        }
+
+    if problem_type == "recommendation":
+        if not eval_bundle:
+            raise ValueError("Locked recommendation holdout evaluation file not found.")
+        from .recommendation import _eval_topk
+        m = _eval_topk(
+            bundle["users"],
+            bundle["items"],
+            bundle["train_mat"],
+            bundle["score_mat"],
+            eval_bundle["holdout_by_user"],
+            int(eval_bundle.get("top_k", bundle.get("top_k", 5))),
+        )
+        return {
+            "problem_type": "recommendation",
+            **m,
+            "n_rows": int(len(eval_bundle["holdout_by_user"])),
+            "note": "Evaluated on the untouched per-user locked holdout interactions.",
+        }
+
     prep: _FoldPreprocessor = bundle["preprocessor"]
     model = bundle["model"]
     feature_cols: list[str] = bundle["feature_columns"]
 
     # Prefer separate restricted eval file (new artifacts NEVER embed holdout data in serving artifacts)
-    eval_path = Path(artifact_path).parent / "eval" / "holdout.pkl"
-    if eval_path.exists():
-        with open(eval_path, "rb") as f:
-            eval_bundle = pickle.load(f)
+    if eval_bundle is not None:
         df_test: pd.DataFrame = eval_bundle["holdout_df"]
         y_test = eval_bundle["holdout_y"]
-        problem_type = eval_bundle.get("problem_type") or bundle.get("problem_type") or "regression"
     elif "holdout_df" in bundle and "holdout_y" in bundle:
         # Backwards compatibility for pre-remediation legacy artifacts only
         df_test = bundle["holdout_df"]
         y_test = bundle["holdout_y"]
-        problem_type = bundle.get("problem_type") or "regression"
     else:
         raise ValueError("Locked holdout evaluation file not found for this model artifact.")
 
@@ -709,9 +779,12 @@ def _score_cv(
     prep_configs: dict[str, dict[str, Any]],
     seed: int,
     metric: str,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[float, float, float, list[float], list[float]]:
     fold_tr, fold_va, fold_rmse = [], [], []
     for fi, (f_tr, f_va) in enumerate(folds):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TrainingCancelledError("Training cancelled during cross-validation.")
         df_ft, y_ft, _ = _apply_train_trimming(df_dev.iloc[f_tr].reset_index(drop=True), y_dev[f_tr], num_cols, prep_configs)
         fp = _fold_features(num_cols, cat_cols, prep_configs)
         X_ft = fp.fit_transform(df_ft[feature_cols], y_ft)
@@ -784,7 +857,7 @@ def _optimize_with_optuna(
 
         try:
             _, cv_r2, _, _, fold_rmse = _score_cv(
-                algo_id, params, df_dev, y_dev, folds, feature_cols, num_cols, cat_cols, prep_configs, seed, metric
+                algo_id, params, df_dev, y_dev, folds, feature_cols, num_cols, cat_cols, prep_configs, seed, metric, cancel_event=cancel_event
             )
             score = cv_r2 if metric == "r2" else float(np.mean(fold_rmse))
             trial_history.append(
@@ -1069,7 +1142,14 @@ def run_real_training_suite(
     # Persist locked holdout evaluation data & training-partition reference SEPARATELY from serving artifacts!
     eval_dir = artifact_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
-    save_artifact({"holdout_df": df_test[feature_cols], "holdout_y": y_test, "problem_type": "regression"}, eval_dir / "holdout.pkl")
+    raw_obs_keys = compute_observation_keys(work_df)
+    holdout_obs_keys = [raw_obs_keys[int(i)] for i in test_idx]
+    save_artifact({
+        "holdout_df": df_test[feature_cols],
+        "holdout_y": y_test,
+        "observation_keys": holdout_obs_keys,
+        "problem_type": "regression",
+    }, eval_dir / "holdout.pkl")
     ref_dir = artifact_dir / "reference"
     ref_dir.mkdir(parents=True, exist_ok=True)
     train_ref_path = str(ref_dir / "train_ref.csv.gz")
@@ -1113,6 +1193,7 @@ def run_real_training_suite(
         except Exception:
             pass
     trace_ctx = None
+    _mlflow_end_status = "FINISHED"
     try:
         if mlflow_enabled and hasattr(mlflow, "start_span"):
             try:
@@ -1225,11 +1306,11 @@ def run_real_training_suite(
                 train_r2 = _r2(y_train[y_tr_eval_idx], main_est.predict(X_tr_hold[y_tr_eval_idx]))
                 _, cv_mean, cv_std, fold_va, fold_rmse = _score_cv(
                     algo_id, chosen_params, df_dev_cv, y_dev_cv, folds, feature_cols,
-                    num_cols, cat_cols, prep_cfgs, random_seed, optimization_metric
+                    num_cols, cat_cols, prep_cfgs, random_seed, optimization_metric, cancel_event=cancel_event
                 )
             else:
                 train_r2, cv_mean, cv_std, fold_va, fold_rmse = _score_cv(
-                    algo_id, chosen_params, df_dev_cv, y_dev_cv, folds, feature_cols, num_cols, cat_cols, prep_cfgs, random_seed, optimization_metric
+                    algo_id, chosen_params, df_dev_cv, y_dev_cv, folds, feature_cols, num_cols, cat_cols, prep_cfgs, random_seed, optimization_metric, cancel_event=cancel_event
                 )
                 _, main_est = _build_estimator(algo_id, chosen_params, random_seed)
                 main_est.fit(X_tr_hold, y_train)
@@ -1541,6 +1622,12 @@ def run_real_training_suite(
                     })
                 except Exception:
                     pass
+    except TrainingCancelledError:
+        _mlflow_end_status = "KILLED"
+        raise
+    except Exception:
+        _mlflow_end_status = "FAILED"
+        raise
     finally:
         if trace_ctx is not None:
             try:
@@ -1548,7 +1635,7 @@ def run_real_training_suite(
             except Exception:
                 pass
         if parent_ctx is not None:
-            mlflow.end_run()
+            mlflow.end_run(status=_mlflow_end_status)
 
     emit("Rank Candidates", 100, f"Ranked {len(results)} models · Leader: {results[0]['name']} (R²={results[0]['r2']:.3f})")
     return {

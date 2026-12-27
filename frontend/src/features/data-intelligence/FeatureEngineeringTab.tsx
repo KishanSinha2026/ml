@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { Plus, ShieldCheck, Layers } from 'lucide-react';
 import { Badge, Button, Card } from '../../components/ui/primitives';
 import { inferSchemaFromRows } from '../../utils/stats';
-import { useAutoMLStore } from '../../stores/useAutoMLStore';
+import { useAutoMLStore, buildFeatureConfig } from '../../stores/useAutoMLStore';
 import { cn } from '../../utils/cn';
 
 const PRESETS = [
@@ -15,10 +15,13 @@ const PRESETS = [
 
 export function FeatureEngineeringTab() {
   const {
-    datasetRows, selectedConnectionId, selectedSchema, selectedTable,
+    datasetRows, selectedConnectionId, selectedSchema, selectedTable, selectedDatasetColumns, uploadedSnapshot,
     targetColumn,
+    mlCategory,
     columnRoles,
     excludedColumns,
+    prepConfigs,
+    featureEng,
     featureSelectionMethod,
     selectionK, selectionThreshold, corrThreshold, fittedFeatures, backendHealth,
     featureSelectionPreset,
@@ -41,19 +44,46 @@ export function FeatureEngineeringTab() {
   ).length;
   const enabledEngineered = engineeredFeatures.filter((f) => f.enabled).length;
 
+  const activeSnapshotId =
+    uploadedSnapshot &&
+    uploadedSnapshot.connection === selectedConnectionId &&
+    uploadedSnapshot.schema === selectedSchema &&
+    uploadedSnapshot.table === selectedTable
+      ? uploadedSnapshot.id
+      : undefined;
+
   const [report, setReport] = useState<{ key: string; message: string; associations?: Awaited<ReturnType<typeof api.featureAssociations>> }>();
-  const source = { connection_id: selectedConnectionId, schema_name: selectedSchema,
-    table_name: selectedTable, target_column: targetColumn, excluded_columns: excludedColumns };
+  const featureConfig = buildFeatureConfig({
+    featureEng, engineeredFeatures, featureSelectionMethod, selectionK, selectionThreshold, pcaEnabled, pcaComponents, corrThreshold,
+  });
+  const source = {
+    connection_id: selectedConnectionId,
+    schema_name: selectedSchema,
+    table_name: selectedTable,
+    snapshot_id: activeSnapshotId,
+    selected_columns: selectedDatasetColumns,
+    target_column: targetColumn,
+    excluded_columns: excludedColumns,
+    prep_configs: prepConfigs,
+    feature_engineering: featureConfig,
+  };
+  const requiresTargetForSelectedOperation =
+    !['variance_threshold', 'correlation_filter', 'manual'].includes(featureSelectionMethod) ||
+    (featureSelectionMethod === 'manual' && !pcaEnabled && !['clustering', 'anomaly_detection'].includes(mlCategory));
   const key = JSON.stringify([source, featureSelectionMethod, selectionK, selectionThreshold, corrThreshold, pcaEnabled, pcaComponents, newName, newFormula]);
   const preview = report?.key === key ? report : undefined;
   const setPreview = (message: string) => setReport({ key, message });
   const previewFeatures = async () => {
     try {
       const messages: string[] = [];
-      const associations = await api.featureAssociations({ ...source, corr_threshold: corrThreshold });
-      messages.push('Target relevance: ' + associations.target_associations.map(a => a.feature + ': ' + a.score).join(', '));
+      let associations: Awaited<ReturnType<typeof api.featureAssociations>> | undefined;
+      if (targetColumn) {
+        associations = await api.featureAssociations({ ...source, corr_threshold: corrThreshold });
+        messages.push('Target relevance: ' + associations.target_associations.map(a => a.feature + ': ' + a.score).join(', '));
+      }
       if (featureSelectionMethod !== 'manual') {
         const result = await api.featurePreview('select', { ...source, method: featureSelectionMethod,
+          problem_type: mlCategory === 'classification' ? 'classification' : 'regression',
           k: selectionK, threshold: selectionThreshold ?? 0, corr_threshold: corrThreshold });
         messages.push(`Selected ${result.selected_count}/${result.original_count}: ${result.selected_features?.join(', ')}. Removed: ${result.removed_features?.join(', ') || 'none'}. ${result.evidence} (${result.duration_ms} ms)`);
         messages.push('Scores: ' + Object.entries(result.feature_scores ?? {}).map(([name, score]) => name + ': ' + (score ?? 'undefined')).join(', '));
@@ -62,7 +92,7 @@ export function FeatureEngineeringTab() {
         const result = await api.featurePreview('pca-preview', { ...source, n_components: pcaComponents });
         messages.push('PCA explained variance: ' + result.total_explained_pct + '%');
       }
-      setReport({ key, message: messages.join(' · '), associations });
+      setReport({ key, message: messages.join(' · ') || 'No operation selected.', associations });
     } catch (err) { setPreview(String(err)); }
   };
 
@@ -153,7 +183,7 @@ export function FeatureEngineeringTab() {
           onChange={e => setFeatureSettings({ selectionThreshold: Math.max(0, Number(e.target.value)) })} /></label>
       )}
       {backendHealth?.training_dependency_error && <p role="alert">{backendHealth.training_dependency_error}</p>}
-      <Button onClick={previewFeatures} disabled={!selectedTable || !targetColumn}>
+      <Button onClick={previewFeatures} disabled={!selectedTable || (requiresTargetForSelectedOperation && !targetColumn)}>
         Preview feature analysis
       </Button>
       {preview && <p role="status">Exploratory only, not fitted training results: {preview.message}</p>}

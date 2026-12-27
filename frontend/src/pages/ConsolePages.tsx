@@ -233,7 +233,7 @@ export function OverviewPage() {
                         <div className="text-[11px] font-mono text-[#64748B]">{r.id}</div>
                       </td>
                       <td className="py-2.5 px-2 text-[#334155]">{r.bestModel}</td>
-                      <td className="py-2.5 px-2 font-mono font-semibold text-[#2563EB]">{r.bestR2.toFixed(3)}</td>
+                      <td className="py-2.5 px-2 font-mono font-semibold text-[#2563EB]">{typeof r.bestR2 === 'number' ? r.bestR2.toFixed(3) : 'N/A'}</td>
                       <td className="py-2.5 px-2"><Badge tone="green">Evaluated</Badge></td>
                       <td className="py-2.5 pl-2 text-[#64748B] text-[12px]">{r.createdAt}</td>
                     </tr>
@@ -730,8 +730,8 @@ export function ProjectsPage() {
                       <div className="text-[11px] font-mono text-[#64748B]">{r.id}</div>
                     </td>
                     <td className="px-3 py-3">{r.bestModel}</td>
-                    <td className="px-3 py-3 font-mono font-semibold text-[#2563EB]">{r.bestR2.toFixed(3)}</td>
-                    <td className="px-3 py-3 font-mono">{r.bestRmse.toFixed(2)}</td>
+                    <td className="px-3 py-3 font-mono font-semibold text-[#2563EB]">{typeof r.bestR2 === 'number' ? r.bestR2.toFixed(3) : 'N/A'}</td>
+                    <td className="px-3 py-3 font-mono">{typeof r.bestRmse === 'number' ? r.bestRmse.toFixed(2) : 'N/A'}</td>
                     <td className="px-3 py-3"><Badge tone="green">Evaluated</Badge></td>
                     <td className="px-3 py-3 text-[#64748B]">{r.createdAt}</td>
                     <td className="px-4 py-3 text-right">
@@ -830,7 +830,7 @@ export function TrainingJobsPage() {
                   <td className="px-3 py-2.5"><Badge tone="green">Succeeded</Badge></td>
                   <td className="px-3 py-2.5 font-mono">{r.models.length}</td>
                   <td className="px-3 py-2.5 font-mono">{r.durationMs} ms</td>
-                  <td className="px-3 py-2.5 font-mono font-bold text-[#2563EB]">{r.bestR2.toFixed(3)}</td>
+                  <td className="px-3 py-2.5 font-mono font-bold text-[#2563EB]">{typeof r.bestR2 === 'number' ? r.bestR2.toFixed(3) : 'N/A'}</td>
                 </tr>
               ))}
             </tbody>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Search,
   ChevronRight,
@@ -53,6 +53,11 @@ export function SchemaTableStep({ onContinue }: { onContinue: () => void }) {
   const [colSearch, setColSearch] = useState('');
   const [bottomTab, setBottomTab] = useState<'preview' | 'join' | 'sql'>('preview');
   const [snapshotToast, setSnapshotToast] = useState<string | null>(null);
+  const [joinRightTable, setJoinRightTable] = useState('');
+  const [joinLeftCol, setJoinLeftCol] = useState('');
+  const [joinRightCol, setJoinRightCol] = useState('');
+  const [joinType, setJoinType] = useState<'LEFT' | 'INNER' | 'RIGHT' | 'FULL'>('LEFT');
+  const previewReqRef = useRef(0);
 
   const loadSchemas = async () => {
     if (!backendConnected || !selectedConnectionId) return;
@@ -79,11 +84,19 @@ export function SchemaTableStep({ onContinue }: { onContinue: () => void }) {
   }, [backendConnected, selectedConnectionId]);
 
   useEffect(() => {
-    if (!backendConnected || !selectedConnectionId || !selectedTable) return;
+    if (!backendConnected || !selectedConnectionId || !selectedTable) {
+      setPreviewRows([]);
+      return;
+    }
+    const reqId = ++previewReqRef.current;
     api
       .previewDataset(selectedConnectionId, selectedTable, selectedSchema, 50)
-      .then((res) => setPreviewRows(res.rows))
-      .catch(() => setPreviewRows([]));
+      .then((res) => {
+        if (reqId === previewReqRef.current) setPreviewRows(res.rows);
+      })
+      .catch(() => {
+        if (reqId === previewReqRef.current) setPreviewRows([]);
+      });
   }, [backendConnected, selectedConnectionId, selectedSchema, selectedTable]);
 
   const activeSchemaGroup = schemas.find((s) => s.name === selectedSchema) ?? schemas[0];
@@ -96,7 +109,7 @@ export function SchemaTableStep({ onContinue }: { onContinue: () => void }) {
   const handleSaveSnapshot = async () => {
     try {
       const res = await api.createSnapshot({
-        name: datasetName,
+        name: datasetName || selectedTable,
         description: datasetDescription,
         connection_id: selectedConnectionId,
         schema_name: selectedSchema,
@@ -108,12 +121,28 @@ export function SchemaTableStep({ onContinue }: { onContinue: () => void }) {
         sampling_strategy: samplingStrategy,
         sample_size: sampleSize,
       });
-      setDatasetMeta({ datasetVersion: res.version });
-      setSnapshotToast(`Saved persistent snapshot "${res.name}" (${res.version} · ${res.row_count} rows × ${res.column_count} cols).`);
+      useAutoMLStore.setState({
+        datasetVersion: res.version,
+        uploadedSnapshot: {
+          id: res.id,
+          connection: selectedConnectionId,
+          schema: selectedSchema,
+          table: selectedTable,
+        },
+      });
+      setSnapshotToast(`Saved persistent snapshot "${res.name}" (${res.version} · id=${res.id} · ${res.row_count} rows × ${res.column_count} cols).`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
+
+  const rightTableObj = (activeSchemaGroup?.tables || []).find((t) => t.name === joinRightTable);
+  const canAddJoin = Boolean(
+    activeTableObj &&
+    rightTableObj &&
+    activeTableObj.columns.some((c) => c.name === joinLeftCol) &&
+    rightTableObj.columns.some((c) => c.name === joinRightCol)
+  );
 
   return (
     <div className="space-y-4">
@@ -296,13 +325,44 @@ export function SchemaTableStep({ onContinue }: { onContinue: () => void }) {
         )}
 
         {bottomTab === 'join' && (
-          <div className="p-4 text-[12px] text-[#64748B] space-y-2">
-            <Button size="xs" variant="secondary" onClick={() => addJoin({ id: `j-${Date.now()}`, leftTable: selectedTable, rightTable: 'orders_summary', leftColumn: 'customer_id', rightColumn: 'customer_id', joinType: 'LEFT' })}>
-              + Register Join Spec
-            </Button>
+          <div className="p-4 text-[12px] text-[#64748B] space-y-3">
+            <InfoBanner tone="amber">
+              Join specifications are metadata-only unless expressed via the validated Read-Only SQL tab. Select real discovered tables and columns below.
+            </InfoBanner>
+            <div className="grid grid-cols-1 md:grid-cols-5 gap-2">
+              <select value={joinType} onChange={(e) => setJoinType(e.target.value as typeof joinType)} className="px-2 py-1.5 border rounded-[7px] bg-white">
+                <option value="LEFT">LEFT JOIN</option>
+                <option value="INNER">INNER JOIN</option>
+                <option value="RIGHT">RIGHT JOIN</option>
+                <option value="FULL">FULL JOIN</option>
+              </select>
+              <select value={joinLeftCol} onChange={(e) => setJoinLeftCol(e.target.value)} className="px-2 py-1.5 border rounded-[7px] bg-white font-mono">
+                <option value="">Left column ({selectedTable || '—'})</option>
+                {(activeTableObj?.columns || []).map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+              </select>
+              <select value={joinRightTable} onChange={(e) => { setJoinRightTable(e.target.value); setJoinRightCol(''); }} className="px-2 py-1.5 border rounded-[7px] bg-white font-mono">
+                <option value="">Right table</option>
+                {(activeSchemaGroup?.tables || []).filter((t) => t.name !== selectedTable).map((t) => <option key={t.name} value={t.name}>{t.name}</option>)}
+              </select>
+              <select value={joinRightCol} onChange={(e) => setJoinRightCol(e.target.value)} className="px-2 py-1.5 border rounded-[7px] bg-white font-mono">
+                <option value="">Right column</option>
+                {(rightTableObj?.columns || []).map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+              </select>
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={!canAddJoin}
+                onClick={() => {
+                  if (!canAddJoin) return;
+                  addJoin({ id: `j-${Date.now()}`, leftTable: selectedTable, rightTable: joinRightTable, leftColumn: joinLeftCol, rightColumn: joinRightCol, joinType });
+                }}
+              >
+                + Register Spec
+              </Button>
+            </div>
             {joins.map((j) => (
               <div key={j.id} className="flex justify-between items-center border rounded p-2 font-mono">
-                <span>{j.leftTable} {j.joinType} JOIN {j.rightTable} ON {j.leftColumn}</span>
+                <span>{j.leftTable}.{j.leftColumn} {j.joinType} JOIN {j.rightTable}.{j.rightColumn}</span>
                 <button type="button" onClick={() => removeJoin(j.id)} className="text-red-600 text-[11px]">Remove</button>
               </div>
             ))}
