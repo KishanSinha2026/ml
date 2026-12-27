@@ -230,8 +230,23 @@ def train_forecasting_suite(
                 cv_stats = _cv_eval(aid, best_params)
                 est = _build_model(aid, best_params)
                 est.fit(X_train, y_train)
-                hold_pred = est.predict(X_hold)
-                # Recursive multi-step forecast using ONLY past + own predicted values
+                # Strictly recursive multi-step holdout rollout matching configured horizon
+                # (zero peeking at future observed target values inside each horizon window!)
+                hold_pred_list: list[float] = []
+                raw_hold_start = eff_lags + split_idx
+                h_step = max(1, int(horizon))
+                for offset in range(0, len(y_hold), h_step):
+                    origin = raw_hold_start + offset
+                    buf_h = list(values[origin - eff_lags : origin])
+                    chunk_len = min(h_step, len(y_hold) - offset)
+                    for _ in range(chunk_len):
+                        win_h = np.asarray(buf_h[-eff_lags:], dtype=float)
+                        feat_h = np.asarray([list(win_h[::-1]) + [float(np.mean(win_h)), float(np.std(win_h))]], dtype=float)
+                        nxt_h = float(est.predict(feat_h)[0])
+                        hold_pred_list.append(nxt_h)
+                        buf_h.append(nxt_h)
+                hold_pred = np.asarray(hold_pred_list, dtype=float)
+                # Recursive multi-step future forecast using ONLY past + own predicted values
                 buf = list(values[-eff_lags:])
                 future_preds = []
                 for _ in range(max(1, int(horizon))):
@@ -335,6 +350,7 @@ def train_forecasting_suite(
         "train_rows": int(len(X_train)),
         "holdout_rows": int(len(X_hold)),
         "validation_strategy": "timeseries_split",
+        "evaluation_mode": "recursive_multi_step",
         "optimization_metric": opt_metric,
         "optuna_enabled": bool(optuna_enabled),
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),

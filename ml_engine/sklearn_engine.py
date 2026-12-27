@@ -261,6 +261,7 @@ def train_classification_suite(
     #   - X_train: model fitting & CV
     #   - X_val: candidate comparison, diagnostics, confusion matrix & explainability
     #   - X_holdout: LOCKED final holdout — NEVER accessed during candidate evaluation!
+    from sklearn.model_selection import GroupShuffleSplit
     eff_val_size = float(val_size) if val_size is not None else min(0.35, max(0.15, 0.2 / max(0.2, 1.0 - test_size)))
     if strategy == "timeseries_split":
         n_tot = len(work)
@@ -274,8 +275,31 @@ def train_classification_suite(
         X_val, y_val = X.iloc[train_end:val_end], y.iloc[train_end:val_end]
         X_holdout, y_holdout = X.iloc[val_end:], y.iloc[val_end:]
         groups_train = None
+    elif strategy == "group_kfold":
+        groups_all = work[group_column].to_numpy()
+        if len(np.unique(groups_all)) < 3:
+            raise ValueError(f"group_kfold requires at least 3 distinct groups in '{group_column}' for disjoint train/val/holdout.")
+        gss_hold = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=random_seed)
+        dev_i, hold_i = next(gss_hold.split(X, y, groups_all))
+        X_dev, y_dev = X.iloc[dev_i], y.iloc[dev_i]
+        X_holdout, y_holdout = X.iloc[hold_i], y.iloc[hold_i]
+        g_dev = groups_all[dev_i]
+        if len(np.unique(g_dev)) < 2:
+            raise ValueError("group_kfold dev split has < 2 distinct groups.")
+        val_ratio = min(0.45, max(0.1, eff_val_size / max(0.2, 1.0 - test_size)))
+        gss_val = GroupShuffleSplit(n_splits=1, test_size=val_ratio, random_state=random_seed + 17)
+        tr_i, va_i = next(gss_val.split(X_dev, y_dev, g_dev))
+        X_train, y_train = X_dev.iloc[tr_i], y_dev.iloc[tr_i]
+        X_val, y_val = X_dev.iloc[va_i], y_dev.iloc[va_i]
+        groups_train = g_dev[tr_i]
+        g_tr_s, g_va_s, g_ho_s = set(groups_train), set(g_dev[va_i]), set(groups_all[hold_i])
+        if (g_tr_s & g_va_s) or (g_tr_s & g_ho_s) or (g_va_s & g_ho_s):
+            raise RuntimeError("Group isolation invariant violated in classification split.")
     else:
-        X_dev, X_holdout, y_dev, y_holdout = train_test_split(X, y, test_size=test_size, stratify=y, random_state=random_seed)
+        X_dev, X_holdout, y_dev, y_holdout = train_test_split(
+            X, y, test_size=test_size, stratify=y if shuffle_split else None,
+            shuffle=shuffle_split, random_state=random_seed if shuffle_split else None,
+        )
         if len(X_dev) < 20 or int(y_dev.value_counts().min()) < 2:
             raise ValueError(
                 "Dataset cannot form valid independent stratified train, validation, and holdout partitions "
@@ -284,9 +308,10 @@ def train_classification_suite(
         val_ratio = eff_val_size / max(0.2, 1.0 - test_size)
         val_ratio = min(0.45, max(0.1, val_ratio))
         X_train, X_val, y_train, y_val = train_test_split(
-            X_dev, y_dev, test_size=val_ratio, stratify=y_dev, random_state=random_seed + 17
+            X_dev, y_dev, test_size=val_ratio, stratify=y_dev if shuffle_split else None,
+            shuffle=shuffle_split, random_state=(random_seed + 17) if shuffle_split else None,
         )
-        groups_train = work.loc[X_train.index, group_column].to_numpy() if strategy == "group_kfold" else None
+        groups_train = None
     if len(X_train) < 4 or len(X_val) < 2 or int(y_train.value_counts().min()) < 2:
         raise ValueError(
             "Split left insufficient rows or minority-class samples for independent train/validation evaluation."
@@ -375,49 +400,51 @@ def train_classification_suite(
         mt0 = time.perf_counter()
         best_params: dict[str, Any] = {}
         optuna_history: list[dict[str, Any]] = []
+        optuna_error: str | None = None
         if optuna_enabled and not is_base and int(optuna_trials) >= 2:
-            try:
-                import optuna
-                optuna.logging.set_verbosity(optuna.logging.WARNING)
-                study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
+            import optuna
+            optuna.logging.set_verbosity(optuna.logging.WARNING)
+            study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
 
-                def _clf_obj(trial):
-                    tp: dict[str, Any] = {}
-                    if aid == "logistic_regression":
-                        tp["C"] = trial.suggest_float("C", 0.05, 10.0, log=True)
-                    elif aid == "decision_tree":
-                        tp["max_depth"] = trial.suggest_int("max_depth", 2, 12)
-                        tp["min_samples_leaf"] = trial.suggest_int("min_samples_leaf", 1, 10)
-                    elif aid == "random_forest":
-                        tp["n_estimators"] = trial.suggest_int("n_estimators", 25, 100, step=15)
-                        tp["max_depth"] = trial.suggest_int("max_depth", 3, 12)
-                    elif aid == "gradient_boosting":
-                        tp["n_estimators"] = trial.suggest_int("n_estimators", 25, 100, step=15)
-                        tp["max_depth"] = trial.suggest_int("max_depth", 2, 6)
-                        tp["learning_rate"] = trial.suggest_float("learning_rate", 0.03, 0.2, log=True)
-                    elif aid == "knn":
-                        tp["n_neighbors"] = trial.suggest_int("n_neighbors", 3, min(15, max(3, len(X_train) // 4)))
-                    elif aid == "svm":
-                        tp["C"] = trial.suggest_float("C", 0.1, 10.0, log=True)
-                    else:
-                        return 0.0
-                    t_pipe = Pipeline([
-                        ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
-                        ("model", make_clf(aid, tp)),
-                    ])
-                    sc = float(np.mean(cross_val_score(
-                        t_pipe, X_train, y_train,
-                        groups=groups_train if strategy == "group_kfold" else None,
-                        cv=skf, scoring="f1_weighted", error_score="raise",
-                    )))
-                    optuna_history.append({"number": trial.number, "params": tp, "score": round(sc, 4), "metric": "f1_weighted"})
-                    return sc
+            def _clf_obj(trial):
+                tp: dict[str, Any] = {}
+                if aid == "logistic_regression":
+                    tp["C"] = trial.suggest_float("C", 0.05, 10.0, log=True)
+                elif aid == "decision_tree":
+                    tp["max_depth"] = trial.suggest_int("max_depth", 2, 12)
+                    tp["min_samples_leaf"] = trial.suggest_int("min_samples_leaf", 1, 10)
+                elif aid == "random_forest":
+                    tp["n_estimators"] = trial.suggest_int("n_estimators", 25, 100, step=15)
+                    tp["max_depth"] = trial.suggest_int("max_depth", 3, 12)
+                elif aid == "gradient_boosting":
+                    tp["n_estimators"] = trial.suggest_int("n_estimators", 25, 100, step=15)
+                    tp["max_depth"] = trial.suggest_int("max_depth", 2, 6)
+                    tp["learning_rate"] = trial.suggest_float("learning_rate", 0.03, 0.2, log=True)
+                elif aid == "knn":
+                    tp["n_neighbors"] = trial.suggest_int("n_neighbors", 3, min(15, max(3, len(X_train) // 4)))
+                elif aid == "svm":
+                    tp["C"] = trial.suggest_float("C", 0.1, 10.0, log=True)
+                else:
+                    return 0.0
+                t_pipe = Pipeline([
+                    ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
+                    ("model", make_clf(aid, tp)),
+                ])
+                sc = float(np.mean(cross_val_score(
+                    t_pipe, X_train, y_train,
+                    groups=groups_train if strategy == "group_kfold" else None,
+                    cv=skf, scoring="f1_weighted", error_score="raise",
+                )))
+                optuna_history.append({"number": trial.number, "params": tp, "score": round(sc, 4), "metric": "f1_weighted"})
+                return sc
 
-                if aid != "naive_bayes":
+            if aid != "naive_bayes":
+                try:
                     study.optimize(_clf_obj, n_trials=int(optuna_trials))
                     best_params = dict(study.best_params or {})
-            except Exception:
-                best_params = {}
+                except Exception as exc:
+                    optuna_error = str(exc)
+                    raise RuntimeError(f"Optuna tuning failed for '{aid}': {exc}") from exc
 
         pipe = Pipeline([
             ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
@@ -576,6 +603,8 @@ def train_clustering_suite(
     random_seed: int = 42,
     optuna_enabled: bool = False,
     optuna_trials: int = 6,
+    prep_configs: dict[str, Any] | None = None,
+    feature_engineering: dict[str, Any] | None = None,
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_clustering",
 ) -> dict[str, Any]:
@@ -592,8 +621,14 @@ def train_clustering_suite(
         raise ValueError("No feature columns available for clustering.")
     num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
     cat_cols = [c for c in feature_cols if c not in num_cols]
-    preprocessor = build_column_transformer(num_cols, cat_cols)
-    X = preprocessor.fit_transform(df[feature_cols])
+    if prep_configs or feature_engineering:
+        from .feature_engineering import FittedFeatures
+        fe_settings = {**(feature_engineering or {}), "problem_type": "clustering", "seed": random_seed}
+        preprocessor = FittedFeatures(num_cols, cat_cols, prep_configs or {}, fe_settings)
+        X = preprocessor.fit_transform(df[feature_cols], None)
+    else:
+        preprocessor = build_column_transformer(num_cols, cat_cols)
+        X = preprocessor.fit_transform(df[feature_cols])
     if len(X) < max(6, n_clusters + 2):
         raise ValueError("Dataset too small for clustering.")
 
@@ -845,16 +880,38 @@ def train_anomaly_suite(
     if unsupported:
         raise ValueError(f"Unsupported anomaly algorithm(s): {unsupported}.")
 
-    def _fit_anom(aid: str, p: dict[str, Any]):
+    # When ground-truth labels are supplied, hold out a stratified evaluation split so
+    # fitting & Optuna tuning NEVER evaluate labeled F1/PR-AUC on the same rows!
+    eval_split_active = False
+    if y_true is not None and len(df) >= 20 and min(int(np.sum(y_true == 0)), int(np.sum(y_true == 1))) >= 2:
+        eval_split_active = True
+        idx_tr_a, idx_ev_a = train_test_split(
+            np.arange(len(df)), test_size=0.25, stratify=y_true, random_state=random_seed
+        )
+        preprocessor.fit(df[feature_cols].iloc[idx_tr_a])
+        X_fit = preprocessor.transform(df[feature_cols].iloc[idx_tr_a])
+        X_ev = preprocessor.transform(df[feature_cols].iloc[idx_ev_a])
+        y_fit_a = y_true[idx_tr_a]
+        y_ev_a = y_true[idx_ev_a]
+    else:
+        X_fit = X
+        X_ev = X
+        y_fit_a = y_true
+        y_ev_a = y_true
+
+    def _fit_anom(aid: str, p: dict[str, Any], use_holdout: bool = False):
         cont = float(p.get("contamination", contamination))
+        X_src = X_fit if (use_holdout and aid != "lof") else X
         if aid == "isolation_forest":
             model = IsolationForest(
                 contamination=cont,
                 n_estimators=int(p.get("n_estimators", 100)),
                 random_state=random_seed,
             )
-            preds = model.fit_predict(X)
-            scores = -model.decision_function(X)
+            model.fit(X_src)
+            X_out = X_ev if (use_holdout and eval_split_active) else X_src
+            preds = model.predict(X_out)
+            scores = -model.decision_function(X_out)
             return True, model, preds, np.asarray(scores, dtype=float)
         if aid == "lof":
             n_nb = max(2, min(int(p.get("n_neighbors", 20)), len(X) - 1))
@@ -865,17 +922,19 @@ def train_anomaly_suite(
         nu_val = max(0.01, min(0.5, float(p.get("nu", cont))))
         gamma_val = p.get("gamma", "scale")
         model = OneClassSVM(nu=nu_val, gamma=gamma_val)
-        preds = model.fit_predict(X)
-        scores = -model.decision_function(X)
+        model.fit(X_src)
+        X_out = X_ev if (use_holdout and eval_split_active) else X_src
+        preds = model.predict(X_out)
+        scores = -model.decision_function(X_out)
         return True, model, preds, np.asarray(scores, dtype=float)
 
-    def _score_anom(preds: np.ndarray, scores: np.ndarray) -> tuple[float, dict[str, float | None]]:
-        if y_true is not None:
+    def _score_anom(preds: np.ndarray, scores: np.ndarray, y_ref: np.ndarray | None = None) -> tuple[float, dict[str, float | None]]:
+        if y_ref is not None:
             y_pred_bin = (preds == -1).astype(int)
-            f1_v = float(f1_score(y_true, y_pred_bin, zero_division=0))
-            pr_v = float(average_precision_score(y_true, scores))
-            prec_v = float(precision_score(y_true, y_pred_bin, zero_division=0))
-            rec_v = float(recall_score(y_true, y_pred_bin, zero_division=0))
+            f1_v = float(f1_score(y_ref, y_pred_bin, zero_division=0))
+            pr_v = float(average_precision_score(y_ref, scores))
+            prec_v = float(precision_score(y_ref, y_pred_bin, zero_division=0))
+            rec_v = float(recall_score(y_ref, y_pred_bin, zero_division=0))
             extra: dict[str, float | None] = {
                 "f1": round(f1_v, 4),
                 "pr_auc": round(pr_v, 4),
@@ -965,8 +1024,8 @@ def train_anomaly_suite(
                         tp["nu"] = trial.suggest_float("nu", 0.01, 0.35)
                         tp["gamma"] = trial.suggest_categorical("gamma", ["scale", "auto"])
                     try:
-                        _, _, p_arr, s_arr = _fit_anom(aid, tp)
-                        sc, _ = _score_anom(p_arr, s_arr)
+                        _, _, p_arr, s_arr = _fit_anom(aid, tp, use_holdout=False)
+                        sc, _ = _score_anom(p_arr, s_arr, y_fit_a if aid != "lof" else y_true)
                     except Exception:
                         sc = -1.0
                     optuna_history.append({"number": trial.number, "params": tp, "score": round(float(sc), 4), "metric": eff_metric})
@@ -975,8 +1034,15 @@ def train_anomaly_suite(
                 study.optimize(_an_obj, n_trials=int(optuna_trials))
                 best_params = dict(study.best_params or {})
 
-            supports_predict, fitted_model, preds, scores = _fit_anom(aid, best_params)
-            obj_score, eval_metrics = _score_anom(preds, scores)
+            use_ho = bool(eval_split_active and aid != "lof")
+            supports_predict, fitted_model, preds, scores = _fit_anom(aid, best_params, use_holdout=use_ho)
+            eval_y_ref = (y_ev_a if use_ho else y_true) if y_true is not None else None
+            obj_score, eval_metrics = _score_anom(preds, scores, eval_y_ref)
+            eval_scope = (
+                "independent_holdout"
+                if use_ho
+                else ("in_sample_transductive" if aid == "lof" else "unsupervised_in_sample")
+            )
             n_anom = int(np.sum(preds == -1))
 
             run_id = ""
@@ -1020,6 +1086,7 @@ def train_anomaly_suite(
                 "score_p95": round(float(np.percentile(scores, 95)), 4),
                 "objective_score": round(float(obj_score), 4),
                 "optimization_metric": eff_metric,
+                "evaluation_scope": eval_scope,
                 "labeled_evaluation": y_true is not None,
                 "metrics": eval_metrics,
                 "hyperparameters": best_params,

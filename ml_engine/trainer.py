@@ -937,21 +937,42 @@ def run_real_training_suite(
 
     emit("Split Dataset", 6, f"Splitting {len(work_df)} rows (strategy={strategy}, fingerprint={fingerprint}, seed={random_seed})")
     rng_split = np.random.default_rng(random_seed)
+    from sklearn.model_selection import GroupShuffleSplit
     idx = np.arange(len(work_df))
-    if shuffle_split and strategy != "timeseries_split":
-        rng_split.shuffle(idx)
     n_test = max(4, int(round(len(work_df) * test_size)))
     n_val = max(4, int(round(len(work_df) * val_size)))
     if n_test + n_val >= len(work_df) - 6:
         n_test = max(2, len(work_df) // 6)
         n_val = max(2, len(work_df) // 6)
-    if strategy == "timeseries_split":
+    if strategy == "group_kfold":
+        # Strict group isolation across train, validation, AND final holdout partitions
+        groups_all = work_df[group_column].to_numpy()
+        unique_groups = np.unique(groups_all)
+        if len(unique_groups) < 3:
+            raise ValueError(f"group_kfold requires at least 3 distinct groups in '{group_column}' for disjoint train/val/holdout (found {len(unique_groups)}).")
+        gss_test = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=random_seed)
+        dev_idx, test_idx = next(gss_test.split(work_df, groups=groups_all))
+        groups_dev_full = groups_all[dev_idx]
+        if len(np.unique(groups_dev_full)) < 2:
+            raise ValueError("group_kfold dev split has < 2 distinct groups; cannot form independent validation split.")
+        val_rel = min(0.45, max(0.1, float(val_size) / max(0.2, 1.0 - float(test_size))))
+        gss_val = GroupShuffleSplit(n_splits=1, test_size=val_rel, random_state=random_seed + 17)
+        tr_pos, va_pos = next(gss_val.split(work_df.iloc[dev_idx], groups=groups_dev_full))
+        train_idx = dev_idx[tr_pos]
+        val_idx = dev_idx[va_pos]
+        # Defensive invariant check: zero group overlap across any partition pair
+        g_tr, g_va, g_te = set(groups_all[train_idx]), set(groups_all[val_idx]), set(groups_all[test_idx])
+        if (g_tr & g_va) or (g_tr & g_te) or (g_va & g_te):
+            raise RuntimeError("Group isolation invariant violated across train/validation/holdout splits.")
+    elif strategy == "timeseries_split":
         # Strictly chronological: oldest rows train, middle validate, newest rows locked holdout
         train_idx = idx[: len(work_df) - n_val - n_test]
         val_idx = idx[len(work_df) - n_val - n_test : len(work_df) - n_test]
         test_idx = idx[len(work_df) - n_test :]
         dev_idx = idx[: len(work_df) - n_test]
     else:
+        if shuffle_split:
+            rng_split.shuffle(idx)
         test_idx = idx[:n_test]
         dev_idx = idx[n_test:]
         val_idx = dev_idx[:n_val]
@@ -991,6 +1012,7 @@ def run_real_training_suite(
         else ("scikit-learn" if _try_import_sklearn() else "unavailable")
     )
     max_diag_rows = 8000 if len(df_dev) > 15000 else len(df_dev)
+    diag_idx: np.ndarray | None = None
     if len(df_dev) > max_diag_rows:
         diag_rng = np.random.default_rng(random_seed + 101)
         diag_idx = np.sort(diag_rng.choice(len(df_dev), size=max_diag_rows, replace=False))
@@ -1004,7 +1026,8 @@ def run_real_training_suite(
 
     from sklearn.model_selection import GroupKFold, KFold, RepeatedKFold, StratifiedKFold, TimeSeriesSplit
     if strategy == "group_kfold":
-        groups_dev = work_df.iloc[dev_idx][group_column].iloc[: len(df_dev_cv)].to_numpy()
+        groups_dev_all = work_df.iloc[dev_idx][group_column].to_numpy()
+        groups_dev = groups_dev_all[diag_idx] if diag_idx is not None else groups_dev_all
         n_groups = int(len(np.unique(groups_dev)))
         if n_groups < eff_cv_folds:
             raise ValueError(f"group_kfold requires at least {eff_cv_folds} distinct groups in '{group_column}' (found {n_groups}).")

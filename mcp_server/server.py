@@ -46,6 +46,25 @@ def _load_job_models(training_job_id: str) -> tuple[TrainingRunRecord, list[dict
     return job, payload.get("models", [])
 
 
+def _load_mcp_df(
+    connection_id: str,
+    schema_name: str,
+    table_name: str,
+    snapshot_id: str | None = None,
+    selected_columns: list[str] | None = None,
+):
+    from backend.app.main import _load_df_from_snapshot
+    with SessionLocal() as db:
+        if snapshot_id:
+            df = _load_df_from_snapshot(db, snapshot_id)
+            if selected_columns:
+                keep = [c for c in selected_columns if c in df.columns]
+                if keep:
+                    df = df[keep]
+            return df
+        return _load_df_from_connection(db, connection_id, schema_name, table_name, selected_columns or None)
+
+
 @mcp.tool()
 def analyze_dataset_metadata(
     connection_id: str,
@@ -53,13 +72,13 @@ def analyze_dataset_metadata(
     target_column: str,
     schema_name: str = "main",
     selected_columns: list[str] | None = None,
+    snapshot_id: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect metadata, missingness, duplicates, skewness/kurtosis, and transparent quality score for the specified dataset."""
-    with SessionLocal() as db:
-        df = _load_df_from_connection(db, connection_id, schema_name, table_name, selected_columns or None)
+    """Inspect metadata, missingness, duplicates, skewness/kurtosis, and transparent quality score for the specified dataset or immutable snapshot."""
+    df = _load_mcp_df(connection_id, schema_name, table_name, snapshot_id=snapshot_id, selected_columns=selected_columns)
     report = profile_dataframe(df, target_column=target_column)
     return enrich_tool_result_with_llm("analyze_dataset_metadata", {
-        "context": {"connection_id": connection_id, "schema_name": schema_name, "table_name": table_name, "target_column": target_column},
+        "context": {"connection_id": connection_id, "schema_name": schema_name, "table_name": table_name, "target_column": target_column, "snapshot_id": snapshot_id or ""},
         "rows": report["rows"],
         "columns": report["columns"],
         "duplicates": report["duplicates"],
@@ -128,22 +147,29 @@ def recommend_validation_strategy(
     table_name: str,
     target_column: str,
     schema_name: str = "main",
+    snapshot_id: str | None = None,
+    time_column: str | None = None,
 ) -> dict[str, Any]:
-    """Recommend CV strategy, fold count, and train/val/test split ratios from the actual dataset size and target type."""
-    with SessionLocal() as db:
-        df = _load_df_from_connection(db, connection_id, schema_name, table_name)
+    """Recommend CV strategy (only backend-supported identifiers), fold count, and split ratios from the actual dataset."""
+    import pandas as _pd
+    df = _load_mcp_df(connection_id, schema_name, table_name, snapshot_id=snapshot_id)
     n_rows = len(df)
-    has_date = any("date" in c.lower() or "time" in c.lower() for c in df.columns)
-    target_is_cat = target_column in df.columns and (df[target_column].dtype == object or df[target_column].nunique() <= 10)
-    if has_date:
-        strategy = "timeseries_cv"
-        reason = "Detected date/time column; time-ordered CV prevents future leakage."
+    is_ordered_time = False
+    if time_column and time_column in df.columns:
+        parsed_t = _pd.to_datetime(df[time_column], errors="coerce").dropna()
+        is_ordered_time = bool(len(parsed_t) >= 10 and parsed_t.is_monotonic_increasing)
+    target_is_cat = target_column in df.columns and (
+        df[target_column].dtype == object or df[target_column].nunique() <= 10
+    )
+    if is_ordered_time:
+        strategy = "timeseries_split"
+        reason = f"Explicit monotonic datetime column '{time_column}' detected; chronological timeseries_split prevents future leakage."
     elif target_is_cat:
         strategy = "stratified_kfold"
-        reason = "Target has discrete classes; stratified folds preserve class balance."
+        reason = "Target has discrete classes; stratified_kfold preserves class balance."
     else:
         strategy = "kfold"
-        reason = "Continuous numeric target; standard shuffled K-Fold is appropriate."
+        reason = "Continuous numeric target; standard shuffled kfold is appropriate."
     cv_folds = 3 if n_rows < 150 else 5 if n_rows < 10000 else 10
     split = {"train_pct": 70, "val_pct": 15, "test_pct": 15} if n_rows >= 200 else {"train_pct": 65, "val_pct": 20, "test_pct": 15}
     return enrich_tool_result_with_llm("recommend_validation_strategy", {
@@ -152,6 +178,7 @@ def recommend_validation_strategy(
         "recommended_cv_folds": cv_folds,
         "recommended_split": split,
         "reason": reason,
+        "snapshot_id": snapshot_id or "",
     })
 
 
@@ -191,32 +218,55 @@ def compare_models_and_select_champion(
     training_job_id: str,
     priority: str = "balanced",
 ) -> dict[str, Any]:
-    """Rank all trained candidates in a job by priority (performance|balanced|explainability|latency) using measured metrics."""
-    _, models = _load_job_models(training_job_id)
-    candidates = [m for m in models if not m.get("isBaseline")]
+    """Rank all trained candidates in a job across any of the 6 ML categories using appropriate metrics & directions."""
+    job, models = _load_job_models(training_job_id)
+    ptype = str(job.problem_type or "regression")
+    candidates = [m for m in models if not m.get("isBaseline")] or list(models)
     if not candidates:
-        raise ValueError(f"No non-baseline models found for job '{training_job_id}'.")
+        raise ValueError(f"No models found for job '{training_job_id}'.")
+
+    def _primary(m: dict[str, Any]) -> tuple[str, float, bool]:
+        mm = m.get("metrics") or {}
+        if ptype == "classification":
+            return "cv_f1_mean", float(mm.get("cv_f1_mean", mm.get("f1", 0.0))), True
+        if ptype == "clustering":
+            return "silhouette", float(m.get("silhouette") if m.get("silhouette") is not None else -1.0), True
+        if ptype == "anomaly_detection":
+            return str(m.get("optimization_metric") or "objective_score"), float(m.get("objective_score", 0.0)), True
+        if ptype == "forecasting":
+            om = str(m.get("optimization_metric") or "rmse")
+            return f"cv_{om}_mean", float(mm.get(f"cv_{om}_mean", mm.get(om, 1e9))), False
+        if ptype == "recommendation":
+            vm = m.get("validation_metrics") or mm
+            om = str(m.get("optimization_metric") or "ndcg_at_k")
+            return om, float(vm.get(om, 0.0)), True
+        # regression
+        return "r2", float(m.get("r2", -999.0)), True
 
     def score(m: dict[str, Any]) -> float:
-        if priority == "explainability":
-            return float(m.get("explainabilityScore", 0))
         if priority == "latency":
-            return -float(m.get("latencyMs", 999))
-        if priority == "performance":
-            return float(m.get("r2", -999))
-        return float(m.get("r2", -999)) - 0.25 * max(0.0, float(m.get("generalizationGap", 0)))
+            return -float(m.get("latencyMs", m.get("durationMs", 999)))
+        _, val, higher_better = _primary(m)
+        signed = val if higher_better else -val
+        if ptype == "regression" and priority == "balanced":
+            signed -= 0.25 * max(0.0, float(m.get("generalizationGap", 0)))
+        return signed
 
     ranked = sorted(candidates, key=score, reverse=True)
     top = ranked[0]
+    m_name, m_val, higher_better = _primary(top)
     return enrich_tool_result_with_llm("compare_models_and_select_champion", {
         "training_job_id": training_job_id,
+        "problem_type": ptype,
         "priority": priority,
-        "recommended_champion": {"name": top["name"], "runId": top["runId"], "r2": top["r2"], "rmse": top["rmse"], "gap": top["generalizationGap"], "health": top["health"]},
+        "metric": m_name,
+        "direction": "maximize" if higher_better else "minimize",
+        "recommended_champion": {"name": top.get("name"), "runId": top.get("runId"), "metric": m_name, "value": m_val},
         "ranking": [
-            {"rank": i + 1, "name": m["name"], "r2": m["r2"], "rmse": m["rmse"], "mae": m["mae"], "gap": m["generalizationGap"], "health": m["health"]}
+            {"rank": i + 1, "name": m.get("name"), "metric": _primary(m)[0], "value": _primary(m)[1]}
             for i, m in enumerate(ranked)
         ],
-        "note": "Human approval required before promoting to Champion or evaluating the locked holdout test split.",
+        "note": "Recommendation only — human approval required before registering/promoting or evaluating locked holdout.",
     })
 
 

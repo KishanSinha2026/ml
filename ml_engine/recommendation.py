@@ -125,17 +125,17 @@ def train_recommendation_suite(
     if not holdout_by_user:
         raise ValueError("No users have >= 2 distinct item interactions for holdout evaluation.")
 
-    # Leakage-safe inner validation split carved STRICTLY from train_mat for Optuna tuning
+    # Always carve an inner validation split STRICTLY from train_mat so tuning AND
+    # candidate comparison NEVER touch final holdout_by_user!
     inner_train_mat = train_mat.copy()
     inner_val_by_user: dict[int, set[int]] = {}
-    if optuna_enabled and int(optuna_trials) >= 2:
-        inner_rng = np.random.default_rng(random_seed + 101)
-        for u_int in range(len(users)):
-            pos_items = np.where(train_mat[u_int] > 0)[0]
-            if len(pos_items) >= 2:
-                pick_i = int(pos_items[int(inner_rng.integers(0, len(pos_items)))])
-                inner_val_by_user[u_int] = {pick_i}
-                inner_train_mat[u_int, pick_i] = 0.0
+    inner_rng = np.random.default_rng(random_seed + 101)
+    for u_int in range(len(users)):
+        pos_items = np.where(train_mat[u_int] > 0)[0]
+        if len(pos_items) >= 2:
+            pick_i = int(pos_items[int(inner_rng.integers(0, len(pos_items)))])
+            inner_val_by_user[u_int] = {pick_i}
+            inner_train_mat[u_int, pick_i] = 0.0
 
     def _fit_scores(aid: str, mat: np.ndarray, p: dict[str, Any] | None = None) -> np.ndarray:
         hp = p or {}
@@ -209,9 +209,15 @@ def train_recommendation_suite(
                 study.optimize(_rec_obj, n_trials=int(optuna_trials))
                 best_params = dict(study.best_params or {})
 
+            # Compare candidates strictly on INNER validation split; evaluate untouched final holdout separately
+            if inner_val_by_user:
+                val_score_mat = _fit_scores(aid, inner_train_mat, best_params)
+                validation_metrics = _eval_topk(users, items, inner_train_mat, val_score_mat, inner_val_by_user, top_k)
+            else:
+                validation_metrics = {}
             score_mat = _fit_scores(aid, train_mat, best_params)
-
-            metrics = _eval_topk(users, items, train_mat, score_mat, holdout_by_user, top_k)
+            holdout_metrics = _eval_topk(users, items, train_mat, score_mat, holdout_by_user, top_k)
+            metrics = holdout_metrics
             pop_order = np.argsort(train_mat.sum(axis=0))[::-1]
             # Sample real Top-K recommendations for up to 5 evaluated users
             sample_recs = []
@@ -283,6 +289,8 @@ def train_recommendation_suite(
                 "runId": run_id,
                 "pyfuncUri": pyfunc_uri,
                 "metrics": metrics,
+                "validation_metrics": validation_metrics,
+                "holdout_metrics": holdout_metrics,
                 "hyperparameters": best_params,
                 "optunaTrials": optuna_history,
                 "optimization_metric": opt_metric,
@@ -291,7 +299,12 @@ def train_recommendation_suite(
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
             })
 
-        results.sort(key=lambda r: (1 if r["isBaseline"] else 0, -r["metrics"][opt_metric], -r["metrics"]["hit_rate_at_k"]))
+        # Rank candidates strictly by INNER validation metrics (never peeking at final holdout!)
+        def _rank_key(r: dict[str, Any]):
+            vm = r.get("validation_metrics") or r["metrics"]
+            return (1 if r["isBaseline"] else 0, -float(vm.get(opt_metric, 0.0)), -float(vm.get("hit_rate_at_k", 0.0)))
+
+        results.sort(key=_rank_key)
         for i, r in enumerate(results):
             r["rank"] = i + 1
     finally:
