@@ -2112,16 +2112,38 @@ def record_inference_feedback(dep_id: str, req: InferenceFeedbackRequest, db: Se
     return {"status": "recorded", "request_id": req.request_id, "actual_value": req.actual_value}
 
 
-@app.get(f"{settings.api_prefix}/monitoring")
-def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name: str = "", db: Session = Depends(get_db)):
-    cfg = db.query(MonitoringConfigEntry).first()
+def _get_or_create_monitoring_config(db: Session, deployment_id: str = "") -> MonitoringConfigEntry:
+    """Returns a deployment-isolated monitoring configuration (never overwrites another deployment's thresholds)."""
+    if deployment_id:
+        cfg = (
+            db.query(MonitoringConfigEntry)
+            .filter(MonitoringConfigEntry.deployment_id == deployment_id)
+            .first()
+        )
+        if not cfg:
+            cfg = MonitoringConfigEntry(
+                id=f"mon-{deployment_id}",
+                deployment_id=deployment_id,
+                psi_threshold=0.2,
+                ks_alpha=0.05,
+                frequency="Daily",
+            )
+            db.add(cfg)
+            db.commit()
+        return cfg
+    cfg = db.query(MonitoringConfigEntry).filter(MonitoringConfigEntry.id == "mon-default").first()
     if not cfg:
-        cfg = MonitoringConfigEntry(id="mon-default", psi_threshold=0.2, ks_alpha=0.05, frequency="Daily")
+        cfg = MonitoringConfigEntry(id="mon-default", deployment_id="", psi_threshold=0.2, ks_alpha=0.05, frequency="Daily")
         db.add(cfg)
         db.commit()
+    return cfg
 
+
+@app.get(f"{settings.api_prefix}/monitoring")
+def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name: str = "", db: Session = Depends(get_db)):
     if deployment_id and not db.get(DeploymentEntry, deployment_id):
         raise HTTPException(404, "Deployment not found.")
+    cfg = _get_or_create_monitoring_config(db, deployment_id)
     lq = db.query(InferenceRequestLog)
     if deployment_id:
         lq = lq.filter(InferenceRequestLog.deployment_id == deployment_id)
@@ -2255,6 +2277,13 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
             "message": "Record at least 5 ground-truth outcomes via POST /deployments/{id}/feedback to evaluate live performance.",
         }
 
+    gt_count = len(gt_rows)
+    gt_coverage = round((gt_count / succ) * 100.0, 2) if succ else None
+    throughput_rpm = None
+    if len(logs) >= 2 and logs[0].created_at and logs[-1].created_at:
+        span_sec = max(1.0, (logs[0].created_at - logs[-1].created_at).total_seconds())
+        throughput_rpm = round((len(logs) / span_sec) * 60.0, 2)
+
     return {
         "deployment_id": deployment_id,
         "config": {"psi_threshold": cfg.psi_threshold, "ks_alpha": cfg.ks_alpha, "frequency": cfg.frequency,
@@ -2268,6 +2297,9 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
             "window_limit": 500,
             "success_rate": round((succ / tot) * 100.0, 2) if tot else None,
             "error_rate": round(((tot - succ) / tot) * 100.0, 2) if tot else None,
+            "throughput_rpm": throughput_rpm,
+            "ground_truth_count": gt_count,
+            "ground_truth_coverage_pct": gt_coverage,
             "p50_latency_ms": round(float(np.percentile(lats, 50)), 2) if lats else None,
             "p95_latency_ms": round(float(np.percentile(lats, 95)), 2) if lats else None,
             "p99_latency_ms": round(float(np.percentile(lats, 99)), 2) if lats else None,
@@ -2284,18 +2316,24 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
 
 @app.post(f"{settings.api_prefix}/monitoring/config")
 def save_monitoring_config(req: MonitoringConfigRequest, db: Session = Depends(get_db)):
-    cfg = db.query(MonitoringConfigEntry).first()
-    if not cfg:
-        cfg = MonitoringConfigEntry(id="mon-default")
-        db.add(cfg)
+    if req.deployment_id and not db.get(DeploymentEntry, req.deployment_id):
+        raise HTTPException(404, "Deployment not found.")
+    cfg = _get_or_create_monitoring_config(db, req.deployment_id or "")
     cfg.psi_threshold = req.psi_threshold
     cfg.ks_alpha = req.ks_alpha
     cfg.frequency = req.frequency
-    cfg.deployment_id = req.deployment_id
+    cfg.deployment_id = req.deployment_id or ""
     cfg.next_run_at = datetime.utcnow() + _INTERVALS[req.frequency] if req.frequency in _INTERVALS else None
     cfg.updated_at = datetime.utcnow()
     db.commit()
-    return {"status": "saved", "next_run_at": cfg.next_run_at, "psi_threshold": cfg.psi_threshold, "frequency": cfg.frequency}
+    return {
+        "status": "saved",
+        "deployment_id": cfg.deployment_id,
+        "next_run_at": cfg.next_run_at,
+        "psi_threshold": cfg.psi_threshold,
+        "ks_alpha": cfg.ks_alpha,
+        "frequency": cfg.frequency,
+    }
 
 
 @app.post(f"{settings.api_prefix}/monitoring/run")
@@ -2332,8 +2370,8 @@ def run_monitoring_check(deployment_id: str = "", db: Session = Depends(get_db))
                     "model_name": str(model_name),
                     "model_version": str(mlflow_info.get("model_version") or ""),
                     "source_training_run_id": str(source_run_id),
-                    "dataset.snapshot_id": mlflow_info["snapshot_id"],
-                    "dataset.snapshot_sha256": mlflow_info["snapshot_sha256"],
+                    "dataset.snapshot_id": str(mlflow_info.get("snapshot_id", "")),
+                    "dataset.snapshot_sha256": str(mlflow_info.get("snapshot_sha256", "")),
                 })
                 mlflow.log_metrics({
                     "lifetime_predictions": float(res["metrics"]["lifetime_predictions"]),
@@ -2361,12 +2399,22 @@ def run_monitoring_check(deployment_id: str = "", db: Session = Depends(get_db))
                 mlflow.log_artifact(str(log_file), artifact_path="logs")
         except Exception as exc:
             raise HTTPException(502, f"Monitoring run failed: {exc}") from exc
-    cfg = db.query(MonitoringConfigEntry).first()
-    if cfg:
-        cfg.last_run_at = datetime.utcnow()
-        cfg.last_status = "completed"
-        db.commit()
+    cfg = _get_or_create_monitoring_config(db, deployment_id)
+    cfg.last_run_at = datetime.utcnow()
+    cfg.last_status = "completed"
+    db.commit()
     return {"monitoring_run_id": monitoring_run_id, "status": res["drift"]["status"], "new_alerts": created, "drift": res["drift"]}
+
+
+@app.post(f"{settings.api_prefix}/monitoring/alerts/{{alert_id}}/resolve")
+def resolve_alert(alert_id: str, db: Session = Depends(get_db)):
+    row = db.query(MonitoringAlertEntry).filter(MonitoringAlertEntry.id == alert_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Monitoring alert not found.")
+    row.status = "Resolved"
+    _audit(db, "monitoring_alert_resolved", "monitoring_alert", alert_id, f"{row.metric} {row.feature}")
+    db.commit()
+    return {"id": alert_id, "status": "Resolved"}
 
 
 @app.post(f"{settings.api_prefix}/monitoring/alerts/{{alert_id}}/ack")
