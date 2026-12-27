@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api, API_BASE, type BackendHealth } from '../services/apiClient';
+import { api, API_BASE, type BackendHealth, type RealTrainResponse, type ClassificationCandidate } from '../services/apiClient';
 import { inferSchemaFromRows } from '../utils/stats';
 import type {
   AIRecommendation,
@@ -54,6 +54,7 @@ export interface AutoMLStore {
 
   selectedSchema: string;
   selectedTable: string;
+  uploadedSnapshot?: { id: string; connection: string; schema: string; table: string };
   addedTables: string[];
   selectedDatasetColumns: string[];
   joins: JoinSpec[];
@@ -114,6 +115,10 @@ export interface AutoMLStore {
   removeDuplicates: boolean;
   imbalanceMethod: ImbalanceMethod;
   featureSelectionMethod: string;
+  selectionK?: number;
+  selectionThreshold?: number;
+  fittedFeatures?: RealTrainResponse['preprocessing_summary'];
+  classificationRun?: { id: string; models: ClassificationCandidate[] };
   featureSelectionPreset: 'max_perf' | 'balanced' | 'explainability' | 'minimal';
   pcaEnabled: boolean;
   pcaComponents: number;
@@ -174,7 +179,7 @@ export interface AutoMLStore {
   deployments: DeploymentRecord[];
   alerts: MonitoringAlert[];
   psiThreshold: number;
-  monitoringFrequency: 'Hourly' | 'Daily' | 'Weekly';
+  monitoringFrequency: 'Manual' | 'Hourly' | 'Daily' | 'Weekly';
 
   // Core backend sync actions
   connectBackend: () => Promise<void>;
@@ -188,6 +193,7 @@ export interface AutoMLStore {
   executeRealTraining: (label?: string) => Promise<void>;
   cancelActiveTraining: () => Promise<void>;
   applyUploadedDataset: (payload: {
+    snapshot_id?: string;
     connection_id: string;
     schema_name: string;
     table_name: string;
@@ -237,7 +243,7 @@ export interface AutoMLStore {
   resetPrepConfigs: () => void;
   setRemoveDuplicates: (v: boolean) => void;
   setImbalanceMethod: (m: ImbalanceMethod) => void;
-  setFeatureSettings: (patch: Partial<Pick<AutoMLStore, 'featureSelectionMethod' | 'featureSelectionPreset' | 'pcaEnabled' | 'pcaComponents'>>) => void;
+  setFeatureSettings: (patch: Partial<Pick<AutoMLStore, 'featureSelectionMethod' | 'featureSelectionPreset' | 'pcaEnabled' | 'pcaComponents' | 'selectionK' | 'selectionThreshold'>>) => void;
   toggleEngineeredFeature: (id: string) => void;
   addEngineeredFeature: (feat: EngineeredFeature) => void;
 
@@ -360,7 +366,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   prepConfigs: DEFAULT_PREP_CONFIGS,
   removeDuplicates: true,
   imbalanceMethod: 'none',
-  featureSelectionMethod: 'Manual + Correlation Review',
+  featureSelectionMethod: 'manual',
   featureSelectionPreset: 'balanced',
   pcaEnabled: false,
   pcaComponents: 5,
@@ -469,7 +475,10 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   refreshExperiments: async () => {
     try {
       const res = await api.listExperiments();
-      const mappedRuns: TrainingRunSnapshot[] = res.runs.map((r) => ({
+      const current = get();
+      const classifier = res.runs.find(r => r.problemType === 'classification' &&
+        r.tableName === current.selectedTable && r.targetColumn === current.targetColumn);
+      const mappedRuns: TrainingRunSnapshot[] = res.runs.filter(r => r.problemType !== 'classification').map((r) => ({
         id: r.id,
         label: r.label,
         createdAt: r.createdAt,
@@ -483,23 +492,25 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         bestR2: r.bestR2,
         bestRmse: r.bestRmse,
         bestMae: r.bestMae,
-        baselineR2: r.models.find((m) => m.isBaseline)?.r2 ?? 0,
+        baselineR2: (r.models as ModelCandidateResult[]).find((m) => m.isBaseline)?.r2 ?? 0,
         generalizationGap: r.generalizationGap,
         cvStd: r.cvStd,
         hyperparameterNotes: `${r.engine} · ${r.hyperparameterNotes} · MLflow=${r.mlflowEnabled}`,
         isDemoReference: false,
-        models: r.models,
+        models: r.models as ModelCandidateResult[],
       }));
-      const latest = mappedRuns[0];
+      const latest = current.mlCategory === 'classification' ? undefined : mappedRuns[0];
+      const completed = current.mlCategory === 'classification' ? !!classifier : !!latest;
       set((s) => ({
         experimentRuns: mappedRuns,
+        classificationRun: classifier ? { id: classifier.id, models: classifier.models as ClassificationCandidate[] } : undefined,
         leaderboardModels: latest?.models ?? [],
         selectedModelId: latest?.models?.some((m) => m.id === s.selectedModelId)
           ? s.selectedModelId
           : latest?.models?.[0]?.id ?? '',
         trainingElapsedMs: latest?.durationMs ?? 0,
-        trainingRunComplete: mappedRuns.length > 0,
-        workflowStatus: mappedRuns.length > 0 ? 'Evaluated' : 'Draft',
+        trainingRunComplete: completed,
+        workflowStatus: completed ? 'Evaluated' : 'Draft',
       }));
     } catch (err) {
       set({ apiError: err instanceof Error ? err.message : String(err) });
@@ -585,26 +596,29 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
     });
 
     try {
-      const supported = s.backendHealth?.supported_algorithms ?? [
-        'linear_regression',
-        'ridge',
-        'lasso',
-        'elastic_net',
-        'decision_tree',
-        'random_forest',
-        'gradient_boosting',
-      ];
+      const health = await api.health();
+      if (health.training_dependency_error) throw new Error(health.training_dependency_error);
+      const classification = s.mlCategory === 'classification';
+      if (!classification && s.mlCategory !== 'regression') throw new Error('This training route supports regression and classification only.');
+      const supported = classification ? health.supported_classifiers : health.supported_algorithms;
+      if (s.splitStrategy !== (classification ? 'stratified_kfold' : 'kfold')) throw new Error('Unsupported validation strategy for the selected task.');
       const validAlgos = s.selectedAlgorithms.filter((a) => supported.includes(a));
-      if (validAlgos.length === 0) {
+      if (!validAlgos.length || validAlgos.length !== s.selectedAlgorithms.length) {
         set({
           isTraining: false,
           activeJobStatus: 'failed',
-          lastTrainError: `No supported algorithms selected. Supported: ${supported.join(', ')}`,
+          lastTrainError: `Unsupported or empty algorithm selection. Available: ${supported.join(', ')}`,
         });
         return;
       }
 
+      const snapshot = s.uploadedSnapshot;
       const startRes = await api.startTraining({
+        classification,
+        snapshot_id: snapshot && snapshot.connection === s.selectedConnectionId &&
+          snapshot.schema === s.selectedSchema && snapshot.table === s.selectedTable &&
+          !s.rowFilterSql.trim() && !s.customSqlMode && s.samplingStrategy === 'none'
+          ? snapshot.id : undefined,
         connection_id: s.selectedConnectionId,
         schema_name: s.selectedSchema,
         table_name: s.selectedTable,
@@ -616,7 +630,11 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         target_column: s.targetColumn,
         excluded_columns: s.excludedColumns,
         prep_configs: s.prepConfigs,
-        feature_engineering: s.featureEng,
+        feature_engineering: {
+          ...s.featureEng, derived: s.engineeredFeatures, selection: s.featureSelectionMethod,
+          k: s.selectionK, threshold: s.selectionThreshold ?? 0,
+          pcaEnabled: s.pcaEnabled, pcaComponents: s.pcaComponents, corrThreshold: s.corrThreshold,
+        },
         algorithms: validAlgos,
         training_mode: s.trainingMode,
         cv_folds: s.cvFolds,
@@ -625,11 +643,11 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         random_seed: s.randomSeed,
         shuffle_split: s.shuffleSplit,
         remove_duplicates: s.removeDuplicates,
-        optuna_enabled: s.optunaEnabled,
+        optuna_enabled: !classification && s.optunaEnabled,
         optuna_trials: s.optunaTrials,
-        optimization_metric: s.optimizationMetric,
+        optimization_metric: classification ? 'cv_f1_mean' : s.optimizationMetric,
         timeout_sec: s.timeoutSec,
-        batch_size: s.batchEnabled ? s.batchSize : 0,
+        batch_size: !classification && s.batchEnabled ? s.batchSize : 0,
         max_batches: s.batchEnabled ? s.maxBatches : 0,
         reg_l1_alpha: s.regL1Alpha,
         reg_l2_lambda: s.regL2Lambda,
@@ -670,6 +688,7 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
               isTraining: false,
               lastTrainError: st.error || ((st.status as string) === 'timed_out' ? 'Training timed out.' : null),
               trainingRunComplete: st.status === 'completed',
+              fittedFeatures: st.result?.preprocessing_summary,
               workflowStatus: st.status === 'completed' ? 'Evaluated' : 'Draft',
             });
             if (st.status === 'completed') {
@@ -744,6 +763,10 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       selectedConnectionId: payload.connection_id,
       selectedSchema: payload.schema_name,
       selectedTable: payload.table_name,
+      fittedFeatures: undefined,
+      uploadedSnapshot: payload.snapshot_id ? {
+        id: payload.snapshot_id, connection: payload.connection_id, schema: payload.schema_name, table: payload.table_name,
+      } : undefined,
       addedTables: [payload.table_name],
       selectedDatasetColumns: payload.columns,
       datasetName: payload.table_name,
@@ -836,6 +859,9 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   setMLCategory: (mlCategory) =>
     set({
       mlCategory,
+      splitStrategy: mlCategory === 'classification' ? 'stratified_kfold' : 'kfold',
+      selectedAlgorithms: mlCategory === 'classification' ? ['logistic_regression', 'random_forest'] :
+        mlCategory === 'regression' ? ['ridge', 'decision_tree', 'random_forest', 'gradient_boosting'] : [],
       paradigm: mlCategory === 'clustering' || mlCategory === 'anomaly_detection' || mlCategory === 'recommendation' ? 'unsupervised' : 'supervised',
     }),
   setTargetColumn: (targetColumn) =>

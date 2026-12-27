@@ -25,40 +25,49 @@ import mlflow
 import numpy as np
 import pandas as pd
 import sklearn
-from sklearn.compose import ColumnTransformer
-from sklearn.dummy import DummyClassifier, DummyRegressor
-from sklearn.ensemble import (
-    GradientBoostingClassifier,
-    GradientBoostingRegressor,
-    HistGradientBoostingRegressor,
-    IsolationForest,
-    RandomForestClassifier,
-    RandomForestRegressor,
-)
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, LogisticRegression, Ridge
-from sklearn.metrics import (
-    accuracy_score,
-    average_precision_score,
-    balanced_accuracy_score,
-    calinski_harabasz_score,
-    confusion_matrix,
-    davies_bouldin_score,
-    f1_score,
-    log_loss,
-    matthews_corrcoef,
-    precision_score,
-    recall_score,
-    roc_auc_score,
-    silhouette_score,
-)
-from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
-from sklearn.naive_bayes import GaussianNB
-from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, LocalOutlierFactor
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import MaxAbsScaler, MinMaxScaler, OneHotEncoder, OrdinalEncoder, RobustScaler, StandardScaler
-from sklearn.svm import OneClassSVM, SVC, SVR
-from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+try:
+    from sklearn.compose import ColumnTransformer
+    from sklearn.dummy import DummyClassifier, DummyRegressor
+    from sklearn.ensemble import (
+        GradientBoostingClassifier,
+        GradientBoostingRegressor,
+        HistGradientBoostingRegressor,
+        IsolationForest,
+        RandomForestClassifier,
+        RandomForestRegressor,
+    )
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, LogisticRegression, Ridge
+    from sklearn.metrics import (
+        accuracy_score,
+        average_precision_score,
+        balanced_accuracy_score,
+        calinski_harabasz_score,
+        confusion_matrix,
+        davies_bouldin_score,
+        f1_score,
+        log_loss,
+        matthews_corrcoef,
+        precision_score,
+        recall_score,
+        roc_auc_score,
+        silhouette_score,
+    )
+    from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+    from sklearn.naive_bayes import GaussianNB
+    from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, LocalOutlierFactor
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import MaxAbsScaler, MinMaxScaler, OneHotEncoder, OrdinalEncoder, RobustScaler, StandardScaler
+    from sklearn.svm import OneClassSVM, SVC, SVR
+    from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+    SKLEARN_ERROR = ""
+except (ImportError, OSError) as exc:
+    SKLEARN_ERROR = str(exc)
+
+
+def require_sklearn():
+    if SKLEARN_ERROR:
+        raise RuntimeError(f"Scikit-learn unavailable: {SKLEARN_ERROR}")
 
 
 SUPPORTED_CLASSIFIERS = {
@@ -152,6 +161,7 @@ def build_column_transformer(
 
 
 def build_sklearn_regressor(algo_id: str, params: dict[str, Any] | None = None, seed: int = 42):
+    require_sklearn()
     p = params or {}
     if algo_id == "linear_regression":
         return LinearRegression()
@@ -189,7 +199,9 @@ def train_classification_suite(
     random_seed: int = 42,
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_classification",
+    feature_engineering=None, prep_configs=None, cancelled=None, progress=None,
 ) -> dict[str, Any]:
+    require_sklearn()
     t0 = time.perf_counter()
     if target_column not in df.columns:
         raise ValueError(f"Target column '{target_column}' not found.")
@@ -251,13 +263,21 @@ def train_classification_suite(
         exp_id = mlflow.create_experiment(mlflow_experiment_name) if exp is None else exp.experiment_id
         mlflow.set_experiment(experiment_id=exp_id)
 
+    from .feature_engineering import FittedFeatures
+    settings = {**(feature_engineering or {}), "problem_type": "classification",
+                "target": target_column, "seed": random_seed}
     for aid, is_base in plan:
+        if cancelled is not None and cancelled.is_set():
+            from .trainer import TrainingCancelledError
+            raise TrainingCancelledError("Classification cancelled")
+        if progress:
+            progress("Classification", 10 + 80 * len(results) // len(plan), aid)
         mt0 = time.perf_counter()
         pipe = Pipeline([
-            ("prep", build_column_transformer(num_cols, cat_cols)),
+            ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
             ("model", make_clf(aid)),
         ])
-        cv_scores = cross_val_score(pipe, X_train, y_train, cv=skf, scoring="f1_weighted")
+        cv_scores = cross_val_score(pipe, X_train, y_train, cv=skf, scoring="f1_weighted", error_score="raise")
         pipe.fit(X_train, y_train)
         y_pred = pipe.predict(X_test)
         y_prob = pipe.predict_proba(X_test) if hasattr(pipe, "predict_proba") else None
@@ -290,13 +310,27 @@ def train_classification_suite(
                 metrics["roc_auc"] = None
                 metrics["pr_auc"] = None
         cm = confusion_matrix(y_test, y_pred).tolist()
+        run_id = model_uri = None
+        if mlflow_tracking_uri:
+            with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as child:
+                run_id = child.info.run_id
+                mlflow.log_metrics({k: v for k, v in metrics.items() if v is not None})
+                mlflow.log_dict({"matrix": cm, "classes": pipe.classes_.tolist()}, "evaluation/confusion.json")
+                mlflow.log_dict(settings, "features/configuration.json")
+                mlflow.log_dict({"predictions": pipe.predict(X_train).tolist(), "split": "training"},
+                                "reference_predictions.json")
+                model_uri = log_mlflow_pyfunc_model({
+                    "model": pipe.named_steps["model"], "preprocessor": pipe.named_steps["prep"],
+                    "feature_columns": feature_cols, "target_column": target_column,
+                }, X_train.head(3).reset_index(drop=True))
         results.append({
             "algorithmId": aid,
+            "runId": run_id, "pyfuncUri": model_uri,
             "name": "Majority Class Baseline" if is_base else SUPPORTED_CLASSIFIERS[aid],
             "isBaseline": is_base,
             "metrics": metrics,
             "confusion_matrix": cm,
-            "classes": [str(c) for c in pipe.classes_],
+            "classes": pipe.classes_.tolist(),
             "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
         })
 
@@ -326,6 +360,7 @@ def train_clustering_suite(
     n_clusters: int = 3,
     random_seed: int = 42,
 ) -> dict[str, Any]:
+    require_sklearn()
     t0 = time.perf_counter()
     try:
         from sklearn.cluster import AgglomerativeClustering, DBSCAN, KMeans, MiniBatchKMeans
@@ -412,6 +447,7 @@ def train_anomaly_suite(
     contamination: float = 0.05,
     random_seed: int = 42,
 ) -> dict[str, Any]:
+    require_sklearn()
     t0 = time.perf_counter()
     excluded = set(excluded_columns or [])
     feature_cols = [c for c in (selected_columns or list(df.columns)) if c in df.columns and c not in excluded]
@@ -484,7 +520,14 @@ def log_mlflow_pyfunc_model(
             if missing:
                 raise ValueError(f"Missing required input feature(s): {', '.join(missing)}")
             X = self._prep.transform(model_input[self._features])
-            return self._model.predict(X)
+            labels = self._model.predict(X)
+            if hasattr(self._model, "predict_proba"):
+                probabilities = self._model.predict_proba(X)
+                return pd.DataFrame({"label": labels, **{
+                    f"probability_{label}": probabilities[:, i]
+                    for i, label in enumerate(self._model.classes_)
+                }})
+            return labels
 
     # Explicitly strip any holdout keys if caller passed them
     clean_bundle = {
@@ -503,6 +546,16 @@ def log_mlflow_pyfunc_model(
         signature=sig,
         input_example=input_example,
     )
+    loaded = mlflow.pyfunc.load_model(info.model_uri)
+    check = loaded.predict(input_example)
+    if loaded.metadata.get_input_schema() != sig.inputs or loaded.metadata.get_output_schema() != sig.outputs:
+        raise ValueError("MLflow signature changed on reload")
+    if isinstance(sample_pred, pd.DataFrame):
+        pd.testing.assert_frame_equal(check, sample_pred, check_exact=False)
+    elif np.issubdtype(np.asarray(sample_pred).dtype, np.number):
+        np.testing.assert_allclose(check, sample_pred, rtol=1e-6, atol=1e-8)
+    else:
+        np.testing.assert_array_equal(check, sample_pred)
     return info.model_uri
 
 

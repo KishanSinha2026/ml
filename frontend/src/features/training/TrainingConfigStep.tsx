@@ -37,7 +37,6 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
     optunaTrials,
     optimizationMetric,
     randomSeed,
-    earlyStopping,
     timeoutSec,
     batchEnabled,
     batchSize,
@@ -106,15 +105,8 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
   };
 
   const algorithms = ALGORITHM_CATALOG.filter((a) => a.category === mlCategory);
-  const supportedList = backendHealth?.supported_algorithms ?? [
-    'linear_regression',
-    'ridge',
-    'lasso',
-    'elastic_net',
-    'decision_tree',
-    'random_forest',
-    'gradient_boosting',
-  ];
+  const classification = mlCategory === 'classification';
+  const supportedList = (classification ? backendHealth?.supported_classifiers : mlCategory === 'regression' ? backendHealth?.supported_algorithms : []) ?? [];
   const activeSupportedSelected = selectedAlgorithms.filter((id) => supportedList.includes(id));
   const totalRows = datasetRows.length;
   const trainRows = Math.round((totalRows * trainPct) / 100);
@@ -149,6 +141,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         recommended_split: { train_pct: number; val_pct: number; test_pct: number };
         reason: string;
       };
+      if (r.recommended_strategy !== 'kfold') throw new Error(`Suggested ${r.recommended_strategy} is unavailable for regression. No settings applied.`);
       setTrainingSettings({
         splitStrategy: r.recommended_strategy,
         cvFolds: r.recommended_cv_folds,
@@ -201,6 +194,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         reasons: string[];
       };
       const p = r.parameters;
+      if (p.split_strategy !== 'kfold') throw new Error(`Suggested ${p.split_strategy} is unavailable for regression. No settings applied.`);
       setTrainingSettings({
         splitStrategy: p.split_strategy,
         cvFolds: p.cv_folds,
@@ -420,7 +414,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
       <div className="space-y-2.5">
         <div className="flex items-center justify-between flex-wrap gap-2">
           <h3 className="text-[13.5px] font-semibold text-[#0F172A]">
-            Candidate Algorithms ({mlCategory.replace('_', ' ')}) · {activeSupportedSelected.length} selected + Mean Baseline
+            Candidate Algorithms ({mlCategory.replace('_', ' ')}) · {activeSupportedSelected.length} selected + {baselineLabel}
           </h3>
           <Badge tone="green">Automatic Baseline Included</Badge>
         </div>
@@ -565,14 +559,14 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
                 onChange={(e) => setTrainingSettings({ splitStrategy: e.target.value as SplitStrategy })}
                 className="w-full px-3 py-2 border border-[#E2E8F0] rounded-[8px] text-[12.5px] bg-white focus:outline-none focus:border-[#2563EB]"
               >
-                <option value="kfold">K-Fold Cross-Validation</option>
-                <option value="stratified_kfold">Stratified K-Fold</option>
-                <option value="group_kfold">Group K-Fold</option>
-                <option value="timeseries_cv">Time-Series CV</option>
-                <option value="random">Random Holdout Split</option>
-                <option value="stratified">Stratified Holdout</option>
-                <option value="group">Group-aware Split</option>
-                <option value="time">Time-based Split</option>
+                <option disabled={classification} value="kfold">K-Fold Cross-Validation</option>
+                <option disabled={!classification} value="stratified_kfold">Stratified K-Fold</option>
+                <option disabled value="group_kfold">Group K-Fold</option>
+                <option disabled value="timeseries_cv">Time-Series CV</option>
+                <option disabled value="random">Random Holdout Split</option>
+                <option disabled value="stratified">Stratified Holdout</option>
+                <option disabled value="group">Group-aware Split</option>
+                <option disabled value="time">Time-based Split</option>
               </select>
             </div>
             <div>
@@ -688,7 +682,8 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
             <label className="inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer">
               <input
                 type="checkbox"
-                checked={optunaEnabled}
+                disabled={classification || !backendHealth?.optuna_available}
+                checked={!classification && optunaEnabled}
                 onChange={(e) => setTrainingSettings({ optunaEnabled: e.target.checked })}
               />
               Optuna Enabled
@@ -722,10 +717,10 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
           <label className="inline-flex items-center gap-2 text-[12px] text-slate-700 cursor-pointer">
             <input
               type="checkbox"
-              checked={earlyStopping}
+              disabled checked={false}
               onChange={(e) => setTrainingSettings({ earlyStopping: e.target.checked })}
             />
-            Enable early stopping & Optuna median pruning
+            Early stopping and median pruning unavailable
           </label>
 
           {/* Batch-Wise Out-of-Core Training Controls */}
@@ -734,7 +729,8 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
               <label className="inline-flex items-center gap-2 text-[12px] font-semibold text-[#0F172A] cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={batchEnabled}
+                  disabled={classification}
+                  checked={!classification && batchEnabled}
                   onChange={(e) => setTrainingSettings({ batchEnabled: e.target.checked })}
                   className="accent-[#2563EB]"
                 />
@@ -791,9 +787,10 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
             </div>
             <div className="grid grid-cols-2 gap-2">
               {COMPUTE_PROFILES.map((cp) => {
-                const active = computeProfile === cp.id;
+                const active = false;
                 return (
                   <button
+                    disabled title="Resource allocation is managed by the local runtime"
                     key={cp.id}
                     type="button"
                     onClick={() => setTrainingSettings({ computeProfile: cp.id })}

@@ -18,20 +18,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.decomposition import PCA
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-from sklearn.feature_selection import (
-    RFE,
-    SelectKBest,
-    VarianceThreshold,
-    f_classif,
-    f_regression,
-    mutual_info_classif,
-    mutual_info_regression,
-)
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import Lasso, LogisticRegression
-from sklearn.preprocessing import StandardScaler
 
 
 # ---------- 1. Restricted Safe Expression Parser (NO eval/exec) ----------
@@ -147,7 +133,7 @@ def validate_and_apply_expression(
         "max": round(float(valid.max()), 4) if len(valid) else None,
         "mean": round(float(valid.mean()), 4) if len(valid) else None,
         "sample_values": [round(float(v), 4) for v in valid.head(5).tolist()],
-        "leakage_safe": True,
+        "direct_target_reference": False,
     }
     return ser, meta
 
@@ -170,6 +156,18 @@ def run_feature_selection(
     if target_column not in df.columns:
         raise ValueError(f"Target column '{target_column}' not found in dataset.")
 
+    try:
+        from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+        from sklearn.feature_selection import (
+            RFE, SelectKBest, VarianceThreshold,
+            f_classif, f_regression, mutual_info_classif, mutual_info_regression,
+        )
+        from sklearn.impute import SimpleImputer
+        from sklearn.linear_model import Lasso, LogisticRegression
+        from sklearn.preprocessing import StandardScaler
+    except ImportError as exc:
+        raise RuntimeError(f"scikit-learn unavailable in this OS environment: {exc}") from exc
+
     t0 = time.perf_counter()
     excl = set(excluded_columns or [])
     num_cols = [c for c in df.columns if c != target_column and c not in excl and pd.api.types.is_numeric_dtype(df[c])]
@@ -180,6 +178,8 @@ def run_feature_selection(
     if len(sub) < 12:
         raise ValueError("Insufficient rows (minimum 12) for feature selection.")
 
+    if sub[num_cols].isna().all().any():
+        raise ValueError("Remove all-missing columns before selection")
     X_raw = SimpleImputer(strategy="median").fit_transform(sub[num_cols])
     y = sub[target_column].to_numpy()
     is_cls = problem_type == "classification"
@@ -214,9 +214,9 @@ def run_feature_selection(
     elif method == "select_k_best":
         fn = f_classif if is_cls else f_regression
         sel = SelectKBest(score_func=fn, k=eff_k).fit(X_raw, y)
-        raw_scores = np.nan_to_num(sel.scores_, nan=0.0, posinf=0.0, neginf=0.0)
+        raw_scores = sel.scores_
         for col, sc, keep in zip(num_cols, raw_scores, sel.get_support()):
-            scores[col] = round(float(sc), 4)
+            scores[col] = round(float(sc), 4) if np.isfinite(sc) else None
             if keep:
                 selected.append(col)
         evidence = f"SelectKBest({'f_classif' if is_cls else 'f_regression'}, k={eff_k})."
@@ -225,7 +225,7 @@ def run_feature_selection(
         mi = fn(X_raw, y, random_state=random_seed)
         ranked = sorted(zip(num_cols, mi), key=lambda p: p[1], reverse=True)
         for col, sc in ranked:
-            scores[col] = round(float(sc), 4)
+            scores[col] = round(float(sc), 4) if np.isfinite(sc) else None
         selected = [col for col, _ in ranked[:eff_k]]
         evidence = f"Mutual information ({'classification' if is_cls else 'regression'}) top-{eff_k} features."
     elif method == "rfe":
@@ -291,6 +291,12 @@ def compute_pca_preview(
     variance_threshold: float | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    try:
+        from sklearn.decomposition import PCA
+        from sklearn.impute import SimpleImputer
+        from sklearn.preprocessing import StandardScaler
+    except ImportError as exc:
+        raise RuntimeError(f"scikit-learn unavailable in this OS environment: {exc}") from exc
     excl = set(excluded_columns or [])
     num_cols = [c for c in df.columns if c != target_column and c not in excl and pd.api.types.is_numeric_dtype(df[c])]
     if len(num_cols) < 2:
@@ -320,3 +326,109 @@ def compute_pca_preview(
         "total_explained_pct": cum[-1] if cum else 0.0,
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),
     }
+
+
+from sklearn.base import BaseEstimator, TransformerMixin
+
+
+class FittedFeatures(TransformerMixin, BaseEstimator):
+    """Fold-local transformations persisted with the trained estimator."""
+
+    def __init__(self, numeric, categorical, config, settings):
+        self.numeric = numeric
+        self.categorical = categorical
+        self.config = config
+        self.settings = settings
+
+    def _derive(self, frame):
+        df = frame.copy()
+        fe = self.settings
+        num_cols = self.numeric
+        cand_cols = self.numeric + self.categorical
+        for item in fe.get("derived", []):
+            if item.get("enabled", True):
+                name = item["name"].strip()
+                df[name], _ = validate_and_apply_expression(df, name, item["formula"], fe.get("target", ""))
+        fe_notes = []
+        if fe.get("domainDerivedEnabled"):
+            dm = fe.get("domainDerivedMethod", "none")
+            if dm == "missing_count" and cand_cols:
+                df["_fe_missing_count"] = df[cand_cols].isna().sum(axis=1).astype(float)
+                fe_notes.append("domain:missing_count")
+            elif dm == "row_stats" and len(num_cols) >= 2:
+                df["_fe_num_mean"] = df[num_cols].mean(axis=1)
+                df["_fe_num_std"] = df[num_cols].std(axis=1).fillna(0.0)
+                fe_notes.append("domain:row_stats")
+        if fe.get("featureInteractionsEnabled") and len(num_cols) >= 2:
+            im = fe.get("featureInteractionsMethod", "none")
+            a, b = num_cols[0], num_cols[1]
+            if im == "products":
+                df[f"_fe_{a}_x_{b}"] = pd.to_numeric(df[a], errors="coerce") * pd.to_numeric(df[b], errors="coerce")
+                fe_notes.append(f"interact:product({a},{b})")
+            elif im == "ratios":
+                denom = pd.to_numeric(df[b], errors="coerce").replace(0, np.nan)
+                df[f"_fe_{a}_div_{b}"] = pd.to_numeric(df[a], errors="coerce") / denom
+                fe_notes.append(f"interact:ratio({a},{b})")
+        if fe.get("numericalTransformsEnabled") and fe.get("numericalTransformsMethod") == "sqrt":
+            for c in num_cols:
+                df[c] = np.sqrt(np.maximum(0.0, pd.to_numeric(df[c], errors="coerce")))
+            fe_notes.append("num:sqrt")
+        elif fe.get("numericalTransformsEnabled") and fe.get("numericalTransformsMethod") == "power_sq":
+            for c in num_cols:
+                df[c] = np.square(pd.to_numeric(df[c], errors="coerce"))
+            fe_notes.append("num:power_sq")
+
+        return df
+
+    def fit(self, frame, y):
+        self.n_features_in_ = frame.shape[1]
+        from .trainer import _FoldPreprocessor
+        derived = self._derive(frame)
+        extra = [col for col in derived if col not in frame]
+        self.encoder = _FoldPreprocessor(self.numeric + extra, self.categorical, self.config)
+        matrix = self.encoder.fit_transform(derived)
+        self.stats = self.encoder.stats
+        self.encoded_names = list(self.encoder.output_feature_names)
+        if not self.encoded_names or not np.isfinite(matrix).all():
+            raise ValueError("No usable finite features after encoding")
+        self.indices = list(range(matrix.shape[1]))
+        fe = self.settings
+        method = fe.get("selection", "none")
+        if method == "none" and fe.get("featureSelectionEnabled"):
+            method = fe.get("featureSelectionMethod")
+            if method == "variance":
+                method = "variance_threshold"
+        self.selection = None
+        if method not in ("none", "manual"):
+            encoded = pd.DataFrame(matrix, columns=self.encoded_names)
+            target = "__selection_target__"
+            while target in encoded:
+                target += "_"
+            encoded[target] = np.asarray(y)
+            self.selection = run_feature_selection(
+                encoded, target, method, problem_type=fe.get("problem_type", "regression"), k=fe.get("k"), threshold=fe.get("threshold", 0.0),
+                corr_threshold=fe.get("corrThreshold", 0.85), random_seed=fe.get("seed", 42),
+            )
+            self.indices = [self.encoded_names.index(n) for n in self.selection["selected_features"]]
+        if not self.indices:
+            raise ValueError("Feature selection removed all features")
+        self.selected_names = [self.encoded_names[i] for i in self.indices]
+        self.output_feature_names = self.selected_names
+        self.pca = None
+        if fe.get("pcaEnabled"):
+            from sklearn.decomposition import PCA
+            n = int(fe["pcaComponents"])
+            if not 1 <= n <= min(len(frame), len(self.indices)):
+                raise ValueError("PCA components exceed fold rows or selected feature count")
+            self.pca = PCA(n_components=n, svd_solver="full").fit(matrix[:, self.indices])
+            if not np.isfinite(self.pca.explained_variance_ratio_).all():
+                raise ValueError("PCA requires nonconstant features")
+            self.output_feature_names = [f"PC{i+1}" for i in range(n)]
+        return self
+
+    def transform(self, frame):
+        matrix = self.encoder.transform(self._derive(frame))[:, self.indices]
+        return self.pca.transform(matrix) if self.pca is not None else matrix
+
+    def fit_transform(self, frame, y):
+        return self.fit(frame, y).transform(frame)

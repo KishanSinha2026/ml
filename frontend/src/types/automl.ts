@@ -273,7 +273,6 @@ export interface ModelCandidateResult {
   durationMs: number;
   modelSizeKb: number;
   latencyMs: number;
-  explainabilityScore: number;
   hyperparameters: Record<string, string | number | boolean>;
   foldScores: number[];
   biasProxy: number;

@@ -54,6 +54,7 @@ export function ExperimentComparisonView() {
               { label: 'Generalization Gap', prev: previous.generalizationGap, curr: latest.generalizationGap, higherBetter: false, d: 2 },
               { label: 'CV Stability (Std)', prev: previous.cvStd, curr: latest.cvStd, higherBetter: false, d: 3 },
             ].map((m) => {
+              if (m.curr == null || m.prev == null) return null;
               const diff = m.curr - m.prev;
               const improved = m.higherBetter ? diff > 0 : diff < 0;
               return (
@@ -107,8 +108,8 @@ export function ExperimentComparisonView() {
                   <td className="px-2.5 py-2.5 font-mono">{run.datasetVersion}</td>
                   <td className="px-2.5 py-2.5 font-mono">{run.featureCount}</td>
                   <td className="px-2.5 py-2.5 font-medium">{run.bestModel}</td>
-                  <td className="px-2.5 py-2.5 text-right font-mono font-bold text-[#2563EB]">{run.bestR2.toFixed(3)}</td>
-                  <td className="px-2.5 py-2.5 text-right font-mono">{run.bestRmse.toFixed(2)}</td>
+                  <td className="px-2.5 py-2.5 text-right font-mono font-bold text-[#2563EB]">{run.bestR2?.toFixed(3) ?? 'N/A'}</td>
+                  <td className="px-2.5 py-2.5 text-right font-mono">{run.bestRmse?.toFixed(2) ?? 'N/A'}</td>
                   <td className="px-2.5 py-2.5 text-right font-mono">{run.generalizationGap.toFixed(2)}</td>
                   <td className="px-2.5 py-2.5 font-mono text-slate-600">{run.durationMs} ms</td>
                   <td className="px-3 py-2.5 text-[11px] text-slate-600 max-w-[260px] truncate">{run.hyperparameterNotes}</td>

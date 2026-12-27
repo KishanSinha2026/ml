@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import io
 import json
-import pickle
+from typing import Literal
+import httpx
 import re
 import sys
 import threading
 import time
+import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +37,7 @@ from ml_engine.trainer import (
     SUPPORTED_ALGORITHMS,
     TrainingCancelledError,
     TrainingTimeoutError,
-    _try_import_sklearn,
     evaluate_artifact_on_holdout,
-    predict_from_artifact,
     run_real_training_suite,
 )
 
@@ -52,13 +52,12 @@ from .core.security import (
     verify_artifact_integrity,
 )
 from ml_engine.sklearn_engine import (
+    SKLEARN_ERROR,
     SUPPORTED_ANOMALY_MODELS,
     SUPPORTED_CLASSIFIERS,
     SUPPORTED_CLUSTERERS,
-    SUPPORTED_SKLEARN_REGRESSORS,
     get_library_versions,
     train_anomaly_suite,
-    train_classification_suite,
     train_clustering_suite,
 )
 from ml_engine.trainer import compute_dataset_fingerprint
@@ -77,7 +76,7 @@ from .models.entities import (
     TrainingRunRecord,
 )
 from .services.llm_service import ask_llm_with_context, generate_llm_recommendations, get_llm_status
-from .services.mlflow_service import get_mlflow_status
+from .services.mlflow_service import get_mlflow_status, register_mlflow_model
 from .services.mlflow_serving import serving_manager
 from ml_engine.feature_engineering import (
     SUPPORTED_SELECTION_METHODS,
@@ -118,9 +117,19 @@ def _load_df_from_snapshot(db: Session, snapshot_id: str) -> pd.DataFrame:
     snap_path = SNAPSHOTS_DIR / f"{snapshot_id}.csv.gz"
     if not snap_path.exists():
         raise ValueError(f"Immutable snapshot file missing for '{snapshot_id}'.")
-    if snap.fingerprint_sha256 and len(snap.fingerprint_sha256) == 64:
-        verify_artifact_integrity(snap_path, snap.fingerprint_sha256)
-    return pd.read_csv(snap_path, compression="gzip")
+    if not snap.fingerprint_sha256 or len(snap.fingerprint_sha256) != 64:
+        raise ValueError("Snapshot has no valid checksum.")
+    verify_artifact_integrity(snap_path, snap.fingerprint_sha256)
+    schema = json.loads(snap.dtypes_json or "{}")
+    dates = [key for key, dtype in schema.items() if dtype.startswith("datetime")]
+    frame = pd.read_csv(snap_path, compression="gzip", parse_dates=dates or False,
+                        dtype={k: v for k, v in schema.items() if k not in dates},
+                        float_precision="round_trip")
+    if schema and list(frame) != list(schema):
+        raise ValueError("Snapshot columns differ from the saved schema.")
+    if frame.shape != (snap.row_count, snap.column_count):
+        raise ValueError("Snapshot dimensions do not match its recorded schema.")
+    return frame
 
 
 def _df_to_records(df: pd.DataFrame) -> list[dict[str, Any]]:
@@ -220,6 +229,7 @@ def _load_df_from_connection(
 def _ensure_schema_columns() -> None:
     """Adds new backwards-compatible columns on existing SQLite/Postgres databases."""
     additions = {
+        "dataset_versions": [("dtypes_json", "TEXT DEFAULT '{}'")],
         "deployments": [
             ("serving_uri", "TEXT DEFAULT ''"),
             ("model_uri", "TEXT DEFAULT ''"),
@@ -229,19 +239,33 @@ def _ensure_schema_columns() -> None:
             ("last_health_check_at", "TIMESTAMP"),
         ],
         "inference_logs": [
+            ("registered_model_id", "VARCHAR(64) DEFAULT ''"),
+            ("prediction_json", "TEXT DEFAULT '{}'"),
             ("actual_value", "REAL"),
+            ("actual_json", "TEXT"),
             ("ground_truth_at", "TIMESTAMP"),
         ],
         "monitoring_configurations": [
+            ("duration_ms", "INTEGER"),
             ("last_run_at", "TIMESTAMP"),
             ("next_run_at", "TIMESTAMP"),
             ("last_status", "VARCHAR(32) DEFAULT 'never_run'"),
             ("last_error", "TEXT DEFAULT ''"),
         ],
     }
-    insp = inspect(engine)
-    existing_tables = set(insp.get_table_names())
     with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            conn.execute(text("SELECT pg_advisory_xact_lock(77200401)"))
+        elif conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        conn.execute(text("CREATE TABLE IF NOT EXISTS automl_schema_versions "
+                          "(revision VARCHAR(64) PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"))
+        revision = "001_mlflow_runtime_lineage"
+        if conn.execute(text("SELECT revision FROM automl_schema_versions WHERE revision=:rev"),
+                        {"rev": revision}).first():
+            return
+        insp = inspect(conn)
+        existing_tables = set(insp.get_table_names())
         for tbl, cols in additions.items():
             if tbl not in existing_tables:
                 continue
@@ -249,6 +273,21 @@ def _ensure_schema_columns() -> None:
             for cname, ctype in cols:
                 if cname not in present:
                     conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {cname} {ctype}"))
+
+        # Classification has no regression metrics. Preserve old rows and indexes.
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+        operations = Operations(MigrationContext.configure(conn))
+        for table, prefix in (("training_jobs", "best_"), ("registered_model_references", "")):
+            fields = {prefix + metric for metric in ("r2", "rmse", "mae")}
+            required = [col for col in inspect(conn).get_columns(table)
+                        if col["name"] in fields and not col["nullable"]]
+            if required:
+                with operations.batch_alter_table(table) as batch:
+                    for col in required:
+                        batch.alter_column(col["name"], existing_type=col["type"], nullable=True)
+        conn.execute(text("INSERT INTO automl_schema_versions (revision, applied_at) VALUES (:rev, :at)"),
+                     {"rev": revision, "at": datetime.utcnow()})
 
 
 def _create_immutable_snapshot(
@@ -263,7 +302,7 @@ def _create_immutable_snapshot(
     snap_id = f"snap_{uuid.uuid4().hex[:10]}"
     _, sha = _save_immutable_snapshot_file(snap_id, df)
     db.add(DatasetSnapshot(
-        id=snap_id,
+        dtypes_json=json.dumps(df.dtypes.astype(str).to_dict()), id=snap_id,
         name=f"{table_name}_auto",
         version="v1.0",
         connection_id=connection_id,
@@ -279,14 +318,91 @@ def _create_immutable_snapshot(
     return snap_id, sha
 
 
+_INTERVALS = {"Hourly": timedelta(hours=1), "Daily": timedelta(days=1), "Weekly": timedelta(days=7)}
+_monitor_stop = threading.Event()
+_monitor_thread = None
+
+
+def _monitor_tick():
+    # Coalesce overdue intervals into one run. Compare-and-swap prevents two
+    # workers claiming the same due time, including after a restart.
+    with SessionLocal() as db:
+        now = datetime.utcnow()
+        for dep in db.query(DeploymentEntry).filter_by(status="Running").all():
+            health = serving_manager.check_health(dep.id)
+            if not health["running"]:
+                dep.status = "Unhealthy"
+                dep.last_error = health.get("reason", "MLflow ping failed")
+            dep.last_health_check_at = now
+        db.commit()
+        for cfg in db.query(MonitoringConfigEntry).filter(MonitoringConfigEntry.next_run_at <= now).all():
+            interval = _INTERVALS.get(cfg.frequency)
+            if not interval:
+                continue
+            due, key, deployment = cfg.next_run_at, cfg.id, cfg.deployment_id
+            claimed = db.query(MonitoringConfigEntry).filter_by(id=key, next_run_at=due).update(
+                {"next_run_at": now + interval, "last_status": "running", "last_error": ""},
+                synchronize_session=False)
+            db.commit()
+            if not claimed:
+                continue
+            started = time.monotonic()
+            try:
+                summary = run_monitoring_check(deployment or "", db)
+                status, error = "completed", ""
+            except Exception as exc:
+                db.rollback()
+                summary = {}
+                status, error = "failed", str(exc)[:1500]
+                logging.exception("Scheduled monitoring failed for %s", key)
+            duration = round((time.monotonic() - started) * 1000)
+            _audit(db, "scheduled_monitoring", "monitoring_config", key, json.dumps({
+                "scheduled_for": due.isoformat(), "deployment_id": deployment,
+                "status": status, "duration_ms": duration, "error": error,
+                "monitoring_run_ids": summary.get("monitoring_run_ids") or
+                    ([summary["monitoring_run_id"]] if summary.get("monitoring_run_id") else []),
+                "window_limit": 500,
+            }))
+            db.query(MonitoringConfigEntry).filter_by(id=key).update({
+                "last_status": status, "last_error": error, "last_run_at": datetime.utcnow(),
+                "duration_ms": duration,
+            })
+            db.commit()
+
+
+def _monitor_loop():
+    while not _monitor_stop.wait(5):
+        try:
+            _monitor_tick()
+        except Exception:
+            logging.exception("Monitoring scheduler tick failed")
+
+
 @app.on_event("startup")
 def on_startup():
+    global _monitor_thread
     Base.metadata.create_all(bind=engine)
     _ensure_schema_columns()
+    with SessionLocal() as db:
+        for dep in db.query(DeploymentEntry).all():
+            if dep.serving_mode != "mlflow_models_serve" or dep.status in ("Running", "Starting", "Stopping"):
+                dep.status = "Stopped"
+                dep.last_error = "Runtime not verified after restart; explicit restart required."
+                dep.serving_pid = dep.serving_port = None
+                dep.serving_uri = ""
+        db.commit()
+
+
+    _monitor_stop.clear()
+    _monitor_thread = threading.Thread(target=_monitor_loop, daemon=True, name="monitoring")
+    _monitor_thread.start()
 
 
 @app.on_event("shutdown")
 def on_shutdown():
+    _monitor_stop.set()
+    if _monitor_thread:
+        _monitor_thread.join()
     serving_manager.stop_all()
 
 
@@ -403,7 +519,7 @@ class CreateDeploymentRequest(BaseModel):
     name: str
     environment: str = "Staging"
     deployment_type: str = "REST API"
-    serving_mode: str = "mlflow_models_serve"
+    serving_mode: Literal["mlflow_models_serve"] = "mlflow_models_serve"
     compute_profile: str = "small"
     rate_limit_rpm: int = Field(120, ge=1, le=10000)
     timeout_sec: int = Field(30, ge=1, le=300)
@@ -415,7 +531,7 @@ class RollbackDeploymentRequest(BaseModel):
 
 class InferenceFeedbackRequest(BaseModel):
     request_id: str
-    actual_value: float
+    actual_value: float | int | str
 
 
 class ValidateExpressionRequest(BaseModel):
@@ -462,7 +578,7 @@ class MonitoringConfigRequest(BaseModel):
     target_column: str = ""
     psi_threshold: float = 0.2
     ks_alpha: float = 0.05
-    frequency: str = "Daily"
+    frequency: Literal["Manual", "Hourly", "Daily", "Weekly"] = "Daily"
 
 
 class McpInvokeRequest(BaseModel):
@@ -474,7 +590,7 @@ class McpInvokeRequest(BaseModel):
 
 @app.get(f"{settings.api_prefix}/health")
 def health():
-    engine_name = "sklearn" if _try_import_sklearn() else "numpy_deterministic"
+    engine_name = "unavailable" if SKLEARN_ERROR else "sklearn"
     llm_status = get_llm_status()
     return {
         "status": "ok",
@@ -485,7 +601,9 @@ def health():
         "llm_provider": llm_status["provider"],
         "mode": engine_name,
         "optuna_available": OPTUNA_AVAILABLE,
-        "supported_algorithms": list(SUPPORTED_ALGORITHMS.keys()),
+        "supported_algorithms": [] if SKLEARN_ERROR else list(SUPPORTED_ALGORITHMS.keys()),
+        "supported_classifiers": [] if SKLEARN_ERROR else list(SUPPORTED_CLASSIFIERS),
+        "training_dependency_error": SKLEARN_ERROR or None,
         "sklearn_available": engine_name == "sklearn",
         "serving_mode": settings.serving_deployment_mode,
         "public_base_url": settings.public_base_url,
@@ -585,7 +703,7 @@ async def upload_csv_dataset(file: UploadFile = File(...), table_name: str = For
     _, snap_sha256 = _save_immutable_snapshot_file(sid, df)
     db.add(
         DatasetSnapshot(
-            id=sid,
+            dtypes_json=json.dumps(df.dtypes.astype(str).to_dict()), id=sid,
             name=safe_tname,
             description=f"Uploaded CSV: {filename}",
             connection_id=conn_rec.id,
@@ -780,7 +898,7 @@ def create_snapshot(req: DatasetSnapshotRequest, db: Session = Depends(get_db)):
     snap_path, snap_sha256 = _save_immutable_snapshot_file(sid, df)
     db.add(
         DatasetSnapshot(
-            id=sid, name=req.name, description=req.description, connection_id=req.connection_id,
+            dtypes_json=json.dumps(df.dtypes.astype(str).to_dict()), id=sid, name=req.name, description=req.description, connection_id=req.connection_id,
             schema_name=req.schema_name, table_name=req.table_name, version=ver, row_count=len(df),
             column_count=len(df.columns), selected_columns_json=json.dumps(list(df.columns)),
             joins_json=json.dumps(req.joins), row_filter_sql=req.row_filter_sql, custom_sql=req.custom_sql,
@@ -922,6 +1040,62 @@ def llm_ask(req: LlmAskRequest, db: Session = Depends(get_db)):
 
 # ---------- Training Jobs (Optuna + Full MLflow Logging + Cancellation + Timeout) ----------
 
+def _tag_training_snapshot(result, snap_id, checksum):
+    result.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=checksum)
+    if result.get("mlflow_enabled"):
+        client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
+        for rid in [result["parent_run_id"], *(m["runId"] for m in result["models"])]:
+            client.set_tag(rid, "dataset.snapshot_id", snap_id)
+            client.set_tag(rid, "dataset.snapshot_sha256", checksum)
+
+
+def _training_snapshot(db, req):
+    if req.snapshot_id:
+        df = _load_df_from_snapshot(db, req.snapshot_id)
+        snap_id = req.snapshot_id
+        snap_rec = db.get(DatasetSnapshot, snap_id)
+        if (snap_rec.connection_id, snap_rec.table_name) != (req.connection_id, req.table_name):
+            raise ValueError("Snapshot does not belong to the selected data source.")
+        snap_sha = snap_rec.fingerprint_sha256
+    else:
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name, req.selected_columns or None, req.row_filter_sql or None, req.custom_sql or None, req.sample_size or None)
+        snap_id, snap_sha = _create_immutable_snapshot(db, req.connection_id, req.schema_name, req.table_name, df, req.selected_columns or None, req.row_filter_sql or "")
+        record = db.get(DatasetSnapshot, snap_id)
+        record.custom_sql = req.custom_sql
+        record.sample_size = req.sample_size
+        record.sampling_strategy = "limit" if req.sample_size else "none"
+        db.commit()
+        df = _load_df_from_snapshot(db, snap_id)
+    missing = set([req.target_column, *(req.selected_columns or [])]) - set(df)
+    if missing:
+        raise ValueError(f"Snapshot missing columns: {sorted(missing)}")
+    if not req.algorithms:
+        raise ValueError("Select at least one algorithm.")
+    if req.classification and (req.optuna_enabled or req.batch_size):
+        raise ValueError("Classification does not support Optuna or batch training.")
+    if req.feature_engineering.get("selection", "manual") not in (*SUPPORTED_SELECTION_METHODS, "none", "manual"):
+        raise ValueError("Unsupported feature selection method.")
+    return df, snap_id, snap_sha
+
+
+def _classification_job(db, req, df, job_id, snap_id, checksum, progress, cancelled):
+    from ml_engine.chat_classification import train_classifiers
+    result = train_classifiers(df, req, ARTIFACTS_DIR / job_id, settings.mlflow_tracking_uri, progress, cancelled)
+    _tag_training_snapshot(result, snap_id, checksum)
+    result["job_id"] = job_id
+    db.merge(TrainingRunRecord(
+        id=job_id, label=req.run_label, status="completed", problem_type="classification",
+        target_column=req.target_column, experiment_id=result["experiment_id"],
+        parent_run_id=result["parent_run_id"], dataset_snapshot_id=snap_id,
+        connection_id=req.connection_id, schema_name=req.schema_name, table_name=req.table_name,
+        feature_count=len(result["feature_columns"]), best_model=result["classification"]["winner"],
+        best_metric_name="cv_f1_mean", optimization_metric="cv_f1_mean", engine=result["engine"],
+        duration_ms=result["duration_ms"], mlflow_enabled=1, payload_json=json.dumps(result),
+    ))
+    db.commit()
+    return result
+
+
 def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
     cancel_event: threading.Event = _ACTIVE_JOBS[job_id]["cancel_event"]
 
@@ -935,13 +1109,11 @@ def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
 
     try:
         with SessionLocal() as db:
-            df = _load_df_from_connection(
-                db, req.connection_id, req.schema_name, req.table_name,
-                req.selected_columns or None, req.row_filter_sql or None, req.custom_sql or None, req.sample_size or None
-            )
+            if not req.snapshot_id:
+                raise ValueError("Queued training requires a snapshot.")
+            df, snap_id, snap_sha = _training_snapshot(db, req)
             if req.classification:
-                from ml_engine.chat_classification import train_classifiers
-                result = train_classifiers(df, req, ARTIFACTS_DIR / job_id, settings.mlflow_tracking_uri, progress_cb, cancel_event)
+                result = _classification_job(db, req, df, job_id, snap_id, snap_sha, progress_cb, cancel_event)
                 snapshot = {"job_id": job_id, "status": "completed", "stage": "Completed", "progress": 100,
                             "logs": list(_ACTIVE_JOBS[job_id]["logs"]), "error": None, "result": result}
                 _audit(db, "classification_completed", "training_job", job_id, json.dumps(snapshot))
@@ -949,50 +1121,14 @@ def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
                 with _JOBS_LOCK:
                     _ACTIVE_JOBS[job_id].update(snapshot)
                 return
-            fe = req.feature_engineering or {}
-            fe_notes: list[str] = []
-            cand_cols = [c for c in df.columns if c != req.target_column and c not in req.excluded_columns]
-            num_cols = [c for c in cand_cols if pd.api.types.is_numeric_dtype(df[c])]
-            if fe.get("domainDerivedEnabled"):
-                dm = fe.get("domainDerivedMethod", "none")
-                if dm == "missing_count" and cand_cols:
-                    df["_fe_missing_count"] = df[cand_cols].isna().sum(axis=1).astype(float)
-                    fe_notes.append("domain:missing_count")
-                elif dm == "row_stats" and len(num_cols) >= 2:
-                    df["_fe_num_mean"] = df[num_cols].mean(axis=1)
-                    df["_fe_num_std"] = df[num_cols].std(axis=1).fillna(0.0)
-                    fe_notes.append("domain:row_stats")
-            if fe.get("featureInteractionsEnabled") and len(num_cols) >= 2:
-                im = fe.get("featureInteractionsMethod", "none")
-                a, b = num_cols[0], num_cols[1]
-                if im == "products":
-                    df[f"_fe_{a}_x_{b}"] = pd.to_numeric(df[a], errors="coerce") * pd.to_numeric(df[b], errors="coerce")
-                    fe_notes.append(f"interact:product({a},{b})")
-                elif im == "ratios":
-                    denom = pd.to_numeric(df[b], errors="coerce").replace(0, np.nan)
-                    df[f"_fe_{a}_div_{b}"] = pd.to_numeric(df[a], errors="coerce") / denom
-                    fe_notes.append(f"interact:ratio({a},{b})")
-            if fe.get("numericalTransformsEnabled") and fe.get("numericalTransformsMethod") == "sqrt":
-                for c in num_cols:
-                    df[c] = np.sqrt(np.maximum(0.0, pd.to_numeric(df[c], errors="coerce")))
-                fe_notes.append("num:sqrt")
-            elif fe.get("numericalTransformsEnabled") and fe.get("numericalTransformsMethod") == "power_sq":
-                for c in num_cols:
-                    df[c] = np.square(pd.to_numeric(df[c], errors="coerce"))
-                fe_notes.append("num:power_sq")
-            if fe.get("featureSelectionEnabled") and fe.get("featureSelectionMethod") == "variance" and num_cols:
-                low_var = [c for c in num_cols if float(pd.to_numeric(df[c], errors="coerce").var() or 0.0) < 1e-6]
-                if low_var:
-                    req.excluded_columns = list(set(req.excluded_columns + low_var))
-                    fe_notes.append(f"fs:variance_dropped({len(low_var)})")
-
+            fe_notes = list(req.feature_engineering)
             exp_name = f"{settings.mlflow_experiment_prefix}_{req.table_name}"
             result = run_real_training_suite(
                 df,
                 target_column=req.target_column,
-                selected_columns=(req.selected_columns + [c for c in df.columns if c.startswith("_fe_")]) if req.selected_columns else None,
+                selected_columns=req.selected_columns or None,
                 excluded_columns=req.excluded_columns,
-                prep_configs=req.prep_configs,
+                prep_configs=req.prep_configs, feature_engineering=req.feature_engineering,
                 algorithms=req.algorithms,
                 cv_folds=req.cv_folds,
                 test_size=req.test_size,
@@ -1026,12 +1162,13 @@ def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
                 cancel_event=cancel_event,
                 progress_cb=progress_cb,
             )
+            _tag_training_snapshot(result, snap_id, snap_sha)
             result["source_schema"] = req.schema_name
             best = next((m for m in result["models"] if not m["isBaseline"]), result["models"][0])
             logs_copy = list(_ACTIVE_JOBS[job_id]["logs"])
-            db.add(
+            db.merge(
                 TrainingRunRecord(
-                    id=job_id,
+                    id=job_id, dataset_snapshot_id=snap_id, target_column=req.target_column,
                     label=req.run_label,
                     status="completed",
                     experiment_id=result["experiment_id"],
@@ -1073,13 +1210,42 @@ def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
                 _ACTIVE_JOBS[job_id]["logs"].append(f"[{datetime.utcnow().strftime('%H:%M:%S')}] [ERROR] {exc}")
 
 
+    finally:
+        with _JOBS_LOCK:
+            state = _ACTIVE_JOBS.get(job_id, {}).copy()
+        if state.get("status") in ("failed", "timed_out", "cancelled"):
+            with SessionLocal() as db:
+                db.query(TrainingRunRecord).filter_by(id=job_id).update({
+                    "status": state["status"], "status_reason": state.get("error") or "",
+                    "logs_json": json.dumps(state.get("logs", [])),
+                })
+                db.commit()
+
+
 @app.post(f"{settings.api_prefix}/automl/train/start")
-def start_training_async(req: TrainRequest):
+def start_training_async(req: TrainRequest, db: Session = Depends(get_db)):
     allowed = SUPPORTED_CLASSIFIERS if req.classification else SUPPORTED_ALGORITHMS
     unsupported = [a for a in req.algorithms if a not in allowed]
     if unsupported:
         raise HTTPException(status_code=400, detail=f"Unsupported algorithm(s): {', '.join(unsupported)}. Supported: {', '.join(allowed.keys())}")
     job_id = f"job_{uuid.uuid4().hex[:10]}"
+    try:
+        _, req.snapshot_id, checksum = _training_snapshot(db, req)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if SKLEARN_ERROR:
+        raise HTTPException(503, SKLEARN_ERROR)
+    db.add(TrainingRunRecord(
+        id=job_id, label=req.run_label, status="queued", dataset_snapshot_id=req.snapshot_id,
+        connection_id=req.connection_id, schema_name=req.schema_name, table_name=req.table_name,
+        target_column=req.target_column, problem_type="classification" if req.classification else "regression",
+        experiment_id="", parent_run_id="", best_model="", engine="",
+        payload_json=json.dumps({"dataset_snapshot_id": req.snapshot_id, "dataset_snapshot_sha256": checksum}),
+    ))
+    _audit(db, "training_queued", "training_job", job_id, json.dumps({
+        "snapshot_id": req.snapshot_id, "snapshot_sha256": checksum,
+    }))
+    db.commit()
     with _JOBS_LOCK:
         _ACTIVE_JOBS[job_id] = {
             "job_id": job_id,
@@ -1092,7 +1258,7 @@ def start_training_async(req: TrainRequest):
             "error": None,
         }
     threading.Thread(target=_run_training_job_worker, args=(job_id, req), daemon=True).start()
-    return {"job_id": job_id, "status": "running"}
+    return {"job_id": job_id, "status": "running", "snapshot_id": req.snapshot_id}
 
 
 @app.get(f"{settings.api_prefix}/automl/train/{{job_id}}")
@@ -1107,7 +1273,10 @@ def get_training_job_status(job_id: str, db: Session = Depends(get_db)):
     rec = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == job_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Training job not found.")
-    return {"job_id": rec.id, "status": rec.status, "stage": "Completed", "progress": 100, "logs": json.loads(rec.logs_json or "[]"), "error": None, "result": json.loads(rec.payload_json)}
+    complete = rec.status == "completed"
+    return {"job_id": rec.id, "status": rec.status, "stage": rec.status.title(),
+            "progress": 100 if complete else 0, "logs": json.loads(rec.logs_json or "[]"),
+            "error": rec.status_reason or None, "result": json.loads(rec.payload_json) if complete else None}
 
 
 @app.post(f"{settings.api_prefix}/automl/train/{{job_id}}/cancel")
@@ -1124,19 +1293,16 @@ def cancel_training_job(job_id: str):
 def train_models_sync(req: TrainRequest, db: Session = Depends(get_db)):
     try:
         # Strict immutable dataset snapshot lineage (NEVER silently reload mutable source when snapshot_id given)
-        if req.snapshot_id:
-            df = _load_df_from_snapshot(db, req.snapshot_id)
-            snap_id = req.snapshot_id
-            snap_rec = db.get(DatasetSnapshot, snap_id)
-            snap_sha = snap_rec.fingerprint_sha256 if snap_rec else ""
-        else:
-            df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name, req.selected_columns or None, req.row_filter_sql or None, req.custom_sql or None, req.sample_size or None)
-            snap_id, snap_sha = _create_immutable_snapshot(db, req.connection_id, req.schema_name, req.table_name, df, req.selected_columns or None, req.row_filter_sql or "")
+        df, snap_id, snap_sha = _training_snapshot(db, req)
         job_id = f"job_{uuid.uuid4().hex[:10]}"
+        if SKLEARN_ERROR:
+            raise HTTPException(503, SKLEARN_ERROR)
+        if req.classification:
+            return _classification_job(db, req, df, job_id, snap_id, snap_sha, None, None)
         exp_name = f"{settings.mlflow_experiment_prefix}_{req.table_name}"
         result = run_real_training_suite(
             df, target_column=req.target_column, selected_columns=req.selected_columns or None,
-            excluded_columns=req.excluded_columns, prep_configs=req.prep_configs, algorithms=req.algorithms,
+            excluded_columns=req.excluded_columns, prep_configs=req.prep_configs, feature_engineering=req.feature_engineering, algorithms=req.algorithms,
             cv_folds=req.cv_folds, test_size=req.test_size, val_size=req.val_size, random_seed=req.random_seed,
             shuffle_split=req.shuffle_split, remove_duplicates=req.remove_duplicates,
             optuna_enabled=req.optuna_enabled, optuna_trials=req.optuna_trials, optimization_metric=req.optimization_metric,
@@ -1148,15 +1314,9 @@ def train_models_sync(req: TrainRequest, db: Session = Depends(get_db)):
             mlflow_tracking_uri=settings.mlflow_tracking_uri, mlflow_experiment_name=exp_name,
             dataset_name=req.dataset_name or req.table_name, dataset_version=req.dataset_version,
             run_label=req.run_label, artifact_dir=ARTIFACTS_DIR / job_id,
+            batch_size=req.batch_size, max_batches=req.max_batches,
         )
-        # Tag immutable snapshot ID & checksum onto MLflow parent run
-        if result.get("mlflow_enabled") and result.get("parent_run_id"):
-            try:
-                client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
-                client.set_tag(result["parent_run_id"], "dataset.snapshot_id", snap_id)
-                client.set_tag(result["parent_run_id"], "dataset.snapshot_sha256", snap_sha)
-            except Exception:
-                pass
+        _tag_training_snapshot(result, snap_id, snap_sha)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1167,7 +1327,7 @@ def train_models_sync(req: TrainRequest, db: Session = Depends(get_db)):
         TrainingRunRecord(
             id=job_id, label=req.run_label, status="completed", experiment_id=result["experiment_id"],
             parent_run_id=result["parent_run_id"], connection_id=req.connection_id,
-            dataset_snapshot_id=snap_id, schema_name=req.schema_name, table_name=req.table_name,
+            dataset_snapshot_id=snap_id, target_column=req.target_column, schema_name=req.schema_name, table_name=req.table_name,
             dataset_version=req.dataset_version, feature_count=len(result["feature_columns"]),
             excluded_columns_json=json.dumps(result["excluded_columns"]), duration_ms=result["duration_ms"],
             best_model=best["name"], best_r2=best["r2"], best_rmse=best["rmse"], best_mae=best["mae"],
@@ -1186,7 +1346,7 @@ def train_models_sync(req: TrainRequest, db: Session = Depends(get_db)):
 
 @app.get(f"{settings.api_prefix}/experiments")
 def list_experiments(table_name: str = "", db: Session = Depends(get_db)):
-    q = db.query(TrainingRunRecord)
+    q = db.query(TrainingRunRecord).filter_by(status="completed")
     if table_name:
         q = q.filter(TrainingRunRecord.table_name == table_name)
     records = q.order_by(TrainingRunRecord.created_at.desc()).limit(50).all()
@@ -1202,6 +1362,7 @@ def list_experiments(table_name: str = "", db: Session = Depends(get_db)):
             "generalizationGap": r.generalization_gap, "cvStd": r.cv_std, "engine": r.engine,
             "hyperparameterNotes": r.notes, "mlflowEnabled": bool(r.mlflow_enabled),
             "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else "",
+            "problemType": r.problem_type, "targetColumn": r.target_column,
             "models": p.get("models", []), "datasetFingerprint": p.get("dataset_fingerprint", ""),
             "preprocessingSummary": p.get("preprocessing_summary"),
             "optunaEnabled": p.get("optuna_enabled", False),
@@ -1239,7 +1400,7 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
 @app.get(f"{settings.api_prefix}/models")
 def list_models(db: Session = Depends(get_db)):
     rows = db.query(RegisteredModelEntry).order_by(RegisteredModelEntry.created_at.desc()).all()
-    return {"models": [{"id": r.id, "name": r.name, "version": r.version, "experimentId": r.experiment_id, "runId": r.run_id, "datasetVersion": r.dataset_version, "algorithm": r.algorithm, "alias": r.alias, "approvalStatus": r.approval_status, "owner": r.owner, "r2": r.r2, "rmse": r.rmse, "mae": r.mae, "tags": json.loads(r.tags_json or "[]"), "limitations": r.limitations, "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else ""} for r in rows]}
+    return {"models": [{"id": r.id, "name": r.name, "version": r.version, "problemType": r.problem_type, "metrics": json.loads(r.metrics_json or "{}"), "experimentId": r.experiment_id, "runId": r.run_id, "datasetVersion": r.dataset_version, "algorithm": r.algorithm, "alias": r.alias, "approvalStatus": r.approval_status, "owner": r.owner, "r2": r.r2, "rmse": r.rmse, "mae": r.mae, "tags": json.loads(r.tags_json or "[]"), "limitations": r.limitations, "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else ""} for r in rows]}
 
 
 @app.post(f"{settings.api_prefix}/models/register")
@@ -1248,24 +1409,23 @@ def register_model(req: RegisterModelRequest, db: Session = Depends(get_db)):
     if not job:
         raise HTTPException(status_code=404, detail="Training job not found.")
     m = next((x for x in json.loads(job.payload_json).get("models", []) if x.get("runId") == req.run_id), None)
-    if not m or not m.get("artifactPath") or not Path(m["artifactPath"]).exists():
-        raise HTTPException(status_code=400, detail="Model artifact missing; cannot register.")
+    if not m or not m.get("pyfuncUri"):
+        raise HTTPException(400, "No logged MLflow PyFunc for this candidate.")
     try:
-        mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
-        client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
-        run_info = client.get_run(req.run_id)
-        try:
-            client.get_registered_model(req.model_name)
-        except Exception:
-            client.create_registered_model(req.model_name, description=f"ProvAI model for {job.table_name}")
-        mv = client.create_model_version(name=req.model_name, source=f"{run_info.info.artifact_uri}/model", run_id=req.run_id)
-        client.set_registered_model_alias(name=req.model_name, alias=req.alias, version=mv.version)
-        version_str = f"v{mv.version}"
+        snapshot = db.get(DatasetSnapshot, job.dataset_snapshot_id)
+        if not snapshot:
+            raise ValueError("Missing training snapshot.")
+        registered = register_mlflow_model(
+            req.run_id, req.model_name, req.alias, model_uri=m["pyfuncUri"],
+            snapshot_id=snapshot.id, checksum=snapshot.fingerprint_sha256,
+            tracking_uri=settings.mlflow_tracking_uri,
+        )
+        version_str = "v" + registered["version"]
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"MLflow Model Registry registration failed: {exc}")
 
     rid = f"reg_{uuid.uuid4().hex[:8]}"
-    db.add(RegisteredModelEntry(id=rid, name=req.model_name, version=version_str, experiment_id=job.experiment_id, run_id=req.run_id, dataset_version=job.dataset_version, algorithm=m["name"], alias=req.alias, approval_status="Pending Approval", owner="workspace_operator", r2=m["r2"], rmse=m["rmse"], mae=m["mae"], artifact_path=m["artifactPath"], limitations=m["healthExplanation"], tags_json=json.dumps([m["algorithmId"], job.table_name, job.engine])))
+    db.add(RegisteredModelEntry(id=rid, training_job_id=job.id, problem_type=job.problem_type, target_column=job.target_column, metrics_json=json.dumps(m.get("metrics", {})), name=req.model_name, version=version_str, experiment_id=job.experiment_id, run_id=req.run_id, dataset_version=job.dataset_version, algorithm=m["name"], alias=req.alias, approval_status="Pending Approval", owner="workspace_operator", r2=m.get("r2"), rmse=m.get("rmse"), mae=m.get("mae"), artifact_path=m.get("artifactPath", ""), limitations=m.get("healthExplanation", ""), tags_json=json.dumps([m["algorithmId"], job.table_name, job.engine])))
     _audit(db, "model_registered", "registered_model", rid, f"{req.model_name} {version_str}")
     db.commit()
     return {"id": rid, "name": req.model_name, "version": version_str, "alias": req.alias, "run_id": req.run_id}
@@ -1300,21 +1460,37 @@ def list_deployments(db: Session = Depends(get_db)):
     return {"deployments": out}
 
 
+def _activate_model(db, dep, rm):
+    if dep.serving_mode != "mlflow_models_serve":
+        raise HTTPException(409, "Legacy deployment is disabled; create a new deployment.")
+    if not rm:
+        raise HTTPException(404, "Registered version not found.")
+    uri = f"models:/{rm.name}/{rm.version.lstrip('v')}"
+    try:
+        srv = serving_manager.start_server(dep.id, uri, settings.mlflow_tracking_uri)
+    except Exception as exc:
+        dep.last_error = str(exc)[:1000]
+        if not serving_manager.check_health(dep.id)["running"]:
+            dep.status = "Failed"
+        db.commit()
+        raise HTTPException(502, f"MLflow activation failed: {exc}") from exc
+    dep.registered_model_id, dep.model_name, dep.model_version = rm.id, rm.name, rm.version
+    dep.model_uri = uri
+    dep.input_schema_json = json.dumps(srv["columns"])
+    dep.serving_port, dep.serving_pid, dep.serving_uri = srv["port"], srv["pid"], srv["serving_uri"]
+    dep.last_health_check_at = datetime.utcnow()
+    dep.status, dep.last_error = "Running", ""
+    db.commit()
+
+
 @app.post(f"{settings.api_prefix}/deployments")
 def create_deployment(req: CreateDeploymentRequest, db: Session = Depends(get_db)):
     rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == req.registered_model_id).first()
     if not rm:
         raise HTTPException(status_code=404, detail="Registered model not found.")
-    if not Path(rm.artifact_path).exists():
-        raise HTTPException(status_code=400, detail="Registered model artifact not found.")
-    with open(rm.artifact_path, "rb") as f:
-        schema_cols = pickle.load(f).get("feature_columns", [])
-
     dep_id = f"dep_{uuid.uuid4().hex[:8]}"
     endpoint = f"{settings.public_base_url}{settings.api_prefix}/deployments/{dep_id}/predict"
     model_uri = f"models:/{rm.name}/{rm.version.lstrip('v')}"
-    mode = req.serving_mode if req.serving_mode in ("mlflow_models_serve", "shared_fastapi_process") else "mlflow_models_serve"
-
     dep = DeploymentEntry(
         id=dep_id,
         name=req.name,
@@ -1323,38 +1499,21 @@ def create_deployment(req: CreateDeploymentRequest, db: Session = Depends(get_db
         model_version=rm.version,
         environment=req.environment,
         deployment_type=req.deployment_type,
-        serving_mode=mode,
-        status="Starting" if mode == "mlflow_models_serve" else "Running",
+        serving_mode=req.serving_mode,
+        status="Starting",
         compute_profile=req.compute_profile,
         endpoint_url=endpoint,
         model_uri=model_uri,
-        artifact_path=rm.artifact_path,
-        input_schema_json=json.dumps(schema_cols),
+        artifact_path="",
+        input_schema_json="[]",
         rate_limit_rpm=req.rate_limit_rpm,
         timeout_sec=req.timeout_sec,
     )
     db.add(dep)
     db.commit()
 
-    if mode == "mlflow_models_serve":
-        try:
-            srv = serving_manager.start_server(
-                deployment_id=dep_id,
-                model_uri=model_uri,
-                tracking_uri=settings.mlflow_tracking_uri,
-            )
-            dep.serving_port = srv["port"]
-            dep.serving_pid = srv["pid"]
-            dep.serving_uri = srv["serving_uri"]
-            dep.status = "Running"
-            dep.last_error = ""
-            dep.last_health_check_at = datetime.utcnow()
-            db.commit()
-        except Exception as exc:
-            dep.status = "Failed"
-            dep.last_error = str(exc)[:1000]
-            db.commit()
-            raise HTTPException(status_code=502, detail=f"MLflow serving failed to start: {exc}")
+    with serving_manager.operation(dep_id):
+        _activate_model(db, dep, rm)
 
     return {
         "id": dep.id,
@@ -1364,130 +1523,93 @@ def create_deployment(req: CreateDeploymentRequest, db: Session = Depends(get_db
         "serving_uri": dep.serving_uri,
         "serving_port": dep.serving_port,
         "endpoint_url": endpoint,
-        "input_schema": schema_cols,
+        "input_schema": json.loads(dep.input_schema_json),
     }
 
 
 @app.get(f"{settings.api_prefix}/deployments/{{dep_id}}/health")
 def check_deployment_health(dep_id: str, db: Session = Depends(get_db)):
-    dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
-    if not dep:
-        raise HTTPException(status_code=404, detail="Deployment not found.")
-    if dep.serving_mode == "mlflow_models_serve":
-        h = serving_manager.check_health(dep_id)
-        dep.status = h["status"]
-        dep.last_health_check_at = datetime.utcnow()
-        dep.last_error = h.get("reason", "")
-        db.commit()
-        return {"id": dep_id, "serving_mode": dep.serving_mode, "model_uri": dep.model_uri, **h}
-    ok = dep.status == "Running" and Path(dep.artifact_path).is_file()
-    return {"id": dep_id, "serving_mode": dep.serving_mode, "running": ok, "status": "Running" if ok else dep.status}
+    with serving_manager.operation(dep_id):
+        dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
+        if not dep:
+            raise HTTPException(status_code=404, detail="Deployment not found.")
+        if dep.serving_mode == "mlflow_models_serve":
+            h = serving_manager.check_health(dep_id)
+            dep.status = h["status"]
+            dep.last_health_check_at = datetime.utcnow()
+            dep.last_error = h.get("reason", "")
+            db.commit()
+            return {"id": dep_id, "serving_mode": dep.serving_mode, "model_uri": dep.model_uri, **h}
+        raise HTTPException(409, "Legacy deployment: redeploy a registered MLflow version.")
 
 
 @app.post(f"{settings.api_prefix}/deployments/{{dep_id}}/status")
 def update_deployment_status(dep_id: str, status: str, db: Session = Depends(get_db)):
-    dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
-    if not dep:
-        raise HTTPException(status_code=404, detail="Deployment not found.")
-    if status not in ("Running", "Stopped", "Restart"):
-        raise HTTPException(400, "Status must be Running, Stopped, or Restart.")
-    if status == "Stopped":
-        serving_manager.stop_server(dep_id)
-        dep.status = "Stopped"
-        dep.serving_port = None
-        dep.serving_pid = None
-        dep.serving_uri = ""
-        db.commit()
-        return {"id": dep_id, "status": dep.status}
-
-    if dep.serving_mode == "mlflow_models_serve":
-        dep.status = "Starting"
-        db.commit()
-        try:
-            srv = serving_manager.start_server(
-                deployment_id=dep_id,
-                model_uri=dep.model_uri or f"models:/{dep.model_name}/{dep.model_version.lstrip('v')}",
-                tracking_uri=settings.mlflow_tracking_uri,
-            )
-            dep.serving_port = srv["port"]
-            dep.serving_pid = srv["pid"]
-            dep.serving_uri = srv["serving_uri"]
-            dep.status = "Running"
-            dep.last_error = ""
-            dep.last_health_check_at = datetime.utcnow()
+    with serving_manager.operation(dep_id):
+        dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
+        if not dep:
+            raise HTTPException(status_code=404, detail="Deployment not found.")
+        if status not in ("Running", "Stopped", "Restart"):
+            raise HTTPException(400, "Status must be Running, Stopped, or Restart.")
+        if status == "Stopped":
+            dep.status = "Stopping"
             db.commit()
-            return {"id": dep_id, "status": dep.status, "serving_uri": dep.serving_uri, "serving_port": dep.serving_port}
-        except Exception as exc:
-            dep.status = "Failed"
-            dep.last_error = str(exc)[:1000]
+            serving_manager.stop_server(dep_id)
+            dep.status = "Stopped"
+            dep.serving_port = None
+            dep.serving_pid = None
+            dep.serving_uri = ""
             db.commit()
-            raise HTTPException(status_code=502, detail=f"MLflow serving failed to start: {exc}")
+            return {"id": dep_id, "status": dep.status}
 
-    if not Path(dep.artifact_path).is_file():
-        raise HTTPException(409, "Deployment artifact is unavailable.")
-    dep.status = "Running"
-    db.commit()
-    return {"id": dep_id, "status": dep.status}
+        if dep.status == "Running" and status == "Running" and serving_manager.check_health(dep_id)["running"]:
+            return {"id": dep_id, "status": dep.status}
+        if dep.status in ("Starting", "Stopping"):
+            raise HTTPException(409, "Deployment transition already in progress")
+        rm = db.get(RegisteredModelEntry, dep.registered_model_id)
+        _activate_model(db, dep, rm)
+        return {"id": dep_id, "status": dep.status, "serving_uri": dep.serving_uri, "serving_port": dep.serving_port}
 
 
 @app.post(f"{settings.api_prefix}/deployments/{{dep_id}}/rollback")
 def rollback_deployment(dep_id: str, req: RollbackDeploymentRequest, db: Session = Depends(get_db)):
-    dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
-    if not dep:
-        raise HTTPException(status_code=404, detail="Deployment not found.")
-    target_rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == req.registered_model_id).first()
-    if not target_rm or not Path(target_rm.artifact_path).is_file():
-        raise HTTPException(status_code=404, detail="Target rollback model version or artifact not found.")
-    prev_version = f"{dep.model_name}:{dep.model_version}"
-    new_uri = f"models:/{target_rm.name}/{target_rm.version.lstrip('v')}"
-
-    dep.registered_model_id = target_rm.id
-    dep.model_name = target_rm.name
-    dep.model_version = target_rm.version
-    dep.model_uri = new_uri
-    dep.artifact_path = target_rm.artifact_path
-    with open(target_rm.artifact_path, "rb") as f:
-        dep.input_schema_json = json.dumps(pickle.load(f).get("feature_columns", []))
-
-    if dep.serving_mode == "mlflow_models_serve":
-        try:
-            srv = serving_manager.start_server(dep_id, new_uri, settings.mlflow_tracking_uri)
-            dep.serving_port = srv["port"]
-            dep.serving_pid = srv["pid"]
-            dep.serving_uri = srv["serving_uri"]
-            dep.status = "Running"
-            dep.last_error = ""
-        except Exception as exc:
-            dep.status = "Failed"
-            dep.last_error = str(exc)[:1000]
-            db.commit()
-            raise HTTPException(status_code=502, detail=f"Rollback serving restart failed: {exc}")
-
-    _audit(db, "deployment_rolled_back", "deployment", dep_id, f"{prev_version} -> {target_rm.name}:{target_rm.version}")
-    db.commit()
-    return {"id": dep_id, "previous": prev_version, "current": f"{dep.model_name}:{dep.model_version}", "status": dep.status, "model_uri": dep.model_uri}
+    with serving_manager.operation(dep_id):
+        dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
+        if not dep:
+            raise HTTPException(status_code=404, detail="Deployment not found.")
+        target_rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == req.registered_model_id).first()
+        prev_version = f"{dep.model_name}:{dep.model_version}"
+        if target_rm and target_rm.name != dep.model_name:
+            raise HTTPException(400, "Rollback requires a version of the same registered model.")
+        _activate_model(db, dep, target_rm)
+        _audit(db, "deployment_rolled_back", "deployment", dep_id, f"{prev_version} -> {target_rm.name}:{target_rm.version}")
+        db.commit()
+        return {"id": dep_id, "previous": prev_version, "current": f"{dep.model_name}:{dep.model_version}", "status": dep.status, "model_uri": dep.model_uri}
 
 
 @app.post(f"{settings.api_prefix}/deployments/{{dep_id}}/predict")
 def predict_deployment(dep_id: str, req: PredictRequest, db: Session = Depends(get_db)):
-    dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
-    if not dep:
-        raise HTTPException(status_code=404, detail="Deployment not found.")
-    if dep.status != "Running":
-        raise HTTPException(status_code=503, detail=f"Deployment is '{dep.status}'.")
+    with serving_manager.operation(dep_id):
+        dep = db.query(DeploymentEntry).filter(DeploymentEntry.id == dep_id).first()
+        if not dep:
+            raise HTTPException(status_code=404, detail="Deployment not found.")
+        if dep.serving_mode != "mlflow_models_serve" or dep.status != "Running":
+            raise HTTPException(status_code=503, detail=f"Deployment is '{dep.status}'.")
 
-    req_id = f"inf_{uuid.uuid4().hex[:10]}"
-    schema_cols = json.loads(dep.input_schema_json or "[]")
-    missing = [c for c in schema_cols if c not in req.features]
-    if missing:
-        err = f"Missing required input feature(s): {', '.join(missing)}"
-        db.add(InferenceRequestLog(id=req_id, deployment_id=dep_id, input_json=json.dumps(req.features), prediction_value=None, latency_ms=0.0, success=0, error_message=err))
-        db.commit()
-        raise HTTPException(status_code=400, detail=err)
+        req_id = f"inf_{uuid.uuid4().hex[:10]}"
+        schema_cols = json.loads(dep.input_schema_json or "[]")
+        missing = [c for c in schema_cols if c not in req.features]
+        if len(json.dumps(req.features).encode()) > 131072:
+            raise HTTPException(413, "Inference payload exceeds 128 KiB.")
+        if set(req.features) - set(schema_cols):
+            raise HTTPException(400, "Unexpected input feature(s). Check the deployed model signature.")
+        if missing:
+            err = f"Missing required input feature(s): {', '.join(missing)}"
+            db.add(InferenceRequestLog(id=req_id, deployment_id=dep_id, registered_model_id=dep.registered_model_id, input_json=json.dumps(req.features), prediction_value=None, latency_ms=0.0, success=0, error_message=err))
+            db.commit()
+            raise HTTPException(status_code=400, detail=err)
 
-    try:
-        if dep.serving_mode == "mlflow_models_serve":
-            # STRICT: Route strictly over HTTP to MLflow serving — ZERO local pickle fallback!
+        try:
             out = serving_manager.invoke(
                 dep_id,
                 req.features,
@@ -1495,21 +1617,25 @@ def predict_deployment(dep_id: str, req: PredictRequest, db: Session = Depends(g
                 rate_limit_rpm=int(dep.rate_limit_rpm or 120),
             )
             pval = float(out["prediction"]) if isinstance(out["prediction"], (int, float)) else None
-            db.add(InferenceRequestLog(id=req_id, deployment_id=dep_id, input_json=json.dumps(req.features), prediction_value=pval, prediction_json=json.dumps(out["prediction"]), latency_ms=out["latency_ms"], success=1))
+            db.add(InferenceRequestLog(id=req_id, deployment_id=dep_id, registered_model_id=dep.registered_model_id, input_json=json.dumps(req.features), prediction_value=pval, prediction_json=json.dumps(out["prediction"]), latency_ms=out["latency_ms"], success=1))
             db.commit()
             return {"request_id": req_id, "deployment_id": dep_id, "serving_mode": "mlflow_models_serve", "serving_uri": out["serving_uri"], "model": f"{dep.model_name}:{dep.model_version}", "prediction": out["prediction"], "latency_ms": out["latency_ms"], "features_used": schema_cols}
 
-        res = predict_from_artifact(dep.artifact_path, req.features)
-        db.add(InferenceRequestLog(id=req_id, deployment_id=dep_id, input_json=json.dumps(req.features), prediction_value=res["prediction"], latency_ms=res["latency_ms"], success=1))
-        db.commit()
-        return {"request_id": req_id, "deployment_id": dep_id, "serving_mode": "shared_fastapi_process", "model": f"{dep.model_name}:{dep.model_version}", "prediction": {res["target_column"]: res["prediction"]}, "latency_ms": res["latency_ms"], "features_used": res["features_used"]}
-    except PermissionError as exc:
-        raise HTTPException(status_code=429, detail=str(exc))
-    except Exception as exc:
-        db.rollback()
-        db.add(InferenceRequestLog(id=req_id, deployment_id=dep_id, input_json=json.dumps(req.features), prediction_value=None, latency_ms=0.0, success=0, error_message=str(exc)))
-        db.commit()
-        raise HTTPException(status_code=502 if dep.serving_mode == "mlflow_models_serve" else 400, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=429, detail=str(exc))
+        except Exception as exc:
+            db.rollback()
+            db.add(InferenceRequestLog(id=req_id, deployment_id=dep_id, registered_model_id=dep.registered_model_id, input_json=json.dumps(req.features), prediction_value=None, latency_ms=0.0, success=0, error_message=str(exc)))
+            db.commit()
+            if isinstance(exc, httpx.TimeoutException):
+                raise HTTPException(504, str(exc) or "MLflow prediction timed out") from exc
+            if isinstance(exc, ValueError):
+                raise HTTPException(413 if "payload exceeds" in str(exc) else 400, str(exc)) from exc
+            if not serving_manager.check_health(dep_id)["running"]:
+                dep.status, dep.last_error = "Unhealthy", str(exc)
+                db.commit()
+                raise HTTPException(503, str(exc)) from exc
+            raise HTTPException(502, str(exc)) from exc
 
 
 @app.post(f"{settings.api_prefix}/deployments/{{dep_id}}/feedback")
@@ -1517,10 +1643,24 @@ def record_inference_feedback(dep_id: str, req: InferenceFeedbackRequest, db: Se
     log_row = db.query(InferenceRequestLog).filter_by(id=req.request_id, deployment_id=dep_id).first()
     if not log_row:
         raise HTTPException(status_code=404, detail="Inference request ID not found for this deployment.")
-    log_row.actual_value = float(req.actual_value)
+    if not log_row.success:
+        raise HTTPException(400, "Feedback requires a successful prediction.")
+    model = db.get(RegisteredModelEntry, log_row.registered_model_id)
+    if not model:
+        raise HTTPException(409, "Prediction has no verified model version.")
+    if model.problem_type == "classification":
+        job = db.get(TrainingRunRecord, model.training_job_id)
+        candidate = next(m for m in json.loads(job.payload_json)["models"] if m["runId"] == model.run_id)
+        if req.actual_value not in candidate["classes"]:
+            raise HTTPException(400, "Unknown class label for this model version.")
+    elif isinstance(req.actual_value, str) or not np.isfinite(req.actual_value):
+        raise HTTPException(400, "Regression feedback requires a finite number.")
+    else:
+        log_row.actual_value = float(req.actual_value)
+    log_row.actual_json = json.dumps(req.actual_value)
     log_row.ground_truth_at = datetime.utcnow()
     db.commit()
-    return {"status": "recorded", "request_id": req.request_id, "actual_value": log_row.actual_value}
+    return {"status": "recorded", "request_id": req.request_id, "actual_value": req.actual_value}
 
 
 @app.get(f"{settings.api_prefix}/monitoring")
@@ -1537,6 +1677,9 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
     if deployment_id:
         lq = lq.filter(InferenceRequestLog.deployment_id == deployment_id)
     lifetime_total = int(lq.count())
+    if deployment_id:
+        lq = lq.filter_by(registered_model_id=db.get(DeploymentEntry, deployment_id).registered_model_id)
+    version_total = lq.count()
     logs = lq.order_by(InferenceRequestLog.created_at.desc()).limit(500).all()
     tot = len(logs)
     succ = sum(1 for l in logs if l.success)
@@ -1556,6 +1699,7 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
         "artifacts": [],
         "execution_logs": [],
     }
+    reference_predictions = []
     dep_ref = db.get(DeploymentEntry, deployment_id) if deployment_id else None
     if dep_ref:
         rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == dep_ref.registered_model_id).first()
@@ -1567,6 +1711,8 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
                 try:
                     # STRICT immutable reference snapshot — never silently reload mutable source tables!
                     ref_df = _load_df_from_snapshot(db, job.dataset_snapshot_id)
+                    mlflow_info["snapshot_id"] = job.dataset_snapshot_id
+                    mlflow_info["snapshot_sha256"] = db.get(DatasetSnapshot, job.dataset_snapshot_id).fingerprint_sha256
                 except Exception as exc:
                     mlflow_info["reference_error"] = str(exc)
             elif job and job.connection_id and job.table_name:
@@ -1587,13 +1733,26 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
                 mlflow_info["connected"] = True
                 mlflow_info["training_metrics"] = {k: round(float(v), 4) for k, v in run_data.data.metrics.items() if not k.startswith("system/")}
                 mlflow_info["artifacts"] = [a.path for a in client.list_artifacts(rm.run_id)]
-            except Exception:
-                pass
+                if "reference_predictions.json" in mlflow_info["artifacts"]:
+                    reference_predictions = mlflow.artifacts.load_dict(
+                        f"runs:/{rm.run_id}/reference_predictions.json")["predictions"]
+            except Exception as exc:
+                mlflow_info["tracking_error"] = str(exc)
     elif connection_id and table_name:
         ref_df = _load_df_from_connection(db, connection_id, "main", table_name)
         features = list(ref_df.columns)
 
     cur_df = pd.DataFrame([json.loads(l.input_json) for l in logs if l.success]) if succ else pd.DataFrame()
+    prediction_drift = {"status": "insufficient_data", "reference_rows": len(reference_predictions), "current_rows": succ}
+    if dep_ref and rm and len(reference_predictions) >= 20 and succ >= 20:
+        live = [json.loads(row.prediction_json) for row in logs if row.success]
+        if rm.problem_type == "classification":
+            live = [str(item["label"]) for item in live]
+            reference_predictions = [str(value) for value in reference_predictions]
+        prediction_drift = compute_drift_report(
+            pd.DataFrame({"prediction": reference_predictions}), pd.DataFrame({"prediction": live}),
+            ["prediction"], cfg.psi_threshold, cfg.ks_alpha,
+        )
     drift = compute_drift_report(ref_df, cur_df, features, cfg.psi_threshold, cfg.ks_alpha) if len(cur_df) > 0 and len(ref_df) > 0 else {
         "status": "insufficient_data", "message": "No live inference requests logged yet.", "reference_rows": int(len(ref_df)), "current_rows": 0, "features": [], "alerts": [], "distribution_preview": [], "distributions_by_feature": {},
     }
@@ -1607,8 +1766,9 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
         {
             "id": l.id,
             "deployment_id": l.deployment_id,
+            "registered_model_id": l.registered_model_id,
             "input": json.loads(l.input_json or "{}"),
-            "prediction": round(float(l.prediction_value), 3) if l.prediction_value is not None else None,
+            "prediction": json.loads(l.prediction_json) if l.success and l.prediction_json else None,
             "latency_ms": round(float(l.latency_ms), 2),
             "success": bool(l.success),
             "error": l.error_message or "",
@@ -1617,8 +1777,17 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
         for l in logs[:20]
     ]
     # Live performance monitoring ONLY when real ground-truth feedback exists (>= 5 rows)
-    gt_rows = [l for l in logs if l.success and l.prediction_value is not None and l.actual_value is not None]
-    if len(gt_rows) >= 5:
+    gt_rows = [l for l in logs if dep_ref and l.success and l.prediction_value is not None and l.actual_value is not None]
+    if dep_ref and rm and rm.problem_type == "classification":
+        gt_rows = [l for l in logs if l.success and l.actual_json is not None]
+    if len(gt_rows) >= 5 and dep_ref and rm and rm.problem_type == "classification":
+        from sklearn.metrics import accuracy_score, f1_score
+        true = [json.loads(l.actual_json) for l in gt_rows]
+        predicted = [json.loads(l.prediction_json)["label"] for l in gt_rows]
+        perf_drift = {"status": "evaluated", "ground_truth_count": len(gt_rows),
+                      "accuracy": float(accuracy_score(true, predicted)),
+                      "f1_weighted": float(f1_score(true, predicted, average="weighted", zero_division=0))}
+    elif len(gt_rows) >= 5:
         y_true = np.array([float(l.actual_value) for l in gt_rows])
         y_pred = np.array([float(l.prediction_value) for l in gt_rows])
         ss_res = float(np.sum((y_true - y_pred) ** 2))
@@ -1639,9 +1808,12 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
 
     return {
         "deployment_id": deployment_id,
-        "config": {"psi_threshold": cfg.psi_threshold, "ks_alpha": cfg.ks_alpha, "frequency": cfg.frequency, "last_status": cfg.last_status},
+        "config": {"psi_threshold": cfg.psi_threshold, "ks_alpha": cfg.ks_alpha, "frequency": cfg.frequency,
+                   "last_status": cfg.last_status, "next_run_at": cfg.next_run_at, "last_run_at": cfg.last_run_at,
+                   "duration_ms": cfg.duration_ms, "last_error": cfg.last_error},
         "metrics": {
             "prediction_volume": lifetime_total,
+            "current_version_predictions": version_total,
             "lifetime_predictions": lifetime_total,
             "window_predictions": tot,
             "window_limit": 500,
@@ -1653,6 +1825,7 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
             "max_psi": max((f["psi"] for f in drift["features"]), default=None),
         },
         "performance_drift": perf_drift,
+        "prediction_drift": prediction_drift,
         "mlflow": mlflow_info,
         "recent_requests": recent_requests,
         "drift": drift,
@@ -1669,16 +1842,19 @@ def save_monitoring_config(req: MonitoringConfigRequest, db: Session = Depends(g
     cfg.psi_threshold = req.psi_threshold
     cfg.ks_alpha = req.ks_alpha
     cfg.frequency = req.frequency
+    cfg.deployment_id = req.deployment_id
+    cfg.next_run_at = datetime.utcnow() + _INTERVALS[req.frequency] if req.frequency in _INTERVALS else None
     cfg.updated_at = datetime.utcnow()
     db.commit()
-    return {"status": "saved", "psi_threshold": cfg.psi_threshold, "frequency": cfg.frequency}
+    return {"status": "saved", "next_run_at": cfg.next_run_at, "psi_threshold": cfg.psi_threshold, "frequency": cfg.frequency}
 
 
 @app.post(f"{settings.api_prefix}/monitoring/run")
 def run_monitoring_check(deployment_id: str = "", db: Session = Depends(get_db)):
     if not deployment_id:
         checks = [run_monitoring_check(dep.id, db) for dep in db.query(DeploymentEntry).all()]
-        return {"status": "completed", "new_alerts": sum(check["new_alerts"] for check in checks)}
+        return {"status": "completed", "new_alerts": sum(check["new_alerts"] for check in checks),
+                "monitoring_run_ids": [check["monitoring_run_id"] for check in checks]}
     res = get_monitoring(deployment_id=deployment_id, db=db)
     created = 0
     for a in res["drift"].get("alerts", []):
@@ -1698,14 +1874,17 @@ def run_monitoring_check(deployment_id: str = "", db: Session = Depends(get_db))
         try:
             mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
             mon_exp = mlflow.set_experiment(f"{settings.mlflow_experiment_prefix}_monitoring_{model_name}")
-            with mlflow.start_run(experiment_id=mon_exp.experiment_id, run_name=f"mon_{deployment_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}") as mrun:
+            with mlflow.start_run(log_system_metrics=False, experiment_id=mon_exp.experiment_id, run_name=f"mon_{deployment_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}") as mrun:
                 monitoring_run_id = mrun.info.run_id
+                mlflow.log_dict(res["prediction_drift"], "prediction_drift.json")
                 mlflow.set_tags({
                     "provai.run_type": "monitoring",
                     "deployment_id": deployment_id,
                     "model_name": str(model_name),
                     "model_version": str(mlflow_info.get("model_version") or ""),
                     "source_training_run_id": str(source_run_id),
+                    "dataset.snapshot_id": mlflow_info["snapshot_id"],
+                    "dataset.snapshot_sha256": mlflow_info["snapshot_sha256"],
                 })
                 mlflow.log_metrics({
                     "lifetime_predictions": float(res["metrics"]["lifetime_predictions"]),
@@ -1717,7 +1896,7 @@ def run_monitoring_check(deployment_id: str = "", db: Session = Depends(get_db))
                 if res["metrics"]["max_psi"] is not None:
                     mlflow.log_metric("max_psi", float(res["metrics"]["max_psi"]))
                 if res.get("performance_drift", {}).get("status") == "evaluated":
-                    for k in ("r2", "rmse", "mae"):
+                    for k in ("r2", "rmse", "mae", "accuracy", "f1_weighted"):
                         val = res["performance_drift"].get(k)
                         if val is not None:
                             mlflow.log_metric(f"live_{k}", float(val))
@@ -1731,14 +1910,14 @@ def run_monitoring_check(deployment_id: str = "", db: Session = Depends(get_db))
                     log_lines.append(f"  - {f['feature']} ({f['type']}): PSI={f['psi']} KS={f['ks']} JS={f['js']} Status={f['status']}")
                 log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
                 mlflow.log_artifact(str(log_file), artifact_path="logs")
-        except Exception:
-            pass
+        except Exception as exc:
+            raise HTTPException(502, f"Monitoring run failed: {exc}") from exc
     cfg = db.query(MonitoringConfigEntry).first()
     if cfg:
         cfg.last_run_at = datetime.utcnow()
         cfg.last_status = "completed"
         db.commit()
-    return {"status": res["drift"]["status"], "new_alerts": created, "drift": res["drift"]}
+    return {"monitoring_run_id": monitoring_run_id, "status": res["drift"]["status"], "new_alerts": created, "drift": res["drift"]}
 
 
 @app.post(f"{settings.api_prefix}/monitoring/alerts/{{alert_id}}/ack")
@@ -2000,10 +2179,14 @@ class AssociationRulesRequest(BaseModel):
 def get_automl_capabilities():
     return {
         "library_versions": get_library_versions(),
-        "regression": list(SUPPORTED_SKLEARN_REGRESSORS.keys()),
-        "classification": list(SUPPORTED_CLASSIFIERS.keys()),
-        "clustering": list(SUPPORTED_CLUSTERERS.keys()),
-        "anomaly_detection": list(SUPPORTED_ANOMALY_MODELS.keys()),
+        "feature_selection": [] if SKLEARN_ERROR else list(SUPPORTED_SELECTION_METHODS),
+        "validation": {"regression": ["kfold"], "classification": ["stratified_kfold"]},
+        "compute_profiles": [],
+        "dependency_error": SKLEARN_ERROR or None,
+        "regression": [] if SKLEARN_ERROR else list(SUPPORTED_ALGORITHMS),
+        "classification": [] if SKLEARN_ERROR else list(SUPPORTED_CLASSIFIERS.keys()),
+        "clustering": [] if SKLEARN_ERROR else list(SUPPORTED_CLUSTERERS.keys()),
+        "anomaly_detection": [] if SKLEARN_ERROR else list(SUPPORTED_ANOMALY_MODELS.keys()),
         "association_rules": ["apriori"],
         "serving_mode": settings.serving_deployment_mode,
         "mlflow_pyfunc_enabled": True,
@@ -2012,7 +2195,7 @@ def get_automl_capabilities():
     }
 
 
-class ClassificationRequest(BaseModel):
+class ClassificationRequest(TrainRequest):
     connection_id: str
     schema_name: str = "main"
     table_name: str
@@ -2027,25 +2210,8 @@ class ClassificationRequest(BaseModel):
 
 @app.post(f"{settings.api_prefix}/automl/classification/train")
 def train_classification_endpoint(req: ClassificationRequest, db: Session = Depends(get_db)):
-    try:
-        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
-        res = train_classification_suite(
-            df,
-            target_column=req.target_column,
-            selected_columns=req.selected_columns or None,
-            excluded_columns=req.excluded_columns,
-            algorithms=req.algorithms,
-            cv_folds=req.cv_folds,
-            test_size=req.test_size,
-            random_seed=req.random_seed,
-            mlflow_tracking_uri=settings.mlflow_tracking_uri,
-            mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_classification_{req.table_name}",
-        )
-        _audit(db, "classification_trained", "dataset", req.table_name, f"target={req.target_column}, winner={res['models'][0]['name']}")
-        db.commit()
-        return res
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    req.classification = True
+    return train_models_sync(req, db)
 
 
 class ClusteringRequest(BaseModel):

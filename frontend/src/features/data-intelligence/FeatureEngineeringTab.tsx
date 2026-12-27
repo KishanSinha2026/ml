@@ -1,3 +1,4 @@
+import { api } from '../../services/apiClient';
 import { useState } from 'react';
 import { Plus, ShieldCheck, Layers } from 'lucide-react';
 import { Badge, Button, Card } from '../../components/ui/primitives';
@@ -14,11 +15,12 @@ const PRESETS = [
 
 export function FeatureEngineeringTab() {
   const {
-    datasetRows,
+    datasetRows, selectedConnectionId, selectedSchema, selectedTable,
     targetColumn,
     columnRoles,
     excludedColumns,
     featureSelectionMethod,
+    selectionK, selectionThreshold, corrThreshold, fittedFeatures, backendHealth,
     featureSelectionPreset,
     pcaEnabled,
     pcaComponents,
@@ -39,8 +41,39 @@ export function FeatureEngineeringTab() {
   ).length;
   const enabledEngineered = engineeredFeatures.filter((f) => f.enabled).length;
 
-  const handleAddFeature = () => {
+  const [report, setReport] = useState<{ key: string; message: string; associations?: Awaited<ReturnType<typeof api.featureAssociations>> }>();
+  const source = { connection_id: selectedConnectionId, schema_name: selectedSchema,
+    table_name: selectedTable, target_column: targetColumn, excluded_columns: excludedColumns };
+  const key = JSON.stringify([source, featureSelectionMethod, selectionK, selectionThreshold, corrThreshold, pcaEnabled, pcaComponents, newName, newFormula]);
+  const preview = report?.key === key ? report : undefined;
+  const setPreview = (message: string) => setReport({ key, message });
+  const previewFeatures = async () => {
+    try {
+      const messages: string[] = [];
+      const associations = await api.featureAssociations({ ...source, corr_threshold: corrThreshold });
+      messages.push('Target relevance: ' + associations.target_associations.map(a => a.feature + ': ' + a.score).join(', '));
+      if (featureSelectionMethod !== 'manual') {
+        const result = await api.featurePreview('select', { ...source, method: featureSelectionMethod,
+          k: selectionK, threshold: selectionThreshold ?? 0, corr_threshold: corrThreshold });
+        messages.push(`Selected ${result.selected_count}/${result.original_count}: ${result.selected_features?.join(', ')}. Removed: ${result.removed_features?.join(', ') || 'none'}. ${result.evidence} (${result.duration_ms} ms)`);
+        messages.push('Scores: ' + Object.entries(result.feature_scores ?? {}).map(([name, score]) => name + ': ' + (score ?? 'undefined')).join(', '));
+      }
+      if (pcaEnabled) {
+        const result = await api.featurePreview('pca-preview', { ...source, n_components: pcaComponents });
+        messages.push('PCA explained variance: ' + result.total_explained_pct + '%');
+      }
+      setReport({ key, message: messages.join(' · '), associations });
+    } catch (err) { setPreview(String(err)); }
+  };
+
+  const handleAddFeature = async () => {
     if (!newName.trim() || !newFormula.trim()) return;
+    try {
+      await api.featurePreview('validate-expression', {
+        ...source, name: newName.trim().toLowerCase().replace(/\s+/g, '_'), expression: newFormula.trim(),
+      });
+      setPreview('Expression validated. Review for indirect target leakage.');
+    } catch (err) { setPreview(String(err)); return; }
     addEngineeredFeature({
       id: `ef-${Date.now()}`,
       name: newName.trim().toLowerCase().replace(/\s+/g, '_'),
@@ -48,7 +81,7 @@ export function FeatureEngineeringTab() {
       type: newType,
       enabled: true,
       leakageSafe: false,
-      note: 'User-defined derived feature — requires backend validation before training',
+      note: 'Expression checked when added. Review indirect leakage before training.',
     });
     setNewName('');
     setNewFormula('');
@@ -64,7 +97,7 @@ export function FeatureEngineeringTab() {
             <button
               key={p.id}
               type="button"
-              onClick={() => setFeatureSettings({ featureSelectionPreset: p.id })}
+              disabled title="Preset automation is not supported; select a method below"
               className={cn(
                 'p-3 rounded-[9px] border text-left transition-all bg-white',
                 active ? 'border-[#2563EB] ring-2 ring-blue-500/10' : 'border-[#E2E8F0] hover:border-slate-300'
@@ -86,17 +119,18 @@ export function FeatureEngineeringTab() {
             </label>
             <select
               value={featureSelectionMethod}
+              disabled={!!backendHealth?.training_dependency_error}
               onChange={(e) => setFeatureSettings({ featureSelectionMethod: e.target.value })}
               className="px-2.5 py-1.5 border rounded-[7px] text-[12px] bg-white"
             >
-              <option>Manual + Correlation Review</option>
-              <option>Variance Threshold</option>
-              <option>Mutual Information</option>
-              <option>SelectKBest</option>
-              <option>Recursive Feature Elimination (RFE)</option>
-              <option>L1-based (Lasso)</option>
-              <option>Tree-based Importance</option>
-              <option>Permutation Importance</option>
+              <option value="manual">Manual + Correlation Review</option>
+              <option value="variance_threshold">Variance Threshold</option>
+              <option value="mutual_info">Mutual Information</option>
+              <option value="select_k_best">SelectKBest</option>
+              <option value="rfe">Recursive Feature Elimination (RFE)</option>
+              <option value="lasso">L1-based (Lasso)</option>
+              <option value="tree_based">Tree-based Importance</option>
+              <option value="correlation_filter">Correlation Filter</option>
             </select>
           </div>
           <div className="flex items-center gap-2 pt-3 text-[12px]">
@@ -110,6 +144,23 @@ export function FeatureEngineeringTab() {
         </Badge>
       </Card>
 
+      {['select_k_best', 'mutual_info', 'tree_based', 'rfe'].includes(featureSelectionMethod) && (
+        <label>Features to retain <input type="number" min={1} step={1} placeholder="Auto"
+          value={selectionK ?? ''} onChange={e => setFeatureSettings({ selectionK: e.target.value ? Math.max(1, Math.floor(Number(e.target.value))) : undefined })} /></label>
+      )}
+      {featureSelectionMethod === 'variance_threshold' && (
+        <label>Minimum variance <input type="number" min={0} step="any" value={selectionThreshold ?? 0}
+          onChange={e => setFeatureSettings({ selectionThreshold: Math.max(0, Number(e.target.value)) })} /></label>
+      )}
+      {backendHealth?.training_dependency_error && <p role="alert">{backendHealth.training_dependency_error}</p>}
+      <Button onClick={previewFeatures} disabled={!selectedTable || !targetColumn}>
+        Preview feature analysis
+      </Button>
+      {preview && <p role="status">Exploratory only, not fitted training results: {preview.message}</p>}
+      {fittedFeatures && <p>Last fitted pipeline: {fittedFeatures.selected_features.join(', ')}.
+        Outputs: {fittedFeatures.output_features.join(', ')}.
+        {fittedFeatures.pca_cumulative?.length ? ' Cumulative PCA variance: ' + fittedFeatures.pca_cumulative.map(v => (v * 100).toFixed(2) + '%').join(', ') : ''}</p>}
+      {!datasetRows.length && <p>Completeness: Not Evaluated</p>}
       {/* Feature Selection Table */}
       <Card className="overflow-hidden">
         <div className="px-3.5 py-2.5 border-b border-[#E2E8F0]">
@@ -151,12 +202,13 @@ export function FeatureEngineeringTab() {
                         <div className="w-20 h-1.5 bg-slate-100 rounded-full overflow-hidden">
                           <div className="h-full bg-[#2563EB]" style={{ width: `${completeness}%` }} />
                         </div>
-                        <span className="font-mono text-[11px] tabular-nums">{completeness}%</span>
+                        <span className="font-mono text-[11px] tabular-nums">{datasetRows.length ? completeness + '%' : 'Not Evaluated'}</span>
                       </div>
                     </td>
                     <td className="px-2.5 py-2">
                       <Badge tone={isConst ? 'amber' : 'slate'}>
-                        {isConst ? 'Constant' : 'Not Evaluated'}
+                        {isConst ? 'Constant' : !preview?.associations ? 'Not Evaluated' :
+                          preview.associations.high_correlation_pairs.some(pair => [pair.feature_a, pair.feature_b].includes(col.name)) ? 'High correlation' : 'No flagged pair'}
                       </Badge>
                     </td>
                     <td className="px-2.5 py-2">
@@ -242,6 +294,7 @@ export function FeatureEngineeringTab() {
               <input
                 type="checkbox"
                 checked={pcaEnabled}
+                disabled={!!backendHealth?.training_dependency_error}
                 onChange={(e) => setFeatureSettings({ pcaEnabled: e.target.checked })}
               />
               Enable

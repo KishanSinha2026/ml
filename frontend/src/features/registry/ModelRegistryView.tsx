@@ -138,7 +138,7 @@ export function ModelRegistryView({ embedded = false }: { embedded?: boolean }) 
                       <div>{m.runId.slice(0, 12)}</div>
                       <div>dataset {m.datasetVersion}</div>
                     </td>
-                    <td className="px-2.5 py-2.5 text-right font-mono font-bold text-[#2563EB]">{m.r2.toFixed(3)}</td>
+                    <td className="px-2.5 py-2.5 text-right font-mono font-bold text-[#2563EB]">{m.r2?.toFixed(3) ?? 'N/A'}</td>
                     <td className="px-2.5 py-2.5 text-slate-600">{m.owner}</td>
                     <td className="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
                       {m.alias !== 'Champion' && m.alias !== 'Production' && (

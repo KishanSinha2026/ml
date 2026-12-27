@@ -110,7 +110,8 @@ def main():
 
     print("\n=== 7. VERIFY MLFLOW ARTIFACTS LOGGED (signature, fi, optuna, prep, deps) ===")
     import mlflow
-    mlflow.set_tracking_uri("sqlite:///C:/Users/Techteam/Desktop/Automl/data/mlflow_tracking.db")
+    from backend.app.core.config import settings
+    mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
     cl = mlflow.tracking.MlflowClient()
     child_arts = [a.path for a in cl.list_artifacts(best_b["runId"])]
     parent_arts = [a.path for a in cl.list_artifacts(tb["parent_run_id"])]
@@ -118,11 +119,29 @@ def main():
     print("Child artifacts:", child_arts)
 
     print("\n=== 8. VERIFY CONTEXT-AWARE MCP SERVER TOOL ===")
-    import mcp_server.server as ms
-    res_ms = ms.diagnose_model_health(training_job_id=tb["job_id"])
+    import asyncio
+    res_ms = asyncio.run(call_mcp("diagnose_model_health", {"training_job_id": tb["job_id"]}))
     print("MCPServer diagnose_model_health:", res_ms["model_name"], "source:", res_ms["source"], "health:", res_ms["health"])
 
     print("\nALL 8 CHECKS PASSED!")
+
+async def call_mcp(tool, arguments):
+    import json
+    import os
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    params = StdioServerParameters(
+        command=sys.executable, cwd=str(ROOT), env=dict(os.environ),
+        args=["-B", "-c", "from mcp_server.server import mcp; mcp.run(transport='stdio')"],
+    )
+    async with stdio_client(params) as (reader, writer):
+        async with ClientSession(reader, writer) as session:
+            await session.initialize()
+            response = await session.call_tool(tool, arguments=arguments)
+            if response.model_dump(by_alias=True).get("isError"):
+                raise RuntimeError(response.content[0].text)
+            return json.loads(response.content[0].text)
+
 
 if __name__ == "__main__":
     main()

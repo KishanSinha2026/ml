@@ -47,6 +47,8 @@ export interface BackendHealth {
   mcp_server_url: string;
   llm_provider: string;
   supported_algorithms: string[];
+  supported_classifiers: string[];
+  training_dependency_error?: string | null;
   sklearn_available: boolean;
   optuna_available: boolean;
   mlflow: {
@@ -69,6 +71,7 @@ export interface TrainJobStatusResponse {
 }
 
 export interface RealTrainResponse {
+  preprocessing_summary?: { selected_features: string[]; output_features: string[]; pca_cumulative?: number[] };
   job_id?: string;
   experiment_id: string;
   parent_run_id: string;
@@ -83,8 +86,15 @@ export interface RealTrainResponse {
   models: ModelCandidateResult[];
 }
 
+export interface ClassificationCandidate {
+  name: string;
+  runId: string;
+  isBaseline: boolean;
+  metrics: { cv_f1_mean: number; accuracy: number; f1: number };
+}
+
 export interface MonitoringResponse {
-  config: { psi_threshold: number; ks_alpha: number; frequency: 'Hourly' | 'Daily' | 'Weekly' };
+  config: { psi_threshold: number; ks_alpha: number; frequency: 'Manual' | 'Hourly' | 'Daily' | 'Weekly' };
   metrics: {
     prediction_volume: number;
     lifetime_predictions?: number;
@@ -112,7 +122,7 @@ export interface MonitoringResponse {
     id: string;
     deployment_id: string;
     input: Record<string, unknown>;
-    prediction: number | null;
+    prediction: number | string | Record<string, unknown> | null;
     latency_ms: number;
     success: boolean;
     error: string;
@@ -209,7 +219,19 @@ export const api = {
       { method: 'POST', body: JSON.stringify(payload) }
     ),
 
+  featurePreview: (operation: 'validate-expression' | 'select' | 'pca-preview', payload: Record<string, unknown>) =>
+    apiFetch<{ selected_features?: string[]; removed_features?: string[]; feature_scores?: Record<string, number | null>;
+      original_count?: number; selected_count?: number; evidence?: string; duration_ms?: number;
+      total_explained_pct?: number; valid?: boolean }>(
+      `/automl/features/${operation}`, { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
   // Recommendations & Training
+  featureAssociations: (payload: Record<string, unknown>) =>
+    apiFetch<{ target_associations: { feature: string; score: number }[];
+      high_correlation_pairs: { feature_a: string; feature_b: string }[] }>(
+      '/automl/profile', { method: 'POST', body: JSON.stringify(payload) }
+    ),
   getRecommendations: (payload: Record<string, unknown>) =>
     apiFetch<{ source: string; recommendations: AIRecommendation[] }>('/automl/recommendations', {
       method: 'POST',
@@ -247,7 +269,10 @@ export const api = {
         hyperparameterNotes: string;
         mlflowEnabled: boolean;
         createdAt: string;
-        models: ModelCandidateResult[];
+        problemType: string;
+        targetColumn: string;
+        tableName: string;
+        models: ModelCandidateResult[] | ClassificationCandidate[];
       }>;
     }>('/experiments'),
   selectChampion: (payload: { training_job_id: string; model_run_id: string; model_name: string; priority: string }) =>
@@ -281,7 +306,7 @@ export const api = {
     name: string;
     environment: string;
     deployment_type: string;
-    compute_profile: string;
+    serving_mode?: 'mlflow_models_serve';
   }) =>
     apiFetch<{ id: string; status: string; endpoint_url: string; input_schema: string[] }>('/deployments', {
       method: 'POST',
@@ -293,7 +318,7 @@ export const api = {
     apiFetch<{
       deployment_id: string;
       model: string;
-      prediction: Record<string, number>;
+      prediction: number | string | Record<string, number | string>;
       latency_ms: number;
       features_used: string[];
     }>(`/deployments/${depId}/predict`, { method: 'POST', body: JSON.stringify({ features }) }),

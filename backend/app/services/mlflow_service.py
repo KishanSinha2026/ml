@@ -72,15 +72,21 @@ def get_mlflow_status() -> dict[str, Any]:
         }
 
 
-def register_mlflow_model(run_id: str, model_name: str, alias: str = "Candidate") -> dict[str, Any]:
-    mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
-    client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
-    model_uri = f"runs:/{run_id}/model"
-    mv = mlflow.register_model(model_uri=model_uri, name=model_name)
-    try:
-        client.set_registered_model_alias(name=model_name, alias=alias, version=mv.version)
-    except Exception:
-        pass
+def register_mlflow_model(run_id: str, model_name: str, alias: str, *, model_uri: str,
+                          snapshot_id: str, checksum: str, tracking_uri: str) -> dict[str, Any]:
+    mlflow.set_tracking_uri(tracking_uri)
+    client = MlflowClient(tracking_uri=tracking_uri)
+    info = mlflow.models.get_model_info(model_uri)
+    if not info.signature or not info.signature.outputs or info.run_id != run_id:
+        raise ValueError("Invalid MLflow signature or candidate run lineage.")
+    tags = client.get_run(run_id).data.tags
+    lineage = {"dataset.snapshot_id": snapshot_id, "dataset.snapshot_sha256": checksum}
+    if any(not value or tags.get(key) != value for key, value in lineage.items()):
+        raise ValueError("MLflow run has missing or mismatched snapshot lineage.")
+    mv = mlflow.register_model(model_uri=model_uri, name=model_name, tags=lineage)
+    if mv.status != "READY":
+        raise RuntimeError(f"MLflow version {mv.version} is {mv.status}")
+    client.set_registered_model_alias(name=model_name, alias=alias, version=mv.version)
     return {
         "name": model_name,
         "version": str(mv.version),

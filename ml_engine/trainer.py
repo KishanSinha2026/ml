@@ -60,6 +60,11 @@ def _try_import_sklearn() -> bool:
         return False
 
 
+def _fold_features(numeric, categorical, config):
+    from .feature_engineering import FittedFeatures
+    return FittedFeatures(numeric, categorical, config, config.get("__feature_settings__", {}))
+
+
 class _FoldPreprocessor:
     """
     Leakage-safe preprocessing fitted strictly inside each training fold.
@@ -605,50 +610,10 @@ def predict_from_artifact(artifact_path: str, payload: dict[str, Any]) -> dict[s
 
 
 def _build_estimator(algo_id: str, params: dict[str, Any], seed: int):
-    # Use REAL scikit-learn estimators when available (honest engine reporting!)
-    if _try_import_sklearn():
-        try:
-            from .sklearn_engine import SUPPORTED_SKLEARN_REGRESSORS, build_sklearn_regressor
-            est = build_sklearn_regressor(algo_id, params, seed)
-            label = "Mean Baseline" if algo_id == "mean_baseline" else SUPPORTED_SKLEARN_REGRESSORS.get(algo_id, algo_id)
-            return label, est
-        except Exception:
-            pass
-    if algo_id == "linear_regression":
-        return "Linear Regression", _RidgeModel(alpha=1e-6)
-    if algo_id == "ridge":
-        return "Ridge Regression", _RidgeModel(alpha=float(params.get("alpha", 1.0)))
-    if algo_id == "lasso":
-        return "Lasso", _ElasticNetModel(alpha=float(params.get("alpha", 0.1)), l1_ratio=1.0)
-    if algo_id == "elastic_net":
-        return "Elastic Net", _ElasticNetModel(alpha=float(params.get("alpha", 0.1)), l1_ratio=float(params.get("l1_ratio", 0.5)))
-    if algo_id == "decision_tree":
-        return "Decision Tree", _DecisionTreeModel(
-            int(params.get("max_depth", 6)),
-            int(params.get("min_samples_leaf", 3)),
-            None,
-            float(params.get("ccp_alpha", 0.0)),
-            seed,
-        )
-    if algo_id == "random_forest":
-        return "Random Forest", _RandomForestModel(
-            int(params.get("n_estimators", 24)),
-            int(params.get("max_depth", 8)),
-            int(params.get("min_samples_leaf", 2)),
-            float(params.get("ccp_alpha", 0.0)),
-            seed,
-        )
-    if algo_id == "gradient_boosting":
-        return "Gradient Boosting", _GradientBoostingModel(
-            int(params.get("n_estimators", 32)),
-            float(params.get("learning_rate", 0.1)),
-            int(params.get("max_depth", 4)),
-            int(params.get("min_samples_leaf", 3)),
-            float(params.get("subsample", 0.85)),
-            float(params.get("ccp_alpha", 0.0)),
-            seed,
-        )
-    return "Mean Baseline", _MeanModel()
+    from .sklearn_engine import SUPPORTED_SKLEARN_REGRESSORS, build_sklearn_regressor
+    est = build_sklearn_regressor(algo_id, params, seed)
+    label = "Mean Baseline" if algo_id == "mean_baseline" else SUPPORTED_SKLEARN_REGRESSORS[algo_id]
+    return label, est
 
 
 def _score_cv(
@@ -667,8 +632,8 @@ def _score_cv(
     fold_tr, fold_va, fold_rmse = [], [], []
     for fi, (f_tr, f_va) in enumerate(folds):
         df_ft, y_ft, _ = _apply_train_trimming(df_dev.iloc[f_tr].reset_index(drop=True), y_dev[f_tr], num_cols, prep_configs)
-        fp = _FoldPreprocessor(num_cols, cat_cols, prep_configs)
-        X_ft = fp.fit_transform(df_ft[feature_cols])
+        fp = _fold_features(num_cols, cat_cols, prep_configs)
+        X_ft = fp.fit_transform(df_ft[feature_cols], y_ft)
         X_fv = fp.transform(df_dev.iloc[f_va][feature_cols])
         _, est = _build_estimator(algo_id, params, seed + fi * 101)
         est.fit(X_ft, y_ft)
@@ -676,7 +641,13 @@ def _score_cv(
         p_va = est.predict(X_fv)
         fold_tr.append(_r2(y_ft, p_tr))
         fold_va.append(_r2(y_dev[f_va], p_va))
-        fold_rmse.append(_rmse(y_dev[f_va], p_va))
+        residual = y_dev[f_va] - p_va
+        if metric == "mae":
+            fold_rmse.append(float(np.abs(residual).mean()))
+        elif metric == "neg_mse":
+            fold_rmse.append(float(np.square(residual).mean()))
+        else:
+            fold_rmse.append(_rmse(y_dev[f_va], p_va))
     return float(np.mean(fold_tr)), float(np.mean(fold_va)), float(np.std(fold_va)), fold_va, fold_rmse
 
 
@@ -734,7 +705,7 @@ def _optimize_with_optuna(
             _, cv_r2, _, _, fold_rmse = _score_cv(
                 algo_id, params, df_dev, y_dev, folds, feature_cols, num_cols, cat_cols, prep_configs, seed, metric
             )
-            score = float(np.mean(fold_rmse)) if metric == "rmse" else cv_r2
+            score = cv_r2 if metric == "r2" else float(np.mean(fold_rmse))
             trial_history.append(
                 {
                     "number": trial.number,
@@ -751,13 +722,13 @@ def _optimize_with_optuna(
             trial_history.append({"number": trial.number, "params": params, "score": None, "metric": metric, "state": f"FAIL: {exc}"})
             raise optuna.TrialPruned()
 
-    study.optimize(objective, n_trials=n_trials, timeout=max(5, int(timeout_sec)), catch=(Exception,))
+    study.optimize(objective, n_trials=n_trials, timeout=max(5, int(timeout_sec)))
     best_params = dict(base_params)
     try:
         if study.best_trial and study.best_params:
             best_params.update(study.best_params)
-    except ValueError:
-        pass
+    except ValueError as exc:
+        raise ValueError(f"No successful Optuna trial for {algo_id}: {trial_history[-1:]}") from exc
     return best_params, trial_history
 
 
@@ -768,6 +739,7 @@ def run_real_training_suite(
     selected_columns: list[str] | None = None,
     excluded_columns: list[str] | None = None,
     prep_configs: dict[str, dict[str, Any]] | None = None,
+    feature_engineering: dict[str, Any] | None = None,
     algorithms: list[str] | None = None,
     cv_folds: int = 5,
     test_size: float = 0.15,
@@ -804,7 +776,8 @@ def run_real_training_suite(
     t0 = time.perf_counter()
     deadline = t0 + max(15, int(timeout_sec))
     engine_name = "sklearn" if _try_import_sklearn() else "numpy_deterministic"
-    prep_cfgs = prep_configs or {}
+    prep_cfgs = dict(prep_configs or {})
+    prep_cfgs["__feature_settings__"] = {**(feature_engineering or {}), "target": target_column, "seed": random_seed}
     run_logs: list[str] = []
 
     def emit(stage: str, pct: int, msg: str):
@@ -818,6 +791,12 @@ def run_real_training_suite(
         if time.perf_counter() > deadline:
             raise TrainingTimeoutError(f"Training exceeded timeout budget ({timeout_sec}s).")
 
+    if algorithms == []:
+        raise ValueError("Select at least one algorithm.")
+    if optuna_enabled and not OPTUNA_AVAILABLE:
+        raise ValueError("Optuna was requested but is unavailable.")
+    if optimization_metric not in ("r2", "rmse", "mae", "neg_mse"):
+        raise ValueError(f"Unsupported optimization metric: {optimization_metric}")
     requested = algorithms or ["gradient_boosting", "decision_tree", "ridge", "random_forest"]
     unsupported = [a for a in requested if a not in SUPPORTED_ALGORITHMS]
     if unsupported:
@@ -909,7 +888,7 @@ def run_real_training_suite(
         diag_idx = np.sort(diag_rng.choice(len(df_dev), size=max_diag_rows, replace=False))
         df_dev_cv = df_dev.iloc[diag_idx].reset_index(drop=True)
         y_dev_cv = y_dev[diag_idx]
-        eff_cv_folds = min(cv_folds, 3)
+        eff_cv_folds = cv_folds
     else:
         df_dev_cv = df_dev
         y_dev_cv = y_dev
@@ -949,8 +928,8 @@ def run_real_training_suite(
     save_artifact({"holdout_df": df_test[feature_cols], "holdout_y": y_test}, eval_dir / "holdout.pkl")
 
     emit("Prepare Features", 14, f"Fitting leakage-safe pipeline on {len(df_train)} train rows (removed {rows_before - len(work_df)} dups, trimmed {trimmed_train_rows} outliers)")
-    prep_hold = _FoldPreprocessor(num_cols, cat_cols, prep_cfgs)
-    X_tr_hold = prep_hold.fit_transform(df_train[feature_cols])
+    prep_hold = _fold_features(num_cols, cat_cols, prep_cfgs)
+    X_tr_hold = prep_hold.fit_transform(df_train[feature_cols], y_train)
     X_va_hold = prep_hold.transform(df_val[feature_cols])
     prep_summary = {
         "rows_before": rows_before,
@@ -961,6 +940,10 @@ def run_real_training_suite(
         "capped_train_values": prep_hold.stats["capped_values"],
         "output_feature_count": len(prep_hold.output_feature_names),
         "output_features": prep_hold.output_feature_names,
+        "selected_features": prep_hold.selected_names,
+        "selection": prep_hold.selection,
+        "pca_variance": prep_hold.pca.explained_variance_ratio_.tolist() if prep_hold.pca is not None else None,
+        "pca_cumulative": np.cumsum(prep_hold.pca.explained_variance_ratio_).tolist() if prep_hold.pca is not None else None,
     }
 
     results: list[dict[str, Any]] = []
@@ -1170,10 +1153,10 @@ def run_real_training_suite(
 
                 y_tr_eval_idx = np.arange(min(len(X_tr_hold), rows_seen))
                 train_r2 = _r2(y_train[y_tr_eval_idx], main_est.predict(X_tr_hold[y_tr_eval_idx]))
-                cv_mean = batch_history[-1]["val_r2"]
-                cv_std = float(np.std([b["val_r2"] for b in batch_history]))
-                fold_va = [b["val_r2"] for b in batch_history]
-                fold_rmse = [b["rmse"] for b in batch_history]
+                _, cv_mean, cv_std, fold_va, fold_rmse = _score_cv(
+                    algo_id, chosen_params, df_dev_cv, y_dev_cv, folds, feature_cols,
+                    num_cols, cat_cols, prep_cfgs, random_seed, optimization_metric
+                )
             else:
                 train_r2, cv_mean, cv_std, fold_va, fold_rmse = _score_cv(
                     algo_id, chosen_params, df_dev_cv, y_dev_cv, folds, feature_cols, num_cols, cat_cols, prep_cfgs, random_seed, optimization_metric
@@ -1205,8 +1188,8 @@ def run_real_training_suite(
                 for frac in lc_fracs:
                     check_guardrails()
                     k = max(10, int(len(df_train) * frac))
-                    lc_p = _FoldPreprocessor(num_cols, cat_cols, prep_cfgs)
-                    X_lt = lc_p.fit_transform(df_train.iloc[:k][feature_cols])
+                    lc_p = _fold_features(num_cols, cat_cols, prep_cfgs)
+                    X_lt = lc_p.fit_transform(df_train.iloc[:k][feature_cols], y_train[:k])
                     X_lv = lc_p.transform(df_val[feature_cols])
                     _, lc_est = _build_estimator(algo_id, chosen_params, random_seed)
                     lc_est.fit(X_lt, y_train[:k])
@@ -1307,8 +1290,10 @@ def run_real_training_suite(
                     try:
                         from .sklearn_engine import log_mlflow_pyfunc_model
                         pyfunc_uri = log_mlflow_pyfunc_model(serving_bundle, df_val[feature_cols].head(3).reset_index(drop=True), artifact_path="pyfunc_model")
-                    except Exception:
-                        pyfunc_uri = None
+                        mlflow.log_dict({"predictions": y_val_pred.tolist(), "split": "validation"},
+                                        "reference_predictions.json")
+                    except Exception as exc:
+                        raise RuntimeError(f"MLflow packaging failed for {algo_id}: {exc}") from exc
 
                     # Signature, input example, feature importance & Optuna trials
                     sig_path = artifact_dir / f"{algo_id}_signature.json"
@@ -1373,7 +1358,6 @@ def run_real_training_suite(
                     "durationMs": int(duration_ms),
                     "modelSizeKb": int(size_kb),
                     "latencyMs": latency_ms,
-                    "explainabilityScore": 0.96 if algo_id in ("linear_regression", "ridge", "lasso", "elastic_net") else 0.9 if algo_id == "decision_tree" else 0.65,
                     "hyperparameters": chosen_params,
                     "optunaTrials": trials_log,
                     "foldScores": [round(s, 4) for s in fold_va],
@@ -1394,7 +1378,7 @@ def run_real_training_suite(
             emit("Validate Models", pct + 5, f"Done {display_name}: CV R²={cv_mean:.3f}, RMSE={rmse_val:.2f}, gap={gap:.2f} [{health}]")
 
         # Sort & rank before closing parent run so ALL summary metrics + leaderboard log on the parent run too!
-        if optimization_metric == "rmse":
+        if optimization_metric in ("rmse", "neg_mse"):
             results.sort(key=lambda m: (1 if m["isBaseline"] else 0, m["rmse"]))
         elif optimization_metric == "mae":
             results.sort(key=lambda m: (1 if m["isBaseline"] else 0, m["mae"]))

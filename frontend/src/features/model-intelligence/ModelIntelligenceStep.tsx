@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { api } from '../../services/apiClient';
 import {
   Trophy,
   Lock,
@@ -33,6 +34,7 @@ export function ModelIntelligenceStep({
 }) {
   const {
     leaderboardModels,
+    classificationRun, refreshModels,
     selectedModelId,
     rankingMetric,
     championPriority,
@@ -82,7 +84,6 @@ export function ModelIntelligenceStep({
   const bestCandidate = [...leaderboardModels]
     .filter((m) => !m.isBaseline && m.approvalStatus !== 'Rejected')
     .sort((a, b) => {
-      if (championPriority === 'explainability') return b.explainabilityScore - a.explainabilityScore;
       if (championPriority === 'latency') return a.latencyMs - b.latencyMs;
       if (championPriority === 'low_resource') return a.modelSizeKb - b.modelSizeKb;
       if (championPriority === 'balanced') return b.r2 - b.generalizationGap * 0.25 - (a.r2 - a.generalizationGap * 0.25);
@@ -90,6 +91,36 @@ export function ModelIntelligenceStep({
     })[0];
 
   const meetsCriteria = (bestCandidate?.r2 ?? 0) >= 0.2;
+  const [registration, setRegistration] = useState('');
+  if (mlCategory === 'classification') {
+    const winner = classificationRun?.models.find(m => !m.isBaseline);
+    const register = async () => {
+      if (!winner || !classificationRun) return;
+      setRegistration('Registering…');
+      try {
+        const result = await api.registerModel({
+          training_job_id: classificationRun.id, run_id: winner.runId,
+          model_name: (selectedTable + '_' + targetColumn).replace(/[^A-Za-z0-9_-]/g, '_'),
+          alias: 'Candidate',
+        });
+        await refreshModels();
+        setRegistration(`Registered ${result.name} ${result.version}`);
+      } catch (err) { setRegistration(String(err)); }
+    };
+    return <Card className="p-5 space-y-3">
+      <h2 className="font-semibold">Classification · Stratified cross-validation</h2>
+      {!winner ? <p>No completed classification run for this table and target.</p> : <>
+        <table className="w-full text-left text-sm">
+          <thead><tr><th>Classifier</th><th>CV weighted F1</th><th>Holdout accuracy</th><th>Holdout F1</th></tr></thead>
+          <tbody>{classificationRun?.models.map(m => <tr key={m.runId}>
+            <td>{m.name}</td><td>{m.metrics.cv_f1_mean}</td><td>{m.metrics.accuracy}</td><td>{m.metrics.f1}</td>
+          </tr>)}</tbody>
+        </table>
+        <Button disabled={registration === 'Registering…'} onClick={register}>Register {winner.name} in MLflow</Button>
+        <p role="status">{registration}</p>
+      </>}
+    </Card>;
+  }
 
   if (!selectedModel) {
     return (
@@ -253,7 +284,7 @@ export function ModelIntelligenceStep({
           >
             <option value="performance">Priority: Predictive Performance</option>
             <option value="balanced">Priority: Balanced (R² − gap penalty)</option>
-            <option value="explainability">Priority: Explainability First</option>
+            <option disabled value="explainability">Explainability ranking unavailable</option>
             <option value="latency">Priority: Low Latency</option>
             <option value="low_resource">Priority: Low Resource Usage</option>
           </select>

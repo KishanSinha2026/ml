@@ -402,6 +402,7 @@ export function MonitoringView({
                 onChange={(e) => handleSaveConfig(data.config.psi_threshold, e.target.value)}
                 className="px-2.5 py-1 border border-[#E2E8F0] rounded-[7px] text-[12px] bg-white"
               >
+                <option>Manual</option>
                 <option>Hourly</option>
                 <option>Daily</option>
                 <option>Weekly</option>
@@ -466,7 +467,7 @@ export function MonitoringView({
                           {JSON.stringify(r.input)}
                         </td>
                         <td className="px-3 py-2 text-right font-mono font-semibold text-[#2563EB]">
-                          {r.prediction !== null ? r.prediction.toFixed(2) : '—'}
+                          {typeof r.prediction === 'number' ? r.prediction.toFixed(2) : r.prediction ? JSON.stringify(r.prediction) : '—'}
                         </td>
                         <td className="px-3 py-2 text-right font-mono text-[#64748B]">{r.latency_ms.toFixed(2)} ms</td>
                         <td className="px-4 py-2">

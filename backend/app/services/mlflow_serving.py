@@ -13,6 +13,9 @@ Manages genuine supervised `mlflow models serve` subprocesses:
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import mlflow
+from ..core.config import DATA_DIR
 import socket
 import subprocess
 import sys
@@ -45,21 +48,58 @@ class MlflowServingManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._servers: dict[str, ManagedServer] = {}
+        self._operations = [threading.RLock() for _ in range(64)]
+
+    def operation(self, deployment_id):
+        return self._operations[hash(deployment_id) % len(self._operations)]
+
 
     def start_server(
         self,
         deployment_id: str,
         model_uri: str,
         tracking_uri: str,
-        sample_payload: dict[str, Any] | None = None,
         ready_timeout_sec: float = 45.0,
     ) -> dict[str, Any]:
-        # Stop any prior server for this deployment first
-        self.stop_server(deployment_id)
-
+        mlflow.set_tracking_uri(tracking_uri)
+        if not model_uri.startswith("models:/"):
+            raise ValueError("Expected registered model version URI")
+        name, version = model_uri[8:].rsplit("/", 1)
+        registered = mlflow.MlflowClient(tracking_uri=tracking_uri).get_model_version(name, version)
+        if registered.status != "READY":
+            raise RuntimeError(f"MLflow version not ready: {registered.status}")
+        folder = mlflow.artifacts.download_artifacts(artifact_uri=model_uri, tracking_uri=tracking_uri)
+        metadata = mlflow.models.Model.load(folder)
+        if "python_function" not in metadata.flavors:
+            raise ValueError("Registered model has no MLflow PyFunc flavor")
+        from importlib.metadata import version as installed_version
+        from packaging.requirements import Requirement
+        manifest = Path(folder) / "requirements.txt"
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            dep = Requirement(line)
+            if dep.marker is None or dep.marker.evaluate():
+                installed = installed_version(dep.name)
+                if not dep.specifier.contains(installed, prereleases=True):
+                    raise RuntimeError(f"Model requires {dep}; installed {installed}")
+        if not metadata.signature or not metadata.signature.inputs or not metadata.signature.outputs:
+            raise ValueError("Missing MLflow input/output signature")
+        columns = metadata.signature.inputs.input_names()
+        example = metadata.load_input_example(folder)
+        if example is None or example.empty or not columns:
+            raise ValueError("Missing MLflow tabular input example or named columns")
+        import json
+        sample_payload = json.loads(example[columns].head(1).to_json(orient="records"))[0]
+        if not sample_payload:
+            raise ValueError("Empty MLflow example")
+        logs = DATA_DIR / "serving_logs"
+        logs.mkdir(exist_ok=True)
+        log_path = logs / f"{deployment_id}.log"
         port = _find_free_port()
         env = os.environ.copy()
         env["MLFLOW_TRACKING_URI"] = tracking_uri
+        env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
         env["MLFLOW_DISABLE_AGENT_HINT"] = "1"
 
         cmd = [
@@ -78,13 +118,25 @@ class MlflowServingManager:
             "local",
         ]
 
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
+        with log_path.open("ab") as log:
+            proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=os.name != "nt")
+        if os.name == "nt":
+            # The CLI starts uvicorn as a descendant. Keep the whole tree tied
+            # to this handle, even when the backend itself exits unexpectedly.
+            try:
+                import win32job
+                job = win32job.CreateJobObject(None, f"ProvAI-{proc.pid}-{time.time_ns()}")
+                cls = win32job.JobObjectExtendedLimitInformation
+                limits = win32job.QueryInformationJobObject(job, cls)
+                limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                win32job.SetInformationJobObject(job, cls, limits)
+                win32job.AssignProcessToJobObject(job, int(proc._handle))
+                proc.serving_job = job
+            except Exception:
+                proc.kill()
+                proc.wait()
+                raise
         base_url = f"http://127.0.0.1:{port}"
         ping_url = f"{base_url}/ping"
         inv_url = f"{base_url}/invocations"
@@ -96,11 +148,9 @@ class MlflowServingManager:
         with httpx.Client(timeout=2.0) as client:
             while time.time() < deadline:
                 if proc.poll() is not None:
-                    out = ""
-                    try:
-                        out = (proc.stdout.read() if proc.stdout else "")[-1200:]
-                    except Exception:
-                        pass
+                    with log_path.open("rb") as log:
+                        log.seek(max(0, log_path.stat().st_size - 1500))
+                        out = log.read().decode(errors="replace")
                     raise RuntimeError(f"mlflow models serve exited early (code {proc.returncode}): {out}")
                 try:
                     r = client.get(ping_url)
@@ -116,20 +166,21 @@ class MlflowServingManager:
             self._terminate(proc)
             raise RuntimeError(f"mlflow models serve failed readiness check within {ready_timeout_sec}s: {last_err}")
 
-        # Execute real smoke test prediction when sample_payload is provided
-        smoke_result = None
-        if sample_payload:
-            try:
-                with httpx.Client(timeout=10.0) as client:
-                    sr = client.post(inv_url, json={"dataframe_records": [sample_payload]})
-                    if sr.status_code >= 400:
-                        raise RuntimeError(f"Smoke test HTTP {sr.status_code}: {sr.text[:400]}")
-                    smoke_result = sr.json()
-            except Exception as exc:
-                self._terminate(proc)
-                raise RuntimeError(f"MLflow serving smoke test failed: {exc}") from exc
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                sr = client.post(inv_url, json={"dataframe_records": [sample_payload]})
+                if sr.status_code >= 400:
+                    raise RuntimeError(f"Smoke test HTTP {sr.status_code}: {sr.text[:400]}")
+                smoke_result = sr.json()
+                predictions = smoke_result.get("predictions")
+                if not isinstance(predictions, list) or len(predictions) != 1 or predictions[0] is None:
+                    raise ValueError("Invalid MLflow smoke prediction")
+        except Exception as exc:
+            self._terminate(proc)
+            raise RuntimeError(f"MLflow serving smoke test failed: {exc}") from exc
 
         with self._lock:
+            old = self._servers.get(deployment_id)
             self._servers[deployment_id] = ManagedServer(
                 deployment_id=deployment_id,
                 model_uri=model_uri,
@@ -137,7 +188,10 @@ class MlflowServingManager:
                 process=proc,
             )
 
+        if old:
+            self._terminate(old.process)
         return {
+            "columns": columns,
             "port": port,
             "pid": proc.pid,
             "serving_uri": base_url,
@@ -190,11 +244,15 @@ class MlflowServingManager:
         with httpx.Client(timeout=timeout_sec) as client:
             res = client.post(inv_url, content=raw, headers={"Content-Type": "application/json"})
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if 400 <= res.status_code < 500:
+            raise ValueError(f"MLflow input rejected: {res.text[:500]}")
         if res.status_code >= 400:
             raise RuntimeError(f"MLflow serving rejected request (HTTP {res.status_code}): {res.text[:500]}")
         data = res.json()
-        preds = data.get("predictions", data)
-        pred_val = preds[0] if isinstance(preds, list) and preds else preds
+        preds = data.get("predictions")
+        if not isinstance(preds, list) or len(preds) != 1 or preds[0] is None:
+            raise RuntimeError("Invalid response from MLflow: expected one prediction.")
+        pred_val = preds[0]
         return {"prediction": pred_val, "latency_ms": latency_ms, "serving_uri": f"http://127.0.0.1:{srv.port}"}
 
     def stop_server(self, deployment_id: str) -> bool:
@@ -214,16 +272,22 @@ class MlflowServingManager:
 
     @staticmethod
     def _terminate(proc: subprocess.Popen) -> None:
+        if os.name == "nt":
+            job = getattr(proc, "serving_job", None)
+            if job is not None:
+                job.Close()
+                proc.serving_job = None
+            proc.wait(timeout=10)
+            return
         if proc.poll() is not None:
             return
+        import signal
         try:
-            proc.terminate()
+            os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
 
 
 serving_manager = MlflowServingManager()

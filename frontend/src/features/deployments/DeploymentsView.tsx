@@ -51,7 +51,6 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
         name: `${model.name}-${model.version}-staging`,
         environment: 'Staging',
         deployment_type: 'REST API',
-        compute_profile: 'small',
       });
       await refreshDeployments();
       setFeedback({ ok: true, msg: `Deployed real REST inference endpoint: ${res.endpoint_url}` });
@@ -148,8 +147,8 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
                   <div className="font-mono font-semibold">{dep.errorRate}%</div>
                 </div>
                 <div>
-                  <div className="text-slate-400">Replicas</div>
-                  <div className="font-mono font-semibold">{dep.replicas} ({dep.computeProfile})</div>
+                  <div className="text-slate-400">Serving runtime</div>
+                  <div className="font-mono font-semibold">MLflow</div>
                 </div>
               </div>
 

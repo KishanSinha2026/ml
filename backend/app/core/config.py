@@ -1,3 +1,4 @@
+from typing import Literal
 from pathlib import Path
 from pydantic_settings import BaseSettings
 
@@ -30,7 +31,7 @@ class Settings(BaseSettings):
     default_project_id: str = "proj-default"
     rate_limit_rpm: int = 120
     ssrf_block_metadata: bool = True
-    serving_deployment_mode: str = "shared_fastapi_process"
+    serving_deployment_mode: Literal["mlflow_models_serve"] = "mlflow_models_serve"
 
     class Config:
         env_file = str(ROOT_DIR / ".env")
