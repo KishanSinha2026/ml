@@ -83,8 +83,9 @@ export function EdaTab() {
         catCount++;
       }
 
+      const isIdCol = /(^id$|_id$|uuid)/i.test(meta.name);
       const qualityStatus =
-        meta.name === 'customer_id'
+        isIdCol
           ? 'Leakage Risk'
           : missingPct > 0
             ? 'Missing Values'
@@ -93,7 +94,7 @@ export function EdaTab() {
               : 'Healthy';
 
       const recommendedAction =
-        meta.name === 'customer_id'
+        isIdCol
           ? 'Exclude / Review Leakage'
           : missingPct > 0
             ? 'Impute Median'
@@ -118,7 +119,8 @@ export function EdaTab() {
     const missingCellPct = (missingCells / totalCells) * 100;
     const duplicateRowPct = (duplicates / totalRows) * 100;
     const avgOutlierPct = numCount > 0 ? (outlierSum / (totalRows * numCount)) * 100 : 0;
-    const leakageRiskCount = excludedColumns.includes('customer_id') ? 0 : 1;
+    const idColsActive = schemaCols.filter((c) => /(^id$|_id$|uuid)/i.test(c.name) && !excludedColumns.includes(c.name));
+    const leakageRiskCount = idColsActive.length;
 
     const quality = calculateDataQualityScore({
       missingCellPct,
@@ -211,7 +213,7 @@ export function EdaTab() {
           label="Leakage Risks"
           value={eda.leakageRiskCount}
           tone={eda.leakageRiskCount > 0 ? 'error' : 'success'}
-          sub={eda.leakageRiskCount > 0 ? 'customer_id active' : 'Mitigated'}
+          sub={eda.leakageRiskCount > 0 ? `${eda.leakageRiskCount} ID col(s) active` : 'Mitigated'}
         />
         <div
           onClick={() => setShowFormula((v) => !v)}
@@ -258,9 +260,12 @@ export function EdaTab() {
           <Button
             variant="secondary"
             size="xs"
-            onClick={() => setColumnRole('customer_id', 'Excluded')}
+            onClick={() => {
+              const idCol = schemaCols.find((c) => /(^id$|_id$|uuid)/i.test(c.name) && !excludedColumns.includes(c.name));
+              if (idCol) setColumnRole(idCol.name, 'Excluded');
+            }}
           >
-            <AlertTriangle className="w-3 h-3 text-amber-600" /> Exclude customer_id
+            <AlertTriangle className="w-3 h-3 text-amber-600" /> Exclude ID Columns
           </Button>
         </div>
         <Badge tone="slate">Live stats · {selectedTable || 'No dataset'} ({datasetRows.length.toLocaleString()} rows)</Badge>
@@ -505,8 +510,8 @@ export function EdaTab() {
                   variant="primary"
                   size="xs"
                   onClick={() => {
-                    if (activeProfile.name === 'customer_id') {
-                      setColumnRole('customer_id', 'Excluded');
+                    if (/(^id$|_id$|uuid)/i.test(activeProfile.name)) {
+                      setColumnRole(activeProfile.name, 'Excluded');
                     } else if (activeProfile.missingPct > 0) {
                       updateColumnPrep(activeProfile.name, { imputation: 'median', accepted: true });
                     }

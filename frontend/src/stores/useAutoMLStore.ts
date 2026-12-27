@@ -259,15 +259,7 @@ export interface AutoMLStore {
   runFinalTestEvaluation: () => Promise<void>;
 }
 
-const DEFAULT_PREP_CONFIGS: Record<string, ColumnPrepConfig> = {
-  customer_id: { column: 'customer_id', enabled: true, issue: 'Review identifier leakage', imputation: 'none', outlierMethod: 'iqr', outlierTreatment: 'keep', outlierParam: 1.5, encoding: 'none', scaling: 'none', transform: 'none', aiRecommendation: 'Exclude from features', expectedImpact: 'Prevents target leakage', accepted: true },
-  age: { column: 'age', enabled: true, issue: 'Numeric', imputation: 'median', outlierMethod: 'iqr', outlierTreatment: 'keep', outlierParam: 1.5, encoding: 'none', scaling: 'standard', transform: 'none', aiRecommendation: 'StandardScaler', expectedImpact: 'Stabilizes linear penalty', accepted: true },
-  region: { column: 'region', enabled: true, issue: 'Categorical', imputation: 'mode', outlierMethod: 'iqr', outlierTreatment: 'keep', outlierParam: 1.5, encoding: 'onehot', scaling: 'none', transform: 'none', aiRecommendation: 'One-hot encode', expectedImpact: 'Adds binary columns', accepted: true },
-  contract_type: { column: 'contract_type', enabled: true, issue: 'Categorical', imputation: 'mode', outlierMethod: 'iqr', outlierTreatment: 'keep', outlierParam: 1.5, encoding: 'ordinal', scaling: 'none', transform: 'none', aiRecommendation: 'Ordinal encode', expectedImpact: 'Preserves order', accepted: true },
-  monthly_charges: { column: 'monthly_charges', enabled: true, issue: 'Check missing / outliers', imputation: 'median', outlierMethod: 'iqr', outlierTreatment: 'cap', outlierParam: 1.5, encoding: 'none', scaling: 'robust', transform: 'none', aiRecommendation: 'Median impute + IQR cap', expectedImpact: 'Reduces skew leverage', accepted: true },
-  support_tickets: { column: 'support_tickets', enabled: true, issue: 'Check missing / skew', imputation: 'median', outlierMethod: 'iqr', outlierTreatment: 'keep', outlierParam: 1.5, encoding: 'none', scaling: 'standard', transform: 'log1p', aiRecommendation: 'Median impute + log1p', expectedImpact: 'Softens skew', accepted: true },
-  churned: { column: 'churned', enabled: true, issue: 'Binary categorical', imputation: 'mode', outlierMethod: 'iqr', outlierTreatment: 'keep', outlierParam: 1.5, encoding: 'onehot', scaling: 'none', transform: 'none', aiRecommendation: 'One-hot encode', expectedImpact: 'Binary indicator', accepted: true },
-};
+const DEFAULT_PREP_CONFIGS: Record<string, ColumnPrepConfig> = {};
 
 const DEFAULT_ROLES: Record<string, ColumnRole> = {};
 

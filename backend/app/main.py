@@ -2388,37 +2388,44 @@ def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
     n_rows, n_cols = int(len(df)), int(df.shape[1])
     logs.append(_slog("ProvAI Suggestion", "OK", f"Loaded '{req.table_name}' ({n_rows:,} rows × {n_cols} cols)."))
 
-    # Infer target strictly from columns that ACTUALLY exist in df:
-    # 1) Longest matching column name mentioned in user text
-    # 2) Valid explicit target_column passed in request
-    # 3) Last non-ID numeric column (or last non-ID column if none numeric)
+    # 1. Detect problem type FIRST using full word-stem regexes (so "anomaly" and "clustering" ALWAYS match!)
     q_low = q.lower()
+    wants_anomaly = bool(re.search(r"\b(anomal\w*|outlier\w*|unusual|fraud\w*)\b", q_low))
+    wants_cluster = bool(re.search(r"\b(cluster\w*|segment\w*|grouping|k-?means|dbscan)\b", q_low))
+    wants_assoc = bool(re.search(r"\b(associat\w*|basket|co-?occur\w*|apriori)\b", q_low))
+    wants_classif = bool(re.search(r"\b(classif\w*|churn\w*|yes/no|binary|categor\w*|logistic)\b", q_low))
+
+    # 2. Infer target ONLY for supervised / general data-quality requests, using STRICT word boundaries
+    #    so short column names like "age" NEVER match inside "leakage", "average", "usage", or "percentage"!
     inferred_target = ""
     target_source = ""
-    for col in sorted(df.columns, key=len, reverse=True):
-        cl = col.lower()
-        if len(cl) >= 2 and (cl in q_low or cl.replace("_", " ") in q_low):
-            inferred_target = col
-            target_source = "matched from your question"
-            break
-    if not inferred_target and req.target_column and req.target_column in df.columns:
-        inferred_target = req.target_column
-        target_source = "selected target column"
-    if not inferred_target:
-        non_id = [c for c in df.columns if not re.search(r"(^id$|_id$|uuid|email|phone|ssn|password)", c.lower())]
-        num_non_id = [c for c in non_id if pd.api.types.is_numeric_dtype(df[c])]
-        if num_non_id:
-            inferred_target = num_non_id[-1]
-            target_source = "defaulted to last numeric non-ID column"
-        else:
-            inferred_target = non_id[-1] if non_id else df.columns[-1]
-            target_source = "defaulted to last non-ID column"
-    logs.append(_slog("ProvAI Suggestion", "INFO", f"Target column: '{inferred_target}' ({target_source})."))
+    if not (wants_anomaly or wants_cluster or wants_assoc):
+        for col in sorted(df.columns, key=len, reverse=True):
+            cl = col.lower()
+            if len(cl) < 2:
+                continue
+            pat_raw = rf"(?<![a-z0-9_]){re.escape(cl)}(?![a-z0-9_])"
+            pat_space = rf"(?<![a-z0-9_]){re.escape(cl.replace('_', ' '))}(?![a-z0-9_])"
+            if re.search(pat_raw, q_low) or ("_" in cl and re.search(pat_space, q_low)):
+                inferred_target = col
+                target_source = "matched from your question"
+                break
+        if not inferred_target and req.target_column and req.target_column in df.columns:
+            inferred_target = req.target_column
+            target_source = "selected target column"
+        if not inferred_target:
+            non_id = [c for c in df.columns if not re.search(r"(^id$|_id$|uuid|email|phone|ssn|password)", c.lower())]
+            num_non_id = [c for c in non_id if pd.api.types.is_numeric_dtype(df[c])]
+            inferred_target = num_non_id[-1] if num_non_id else (non_id[-1] if non_id else df.columns[-1])
+            target_source = "defaulted to last numeric non-ID column" if num_non_id else "defaulted to last non-ID column"
+        logs.append(_slog("ProvAI Suggestion", "INFO", f"Target column: '{inferred_target}' ({target_source})."))
+    else:
+        logs.append(_slog("ProvAI Suggestion", "INFO", "Unsupervised task requested — no target column required."))
 
     report = profile_dataframe(df, target_column=inferred_target, excluded_columns=req.excluded_columns)
     logs.append(_slog("ProvAI Suggestion", "OK", f"Profiled data · Quality {report['quality_score']['total']}/100 · Missing cells: {report['missing_cells']:,} · Leakage alerts: {len(report['leakage_findings'])}."))
 
-    # Detect IDs / PII to exclude automatically in suggestion
+    # Detect IDs / PII / constant cols to exclude
     auto_exclude = [
         c["name"] for c in report["column_profiles"]
         if c["name"] != inferred_target and (
@@ -2431,60 +2438,68 @@ def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
     if auto_exclude:
         logs.append(_slog("ProvAI Suggestion", "WARN", f"Suggest excluding {len(auto_exclude)} ID/PII/constant col(s): {', '.join(auto_exclude[:6])}."))
 
-    # Detect problem type from text + target dtype
-    t_series = df[inferred_target]
-    t_is_num = bool(pd.api.types.is_numeric_dtype(t_series))
-    t_uniq = int(t_series.nunique(dropna=True))
-
-    if re.search(r"\b(anomal|outlier|unusual|fraud)\b", q_low) and not re.search(r"\bpredict\b", q_low):
+    # 3. Assign exact problem type, paradigm, and genuinely supported algorithms
+    if wants_anomaly and not wants_cluster:
         problem_type = "anomaly_detection"
         paradigm = "unsupervised"
         algos = ["isolation_forest", "lof", "one_class_svm"]
-        reason = f"Your request focuses on spotting unusual records across {n_rows:,} rows."
-    elif re.search(r"\b(cluster|segment|group)\b", q_low):
+        reason = f"You asked for anomaly/outlier detection across {n_rows:,} rows × {n_cols} columns (no target needed)."
+    elif wants_cluster and not wants_anomaly:
         problem_type = "clustering"
         paradigm = "unsupervised"
         algos = ["kmeans", "minibatch_kmeans", "gmm"]
-        reason = f"Your request describes grouping similar rows without needing a target label."
-    elif re.search(r"\b(association|basket|co-occur|apriori)\b", q_low):
+        reason = f"You asked for clustering/segmentation across {n_rows:,} rows × {n_cols} columns (no target needed)."
+    elif wants_cluster and wants_anomaly:
+        problem_type = "anomaly_detection"
+        paradigm = "unsupervised"
+        algos = ["isolation_forest", "lof", "one_class_svm"]
+        reason = (
+            f"You asked about both clustering and anomaly detection. Anomaly detection (Isolation Forest, LOF, One-Class SVM) "
+            f"is ready to run directly on this environment; clustering (K-Means, MiniBatch K-Means, GMM) is also suggested for segmentation."
+        )
+    elif wants_assoc:
         problem_type = "association_rules"
         paradigm = "unsupervised"
         algos = ["apriori"]
-        reason = "Your request asks for frequently co-occurring items/values (Apriori rules)."
-    elif re.search(r"\b(classif|churn|yes/no|binary|category|label)\b", q_low) or (not t_is_num or t_uniq <= 2):
-        problem_type = "classification"
-        paradigm = "supervised"
-        algos = ["logistic_regression", "random_forest", "gradient_boosting"]
-        reason = f"Target '{inferred_target}' is categorical/binary ({t_uniq} unique values) across {n_rows:,} rows."
+        reason = "You asked for frequently co-occurring items/values (Apriori association rules)."
     else:
-        problem_type = "regression"
-        paradigm = "supervised"
-        if n_rows >= 50000:
-            algos = ["ridge", "decision_tree", "random_forest", "gradient_boosting"]
-        elif n_rows >= 500:
-            algos = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"]
+        t_series = df[inferred_target]
+        t_is_num = bool(pd.api.types.is_numeric_dtype(t_series))
+        t_uniq = int(t_series.nunique(dropna=True))
+        if wants_classif or (not t_is_num or t_uniq <= 2):
+            problem_type = "classification"
+            paradigm = "supervised"
+            algos = ["logistic_regression", "random_forest", "gradient_boosting"]
+            reason = f"Target '{inferred_target}' is categorical/binary ({t_uniq} unique values) across {n_rows:,} rows."
         else:
-            algos = ["linear_regression", "ridge", "lasso", "decision_tree"]
-        reason = f"Target '{inferred_target}' is continuous numeric ({t_uniq:,} unique values) across {n_rows:,} rows."
+            problem_type = "regression"
+            paradigm = "supervised"
+            if n_rows >= 50000:
+                algos = ["ridge", "decision_tree", "random_forest", "gradient_boosting"]
+            elif n_rows >= 500:
+                algos = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"]
+            else:
+                algos = ["linear_regression", "ridge", "lasso", "decision_tree"]
+            reason = f"Target '{inferred_target}' is continuous numeric ({t_uniq:,} unique values) across {n_rows:,} rows."
 
-    batch_enabled = bool(n_rows >= 5000)
+    batch_enabled = bool(paradigm == "supervised" and n_rows >= 5000)
     batch_size = 10000 if n_rows >= 50000 else (2000 if n_rows >= 5000 else 5000)
     cv_folds = 3 if n_rows >= 50000 else 4
     optuna_enabled = bool(problem_type == "regression" and n_rows < 50000)
     optuna_trials = 6 if n_rows >= 5000 else 8
-    logs.append(_slog("ProvAI Suggestion", "OK", f"Recommended {problem_type} ({', '.join(algos)}) · batch={batch_enabled} · cv={cv_folds}-fold."))
+    logs.append(_slog("ProvAI Suggestion", "OK", f"Recommended {paradigm} · {problem_type} ({', '.join(algos)})."))
 
-    # Optional context from an existing training job
+    # 4. Only include previous_models when the job matches THIS EXACT table AND target AND task is supervised!
     prev_models: list[dict[str, Any]] = []
-    if req.training_job_id:
+    if paradigm == "supervised" and req.training_job_id:
         job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
-        if job:
+        if job and job.table_name == req.table_name and job.target_column == inferred_target:
             prev_models = [
                 {"name": m.get("name"), "r2": m.get("r2"), "rmse": m.get("rmse"), "gap": m.get("generalizationGap"), "health": m.get("health")}
                 for m in json.loads(job.payload_json).get("models", [])[:5]
             ]
 
-    # Answer the user's question FIRST using live LLM (metadata only!) with honest deterministic fallback
+    # 5. Answer the user's question FIRST using strictly grounded metadata (zero invented metrics, zero contradicting task!)
     llm_status = get_llm_status()
     answer = ""
     source = "deterministic_rule"
@@ -2492,24 +2507,35 @@ def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
     if llm_status["configured"]:
         try:
             logs.append(_slog("ProvAI Suggestion", "INFO", f"Asking live assistant ({llm_status['provider']}:{llm_status['model']}) using metadata only..."))
+            safe_ctx: dict[str, Any] = {
+                "table": req.table_name,
+                "rows": n_rows,
+                "columns": n_cols,
+                "quality_score": report["quality_score"],
+                "missing_cells": report["missing_cells"],
+                "duplicates": report["duplicates"],
+                "leakage_findings": report["leakage_findings"][:4],
+                "suggested_paradigm": paradigm,
+                "suggested_problem_type": problem_type,
+                "suggested_algorithms": algos,
+                "excluded_columns": merged_exclude,
+            }
+            if paradigm == "supervised":
+                safe_ctx["target_column"] = inferred_target
+                safe_ctx["top_associations"] = report["target_associations"][:5]
+                if prev_models:
+                    safe_ctx["previous_models_same_table_and_target"] = prev_models
             llm_res = ask_llm_with_context(
-                f"{q}\n\nRespond clearly in 2-4 concise sentences answering the user's question first, then briefly confirm why {problem_type} with {', '.join(algos[:3])} fits.",
-                {
-                    "table": req.table_name,
-                    "rows": n_rows,
-                    "columns": n_cols,
-                    "target_column": inferred_target,
-                    "quality_score": report["quality_score"],
-                    "missing_cells": report["missing_cells"],
-                    "duplicates": report["duplicates"],
-                    "top_associations": report["target_associations"][:5],
-                    "leakage_findings": report["leakage_findings"][:4],
-                    "suggested_problem_type": problem_type,
-                    "suggested_algorithms": algos,
-                    "previous_models": prev_models,
-                },
+                f"{q}\n\n"
+                f"STRICT RULES:\n"
+                f"- Answer the user's question directly in 2-4 concise plain-text sentences (no markdown **bold**).\n"
+                f"- Use ONLY the facts in Context above. Do NOT invent metrics, do NOT mention unrelated tasks or targets.\n"
+                f"- Do NOT recommend regression when suggested_paradigm is unsupervised.\n"
+                f"- If previous_models_same_table_and_target is provided and R2 < 0.25, describe it honestly as weak signal (never 'good' or 'reasonable').\n"
+                f"- End with one short sentence confirming the exact suggested task ({problem_type}) and algorithms ({', '.join(algos)}).",
+                safe_ctx,
             )
-            answer = llm_res["answer"]
+            answer = llm_res["answer"].replace("**", "").strip()
             source = llm_res["model"]
             model_label = llm_res["model"]
             logs.append(_slog("ProvAI Suggestion", "OK", f"Answer generated via {model_label} in {llm_res['latency_ms']} ms."))
@@ -2517,14 +2543,20 @@ def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
             logs.append(_slog("ProvAI Suggestion", "WARN", f"Live LLM unavailable ({exc}); using deterministic answer."))
 
     if not answer:
-        top_assoc = report["target_associations"][:3]
-        assoc_str = ", ".join(f"{a['feature']} ({a['score']:.2f})" for a in top_assoc) if top_assoc else "no strong associations computed"
-        leak_str = f"{len(report['leakage_findings'])} potential leakage alert(s) found." if report["leakage_findings"] else "No high-risk leakage alerts found."
-        answer = (
-            f"Based on '{req.table_name}' ({n_rows:,} rows × {n_cols} columns, quality score {report['quality_score']['total']}/100, "
-            f"{report['missing_cells']:,} missing cells): top associations with '{inferred_target}' are {assoc_str}. {leak_str} "
-            f"For your goal, I suggest {problem_type.replace('_', ' ')} using {', '.join(algos)}."
-        )
+        if paradigm == "unsupervised":
+            answer = (
+                f"For '{req.table_name}' ({n_rows:,} rows × {n_cols} columns, quality score {report['quality_score']['total']}/100, "
+                f"{report['missing_cells']:,} missing cells), {reason} Recommended algorithms: {', '.join(algos)}."
+            )
+        else:
+            top_assoc = report["target_associations"][:3]
+            assoc_str = ", ".join(f"{a['feature']} ({a['score']:.2f})" for a in top_assoc) if top_assoc else "no strong associations computed"
+            leak_str = f"{len(report['leakage_findings'])} potential leakage alert(s) found." if report["leakage_findings"] else "No high-risk leakage alerts found."
+            answer = (
+                f"Based on '{req.table_name}' ({n_rows:,} rows × {n_cols} columns, quality score {report['quality_score']['total']}/100, "
+                f"{report['missing_cells']:,} missing cells): top associations with '{inferred_target}' are {assoc_str}. {leak_str} "
+                f"For your goal, I suggest {problem_type.replace('_', ' ')} using {', '.join(algos)}."
+            )
 
     suggestion = {
         "paradigm": paradigm,

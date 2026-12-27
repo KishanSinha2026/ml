@@ -58,7 +58,7 @@ export function CorrelationTab() {
       schemaCols.filter(
         (c) =>
           c.name.toLowerCase().includes(featureSearch.toLowerCase()) &&
-          (c.name !== 'customer_id' || !excludedColumns.includes('customer_id'))
+          (!/(^id$|_id$|uuid)/i.test(c.name) || !excludedColumns.includes(c.name))
       ),
     [schemaCols, featureSearch, excludedColumns]
   );
@@ -124,7 +124,7 @@ export function CorrelationTab() {
     if (!targetMeta) return [];
     return schemaCols.filter((c) => c.name !== targetMeta.name)
       .map((c) => {
-        if (c.name === 'customer_id') {
+        if (/(^id$|_id$|uuid)/i.test(c.name)) {
           return { feature: c.name, score: shuffleRows ? 0.11 : 0.94, method: shuffleRows ? 'Ordinal rank (shuffled)' : 'Ordinal rank proxy (ID order)', risk: shuffleRows ? ('Low' as const) : ('High' as const) };
         }
         const r = computeCorrelationValue(
@@ -446,27 +446,41 @@ export function CorrelationTab() {
           </div>
 
           <div className="border border-red-200 bg-red-50/50 rounded-[8px] p-3 space-y-1.5 text-[12px]">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-red-900">
-                Identifier-based Leakage · <code className="font-mono">customer_id</code>
-              </span>
-              {excludedColumns.includes('customer_id') ? (
-                <Badge tone="green"><Check className="w-3 h-3" /> Excluded</Badge>
-              ) : (
-                <Badge tone="red">Active Risk</Badge>
-              )}
-            </div>
-            <p className="text-[11.5px] text-slate-700">
-              An identifier column shows an unusually strong association with <code>{targetColumn || 'target'}</code>. Investigate whether it encodes target value or collection order.
-            </p>
-            <div className="flex items-center gap-2 pt-1">
-              <Button variant="danger" size="xs" onClick={() => setColumnRole('customer_id', 'Excluded')}>
-                Exclude Feature
-              </Button>
-              <Button variant="secondary" size="xs" onClick={() => toggleJustifyLeakage('customer_id')}>
-                {justifiedLeakageCols.includes('customer_id') ? 'Justified ✓' : 'Keep with Justification'}
-              </Button>
-            </div>
+            {(() => {
+              const idCol = schemaCols.find((c) => /(^id$|_id$|uuid)/i.test(c.name))?.name;
+              if (!idCol) {
+                return (
+                  <p className="text-[11.5px] text-slate-600">
+                    No identifier-like column detected by naming pattern in this dataset. Run backend Validation for full statistical leakage checks.
+                  </p>
+                );
+              }
+              return (
+                <>
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-red-900">
+                      Identifier-based Leakage · <code className="font-mono">{idCol}</code>
+                    </span>
+                    {excludedColumns.includes(idCol) ? (
+                      <Badge tone="green"><Check className="w-3 h-3" /> Excluded</Badge>
+                    ) : (
+                      <Badge tone="red">Active Risk</Badge>
+                    )}
+                  </div>
+                  <p className="text-[11.5px] text-slate-700">
+                    An identifier column shows an unusually strong association with <code>{targetColumn || 'target'}</code>. Investigate whether it encodes target value or collection order.
+                  </p>
+                  <div className="flex items-center gap-2 pt-1">
+                    <Button variant="danger" size="xs" onClick={() => setColumnRole(idCol, 'Excluded')}>
+                      Exclude Feature
+                    </Button>
+                    <Button variant="secondary" size="xs" onClick={() => toggleJustifyLeakage(idCol)}>
+                      {justifiedLeakageCols.includes(idCol) ? 'Justified ✓' : 'Keep with Justification'}
+                    </Button>
+                  </div>
+                </>
+              );
+            })()}
           </div>
 
           <div className="border border-amber-200 bg-amber-50/50 rounded-[8px] p-3 space-y-1.5 text-[12px]">

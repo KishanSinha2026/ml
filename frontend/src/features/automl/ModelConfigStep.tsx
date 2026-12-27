@@ -77,12 +77,10 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
 
   const applySampleDetails = () => {
     setModelMeta({
-      modelName: 'Customer Tenure Predictor',
-      modelDescription: 'Monthly subscription tenure prediction to prioritize retention outreach.',
-      businessDomain: 'Customer',
-      department: 'Revenue Operations',
+      modelName: modelName || 'AutoML Experiment',
+      modelDescription: targetColumn ? `Predict ${targetColumn} using selected dataset features.` : '',
       visibility: 'Project',
-      tags: ['customer', 'retention', 'tenure', 'regression'],
+      tags: [],
     });
     handleAcceptAiRecommendation();
   };
@@ -496,7 +494,7 @@ export function ModelConfigStep({ onContinue }: { onContinue: () => void }) {
               Continue to Data Intelligence <ArrowRight className="w-3.5 h-3.5" />
             </Button>
             <Button variant="dashed" size="sm" className="w-full mt-2" onClick={applySampleDetails}>
-              <Sparkles className="w-3.5 h-3.5" /> Use sample details
+              <Sparkles className="w-3.5 h-3.5" /> Auto-fill from dataset
             </Button>
           </Card>
 

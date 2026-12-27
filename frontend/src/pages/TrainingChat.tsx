@@ -375,10 +375,11 @@ export function TrainingChat({
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {[
-                    `Which model is best to predict ${state.targetColumn || 'my target'} and are there leakage risks?`,
+                    ...(state.targetColumn ? [`Which model is best to predict ${state.targetColumn} and are there leakage risks?`] : []),
                     `What data quality issues should I fix before training on ${state.selectedTable || 'this dataset'}?`,
-                    'Suggest clustering or anomaly detection models for this data',
-                    ...state.selectedDatasetColumns.slice(0, 4).map((c) => `Predict ${c}`),
+                    'Suggest anomaly detection models for this data',
+                    'Suggest clustering models to segment this data',
+                    ...state.selectedDatasetColumns.filter((c) => !/(^id$|_id$|uuid)/i.test(c)).slice(0, 3).map((c) => `Predict ${c}`),
                   ].map((prompt) => (
                     <button
                       key={prompt}
@@ -420,7 +421,7 @@ export function TrainingChat({
                 <div key={entry.id} className="rounded-[12px] border border-[#E2E8F0] bg-slate-50/60 p-4 space-y-3">
                   {/* 1. Direct answer first */}
                   <div className="space-y-1">
-                    <div className="text-[13px] text-[#0F172A] leading-relaxed whitespace-pre-wrap">{entry.text}</div>
+                    <div className="text-[13px] text-[#0F172A] leading-relaxed whitespace-pre-wrap">{entry.text.replace(/\*\*/g, '')}</div>
                     {entry.meta && <div className="text-[10.5px] font-mono text-slate-400">{entry.meta}</div>}
                   </div>
 

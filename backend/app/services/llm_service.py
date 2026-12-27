@@ -186,8 +186,10 @@ def generate_llm_recommendations(
 
 def ask_llm_with_context(question: str, context: dict[str, Any]) -> dict[str, Any]:
     system_prompt = (
-        "You are ProvAI AutoML Assistant. Answer concisely using ONLY the provided dataset metadata and "
-        "measured model metrics. Do not invent metrics. Clearly flag uncertainty or missing data."
+        "You are ProvAI AutoML Assistant. Answer concisely in plain text (no markdown asterisks) using ONLY "
+        "the provided dataset metadata and measured model metrics. Never invent numbers, columns, or prior runs. "
+        "Never describe R² below 0.25 as good or reasonable — report weak predictive signal honestly. "
+        "Never recommend a different paradigm or task than what the context specifies."
     )
     answer, model_label, latency_ms = _call_chat_completion(
         [

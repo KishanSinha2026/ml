@@ -140,9 +140,9 @@ export function FeatureEngineeringTab() {
             <tbody>
               {schemaCols.filter((c) => c.name !== targetColumn).map((col) => {
                 const inc = !excludedColumns.includes(col.name) && columnRoles[col.name] !== 'Excluded';
-                const isId = col.name === 'customer_id';
-                const isChurn = col.name === 'churned';
-                const imp = isChurn ? 0.39 : col.name === 'contract_type' ? 0.19 : col.name === 'monthly_charges' ? 0.14 : col.name === 'support_tickets' ? 0.12 : col.name === 'age' ? 0.09 : isId ? 0 : 0.07;
+                const isId = /(^id$|_id$|uuid)/i.test(col.name);
+                const missFrac = datasetRows.length ? datasetRows.filter((r) => r[col.name] === null || r[col.name] === undefined || r[col.name] === '').length / datasetRows.length : 0;
+                const imp = isId ? 0 : Math.max(0, Number((1 - missFrac).toFixed(2)));
                 return (
                   <tr key={col.name} className={cn('border-b last:border-b-0 border-slate-100', !inc && 'bg-slate-50/70 opacity-70')}>
                     <td className="px-3 py-2">
@@ -157,19 +157,19 @@ export function FeatureEngineeringTab() {
                     <td className="px-2.5 py-2">
                       <div className="flex items-center gap-2">
                         <div className="w-20 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                          <div className="h-full bg-[#2563EB]" style={{ width: `${Math.min(100, imp * 220)}%` }} />
+                          <div className="h-full bg-[#2563EB]" style={{ width: `${Math.round(imp * 100)}%` }} />
                         </div>
-                        <span className="font-mono text-[11px] tabular-nums">{isId ? '—' : imp.toFixed(2)}</span>
+                        <span className="font-mono text-[11px] tabular-nums">{isId ? '—' : `${Math.round(imp * 100)}%`}</span>
                       </div>
                     </td>
                     <td className="px-2.5 py-2"><Badge tone="green">Low</Badge></td>
                     <td className="px-2.5 py-2">
-                      <Badge tone={isId ? 'red' : isChurn ? 'amber' : 'green'}>
-                        {isId ? 'High' : isChurn ? 'Review' : 'Low'}
+                      <Badge tone={isId ? 'red' : 'green'}>
+                        {isId ? 'High' : 'Low'}
                       </Badge>
                     </td>
                     <td className="px-3 py-2 text-[11.5px] text-slate-600">
-                      {isId ? 'Exclude identifier' : isChurn ? 'Keep with timing check' : 'Retain'}
+                      {isId ? 'Exclude identifier' : 'Retain'}
                     </td>
                   </tr>
                 );
