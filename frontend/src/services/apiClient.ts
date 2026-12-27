@@ -460,4 +460,9 @@ export const api = {
       };
       logs: Array<{ ts: string; stage: string; level: string; message: string }>;
     }>('/provai/chat', { method: 'POST', body: JSON.stringify(payload) }),
+
+  getModelExplainability: (trainingJobId: string, algorithmId: string) =>
+    apiFetch<Record<string, unknown>>(
+      `/automl/explain/${encodeURIComponent(trainingJobId)}/${encodeURIComponent(algorithmId)}`
+    ),
 };

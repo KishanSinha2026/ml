@@ -2300,6 +2300,33 @@ def run_association_rules(req: AssociationRulesRequest, db: Session = Depends(ge
 
 # ---------- Real Feature Engineering (Safe AST Parser, Selection, PCA) ----------
 
+@app.get(f"{settings.api_prefix}/automl/explain/{{training_job_id}}/{{algorithm_id}}")
+def get_model_explainability(training_job_id: str, algorithm_id: str, db: Session = Depends(get_db)):
+    job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == training_job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Training job not found.")
+    models = json.loads(job.payload_json or "{}").get("models", [])
+    m = next((x for x in models if x.get("algorithmId") == algorithm_id), None)
+    if not m:
+        raise HTTPException(status_code=404, detail=f"Model '{algorithm_id}' not found in job '{training_job_id}'.")
+    exp = m.get("explainability")
+    if not exp:
+        return {
+            "status": "unavailable",
+            "training_job_id": training_job_id,
+            "algorithm_id": algorithm_id,
+            "reason": "No persisted explainability report for this model (baseline or legacy run).",
+            "feature_importances": m.get("featureImportances", []),
+        }
+    return {
+        "status": "available",
+        "training_job_id": training_job_id,
+        "algorithm_id": algorithm_id,
+        "run_id": m.get("runId", ""),
+        **exp,
+    }
+
+
 @app.post(f"{settings.api_prefix}/automl/features/validate-expression")
 def validate_derived_expression(req: ValidateExpressionRequest, db: Session = Depends(get_db)):
     try:

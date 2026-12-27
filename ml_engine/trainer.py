@@ -1197,23 +1197,27 @@ def run_real_training_suite(
             else:
                 learning_curve = [{"size": f"B{b['batch']}", "train": round(train_r2, 3), "val": round(b["val_r2"], 3)} for b in batch_history]
 
-            # Real permutation importance (sampled up to 4k validation rows on massive datasets)
+            # Genuine model explainability strictly on VALIDATION partition (never accesses final holdout!)
+            from .explainability import compute_full_explainability
+            explain_report = None
             importances = []
             if not is_baseline:
-                df_val_imp = df_val[feature_cols].iloc[: min(len(df_val), 4000)].copy()
-                y_val_imp = y_val[: len(df_val_imp)]
-                base_imp_r2 = _r2(y_val_imp, main_est.predict(prep_hold.transform(df_val_imp)))
-                p_rng = np.random.default_rng(random_seed + 999)
-                n_rep = 2 if len(df_val_imp) > 1500 else 4
-                for feat in feature_cols:
-                    drops = []
-                    for _ in range(n_rep):
-                        df_p = df_val_imp.copy()
-                        df_p[feat] = p_rng.permutation(df_p[feat].to_numpy())
-                        drops.append(base_imp_r2 - _r2(y_val_imp, main_est.predict(prep_hold.transform(df_p))))
-                    md, sd = float(np.mean(drops)), float(np.std(drops))
-                    importances.append({"feature": feat, "permutation": round(md, 4), "permutationStd": round(sd, 4), "native": round(max(0.0, md), 4), "shap": round(abs(md) * rmse_val, 3)})
-                importances.sort(key=lambda x: x["permutation"], reverse=True)
+                explain_report = compute_full_explainability(
+                    estimator=main_est,
+                    preprocessor=prep_hold,
+                    df_train_bg=df_train[feature_cols],
+                    df_val=df_val[feature_cols],
+                    y_val=y_val,
+                    original_features=feature_cols,
+                    problem_type="regression",
+                    n_repeats=2 if len(df_val) > 1500 else 4,
+                    max_background_samples=100,
+                    max_eval_samples=min(200, len(df_val)),
+                    max_perm_samples=min(4000, len(df_val)),
+                    max_local_samples=15,
+                    random_seed=random_seed + 999,
+                )
+                importances = explain_report["feature_importances"]
 
             # Real repeated-resample bias-variance proxy (skip heavy full retrains when batch mode is active)
             if use_batches:
@@ -1313,6 +1317,15 @@ def run_real_training_suite(
                         fi_path = artifact_dir / f"{algo_id}_feature_importance.json"
                         fi_path.write_text(json.dumps(importances, indent=2))
                         mlflow.log_artifact(str(fi_path), artifact_path="diagnostics")
+                    if explain_report:
+                        exp_path = artifact_dir / f"{algo_id}_explainability.json"
+                        exp_path.write_text(json.dumps(explain_report, indent=2))
+                        mlflow.log_artifact(str(exp_path), artifact_path="diagnostics")
+                        shap_data = explain_report["methods"].get("shap", {})
+                        if shap_data.get("status") == "available":
+                            shap_path = artifact_dir / f"{algo_id}_shap.json"
+                            shap_path.write_text(json.dumps(shap_data, indent=2))
+                            mlflow.log_artifact(str(shap_path), artifact_path="diagnostics")
                     if trials_log:
                         tr_path = artifact_dir / f"{algo_id}_optuna_trials.json"
                         tr_path.write_text(json.dumps(trials_log, indent=2))
@@ -1367,6 +1380,7 @@ def run_real_training_suite(
                     "learningCurve": learning_curve,
                     "predictionPoints": pred_points,
                     "featureImportances": importances,
+                    "explainability": explain_report,
                     "artifactPath": artifact_path,
                     "artifactSha256": artifact_sha256,
                     "pyfuncUri": pyfunc_uri,

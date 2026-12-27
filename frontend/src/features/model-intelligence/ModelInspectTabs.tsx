@@ -361,24 +361,51 @@ export function HealthInspectTab({ model }: { model: ModelCandidateResult }) {
 
 export function ExplainabilityInspectTab({ model }: { model: ModelCandidateResult }) {
   const { setColumnRole } = useAutoMLStore();
-  const [method, setMethod] = useState<'permutation' | 'native' | 'shap'>('permutation');
+  const [method, setMethod] = useState<'permutation' | 'native' | 'coefficients' | 'shap'>('permutation');
   const [search, setSearch] = useState('');
   const [rowIdx, setRowIdx] = useState(0);
 
+  const report = model.explainability;
+  const activeMethodObj = report?.methods?.[method];
+  const isUnavailable = report
+    ? activeMethodObj?.status !== 'available'
+    : model.featureImportances.every((f) => {
+        const v = method === 'permutation' ? f.permutation : method === 'native' ? f.native : method === 'coefficients' ? f.coefficient : f.shap;
+        return v === null || v === undefined;
+      });
+  const unavailableReason =
+    activeMethodObj?.reason ||
+    (method === 'shap'
+      ? 'Genuine SHAP values are not available for this run (requires shap library & supported explainer).'
+      : method === 'native'
+        ? `${model.name} does not expose native feature_importances_.`
+        : method === 'coefficients'
+          ? `${model.name} does not expose linear coefficients (coef_).`
+          : 'No validation permutation importance available for this model.');
+
   const features = model.featureImportances
     .filter((f) => f.feature.toLowerCase().includes(search.toLowerCase()))
-    .map((f) => ({
-      ...f,
-      val: method === 'permutation' ? f.permutation : method === 'native' ? f.native : f.shap,
-    }))
+    .map((f) => {
+      const raw =
+        method === 'permutation'
+          ? f.permutation
+          : method === 'native'
+            ? f.native
+            : method === 'coefficients'
+              ? (f.coefficient != null ? Math.abs(f.coefficient) : null)
+              : f.shap;
+      return {
+        ...f,
+        signedVal: method === 'coefficients' ? (f.coefficient ?? 0) : (raw ?? 0),
+        val: raw ?? 0,
+        available: raw !== null && raw !== undefined,
+      };
+    })
+    .filter((f) => f.available)
     .sort((a, b) => b.val - a.val);
 
-  const { datasetRows, targetColumn } = useAutoMLStore();
-  const realPts = model.predictionPoints || [];
-  const samplePt = realPts[Math.min(rowIdx, Math.max(0, realPts.length - 1))];
-  const sampleRow = datasetRows[rowIdx] || datasetRows[0] || {};
-  const actual = samplePt ? samplePt.actual : (targetColumn ? Number(sampleRow[targetColumn] ?? NaN) : NaN);
-  const predicted = samplePt ? samplePt.predicted : NaN;
+  const localSamples = report?.methods?.shap?.status === 'available' ? (report.methods.shap.local_samples || []) : [];
+  const activeLocal = localSamples[Math.min(rowIdx, Math.max(0, localSamples.length - 1))];
 
   return (
     <div className="space-y-4">
@@ -389,9 +416,10 @@ export function ExplainabilityInspectTab({ model }: { model: ModelCandidateResul
             onChange={(e) => setMethod(e.target.value as typeof method)}
             className="px-2.5 py-1.5 border rounded-[7px] text-[12px] bg-white font-medium"
           >
-            <option value="permutation">Permutation Importance (with std)</option>
-            <option value="native">Native Model Importance</option>
-            <option value="shap">SHAP Mean |impact| (months)</option>
+            <option value="permutation">Permutation Importance (Validation)</option>
+            <option value="native">Native (feature_importances_)</option>
+            <option value="coefficients">Linear Coefficients (|coef_|)</option>
+            <option value="shap">SHAP Mean |value|</option>
           </select>
           <input
             value={search}
@@ -400,89 +428,118 @@ export function ExplainabilityInspectTab({ model }: { model: ModelCandidateResul
             className="px-2.5 py-1.5 border rounded-[7px] text-[12px] w-[160px]"
           />
         </div>
-        <Badge tone="slate">Method: {method.toUpperCase()} · Importance ≠ Causation</Badge>
+        <div className="flex items-center gap-1.5">
+          <Badge tone={isUnavailable ? 'amber' : 'blue'}>
+            {isUnavailable ? 'Unavailable' : `${method.toUpperCase()} · Validation`}
+          </Badge>
+          {report?.methods?.shap?.explainer && method === 'shap' && (
+            <Badge tone="green">{report.methods.shap.explainer}</Badge>
+          )}
+        </div>
       </div>
 
-      {features.length === 0 ? (
+      {model.featureImportances.length === 0 ? (
         <Card className="p-6 text-center text-[12.5px] text-slate-500">
-          No feature importances available for baseline dummy regressor.
+          No feature importances available for baseline estimator.
         </Card>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <Card className="lg:col-span-7 p-3.5">
-            <h4 className="text-[13px] font-semibold mb-2">Feature Importance Ranking ({model.name})</h4>
-            <div className="h-[240px]">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={features} layout="vertical" margin={{ left: 16, right: 16 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
-                  <XAxis type="number" tick={{ fontSize: 10 }} />
-                  <YAxis type="category" dataKey="feature" tick={{ fontSize: 11, fontFamily: 'monospace' }} width={108} />
-                  <Tooltip contentStyle={{ fontSize: 11 }} />
-                  <Bar dataKey="val" fill="#2563EB" radius={[0, 4, 4, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-            <div className="flex flex-wrap gap-1.5 mt-2">
-              {features.map((f) => (
-                <button
-                  key={f.feature}
-                  type="button"
-                  onClick={() => setColumnRole(f.feature, 'Excluded')}
-                  className="text-[10.5px] px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:border-red-300 hover:text-red-700 font-mono"
-                  title="Click to exclude this feature for next training run"
-                >
-                  {f.feature} {method === 'permutation' ? `(±${f.permutationStd.toFixed(2)})` : ''} ×
-                </button>
-              ))}
-            </div>
+            <h4 className="text-[13px] font-semibold mb-2">
+              Feature Importance ({model.name}) — {method === 'coefficients' ? 'Linear |coef_|' : method === 'native' ? 'Native Attribute' : method === 'shap' ? 'Global SHAP' : 'Validation Permutation'}
+            </h4>
+            {isUnavailable || features.length === 0 ? (
+              <InfoBanner tone="amber" className="my-4">
+                <strong>Method Unavailable:</strong> {unavailableReason} ProvAI never substitutes permutation importance for native, coefficient, or SHAP values.
+              </InfoBanner>
+            ) : (
+              <>
+                <div className="h-[240px]">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={features} layout="vertical" margin={{ left: 16, right: 16 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+                      <XAxis type="number" tick={{ fontSize: 10 }} />
+                      <YAxis type="category" dataKey="feature" tick={{ fontSize: 11, fontFamily: 'monospace' }} width={118} />
+                      <Tooltip
+                        formatter={(v: unknown, _n: unknown, item: { payload?: { signedVal?: number } }) => [
+                          method === 'coefficients'
+                            ? `${Number(item?.payload?.signedVal ?? v).toFixed(4)} (signed)`
+                            : Number(v).toFixed(4),
+                          method,
+                        ]}
+                        contentStyle={{ fontSize: 11 }}
+                      />
+                      <Bar dataKey="val" fill="#2563EB" radius={[0, 4, 4, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+                <div className="flex flex-wrap gap-1.5 mt-2">
+                  {features.map((f) => (
+                    <button
+                      key={f.feature}
+                      type="button"
+                      onClick={() => setColumnRole(f.feature, 'Excluded')}
+                      className="text-[10.5px] px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:border-red-300 hover:text-red-700 font-mono"
+                      title="Click to exclude this feature for next training run"
+                    >
+                      {f.feature} {method === 'permutation' && f.permutationStd != null ? `(±${f.permutationStd.toFixed(3)})` : ''} ×
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </Card>
 
           <Card className="lg:col-span-5 p-3.5 space-y-3">
             <div className="flex items-center justify-between">
               <h4 className="text-[13px] font-semibold flex items-center gap-1.5">
-                <UserCheck className="w-4 h-4 text-[#2563EB]" /> Individual Prediction Inspector
+                <UserCheck className="w-4 h-4 text-[#2563EB]" /> Local Validation Explanation
               </h4>
-              <select
-                value={rowIdx}
-                onChange={(e) => setRowIdx(Number(e.target.value))}
-                className="px-2 py-1 border rounded text-[11px] font-mono bg-white"
-              >
-                {(model.predictionPoints?.length ? model.predictionPoints.slice(0, 8) : datasetRows.slice(0, 5)).map((_, i) => (
-                  <option key={i} value={i}>Row #{i + 1}</option>
-                ))}
-              </select>
+              {localSamples.length > 0 && (
+                <select
+                  value={rowIdx}
+                  onChange={(e) => setRowIdx(Number(e.target.value))}
+                  className="px-2 py-1 border rounded text-[11px] font-mono bg-white"
+                >
+                  {localSamples.map((s, i) => (
+                    <option key={i} value={i}>Val Row #{s.sample_index + 1}</option>
+                  ))}
+                </select>
+              )}
             </div>
 
-            <div className="grid grid-cols-3 gap-2 text-center">
-              <div className="bg-slate-50 border rounded-[7px] p-2">
-                <div className="text-[10px] text-slate-500">Actual</div>
-                <div className="font-mono font-bold text-[15px]">{Number.isFinite(actual) ? actual.toFixed(2) : '—'}</div>
-              </div>
-              <div className="bg-blue-50 border border-blue-200 rounded-[7px] p-2">
-                <div className="text-[10px] text-blue-700">Predicted</div>
-                <div className="font-mono font-bold text-[15px] text-blue-700">{Number.isFinite(predicted) ? predicted.toFixed(2) : '—'}</div>
-              </div>
-              <div className="bg-amber-50 border border-amber-200 rounded-[7px] p-2">
-                <div className="text-[10px] text-amber-800">Error</div>
-                <div className="font-mono font-bold text-[15px] text-amber-800">{Number.isFinite(actual) && Number.isFinite(predicted) ? (actual - predicted).toFixed(2) : '—'}</div>
-              </div>
-            </div>
-
-            <div className="space-y-1.5 text-[11.5px] border-t border-slate-100 pt-2">
-              {Object.entries(sampleRow)
-                .filter(([k]) => k !== targetColumn)
-                .slice(0, 10)
-                .map(([k, v]) => (
-                  <div key={k} className="flex justify-between font-mono">
-                    <span className="text-slate-500">{k}</span>
-                    <span className="font-medium text-[#0F172A]">
-                      {v === null || v === undefined ? 'NULL' : String(v)}
-                    </span>
+            {activeLocal ? (
+              <>
+                <div className="grid grid-cols-2 gap-2 text-center">
+                  <div className="bg-slate-50 border rounded-[7px] p-2">
+                    <div className="text-[10px] text-slate-500">SHAP Base Value</div>
+                    <div className="font-mono font-bold text-[14px]">{activeLocal.base_value.toFixed(3)}</div>
                   </div>
-                ))}
-            </div>
+                  <div className="bg-blue-50 border border-blue-200 rounded-[7px] p-2">
+                    <div className="text-[10px] text-blue-700">Model Prediction</div>
+                    <div className="font-mono font-bold text-[14px] text-blue-700">
+                      {typeof activeLocal.prediction === 'number' ? activeLocal.prediction.toFixed(3) : activeLocal.prediction}
+                    </div>
+                  </div>
+                </div>
+                <div className="space-y-1.5 text-[11.5px] border-t border-slate-100 pt-2 max-h-[210px] overflow-y-auto">
+                  {activeLocal.contributions.map((c) => (
+                    <div key={c.feature} className="flex items-center justify-between font-mono gap-2">
+                      <span className="text-slate-600 truncate">{c.feature}</span>
+                      <span className={c.contribution >= 0 ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
+                        {c.contribution >= 0 ? '+' : ''}{c.contribution.toFixed(4)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <InfoBanner tone="amber">
+                <strong>Local SHAP Unavailable:</strong> {report?.methods?.shap?.reason || 'Re-run training in an environment with SHAP enabled to compute genuine per-sample contributions.'}
+              </InfoBanner>
+            )}
             <p className="text-[10.5px] text-slate-500">
-              Correlated features can share or shift importance rankings. Local SHAP requires the optional <code>shap</code> package.
+              All explanations use the validation partition only — the final holdout dataset is never accessed during model development.
             </p>
           </Card>
         </div>

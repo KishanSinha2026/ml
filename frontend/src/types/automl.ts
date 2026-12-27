@@ -283,12 +283,35 @@ export interface ModelCandidateResult {
   artifactPath?: string;
   featureImportances: Array<{
     feature: string;
-    permutation: number;
-    permutationStd: number;
-    native: number;
-    shap: number;
-    coefficient?: number;
+    permutation: number | null;
+    permutationStd: number | null;
+    native: number | null;
+    shap: number | null;
+    coefficient?: number | null;
   }>;
+  explainability?: {
+    partition: string;
+    problem_type: string;
+    estimator: string;
+    original_feature_count: number;
+    transformed_feature_count: number;
+    transformed_to_original?: Record<string, string>;
+    methods: {
+      permutation: { status: string; metric?: string; sample_count?: number; n_repeats?: number; reason?: string; features?: Array<{ feature: string; importance: number; std: number }> };
+      native: { status: string; source_attribute?: string; estimator?: string; reason?: string; features?: Array<{ feature: string; importance: number }> };
+      coefficients: { status: string; source_attribute?: string; estimator?: string; is_multiclass?: boolean; reason?: string; features?: Array<{ feature: string; importance: number; coefficient: number }> };
+      shap: {
+        status: string;
+        explainer?: string | null;
+        shap_version?: string;
+        reason?: string;
+        base_value?: number;
+        eval_samples?: number;
+        global?: Array<{ feature: string; mean_abs_shap: number }>;
+        local_samples?: Array<{ sample_index: number; base_value: number; prediction: number | string; contributions: Array<{ feature: string; contribution: number }> }>;
+      };
+    };
+  } | null;
   demoSource: boolean;
   approvalStatus: 'Candidate' | 'Nominated' | 'Champion' | 'Rejected';
 }

@@ -229,6 +229,11 @@ def train_classification_suite(
     is_binary = len(vc) == 2
 
     X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, stratify=y, random_state=random_seed)
+    # Dedicated validation slice for explainability ONLY (final X_test holdout is NEVER accessed for explainability!)
+    if len(X_train) >= 20 and int(y_train.value_counts().min()) >= 2:
+        X_exp_bg, X_exp_val, _, y_exp_val = train_test_split(X_train, y_train, test_size=0.25, stratify=y_train, random_state=random_seed + 17)
+    else:
+        X_exp_bg, X_exp_val, y_exp_val = X_train, X_train, y_train
     requested = algorithms or ["logistic_regression", "decision_tree", "random_forest", "gradient_boosting"]
     unsupported = [a for a in requested if a not in SUPPORTED_CLASSIFIERS]
     if unsupported:
@@ -310,6 +315,25 @@ def train_classification_suite(
                 metrics["roc_auc"] = None
                 metrics["pr_auc"] = None
         cm = confusion_matrix(y_test, y_pred).tolist()
+        # Genuine explainability computed strictly on validation slice X_exp_val (NEVER X_test!)
+        explain_report = None
+        if not is_base:
+            from .explainability import compute_full_explainability
+            explain_report = compute_full_explainability(
+                estimator=pipe.named_steps["model"],
+                preprocessor=pipe.named_steps["prep"],
+                df_train_bg=X_exp_bg,
+                df_val=X_exp_val,
+                y_val=np.asarray(y_exp_val),
+                original_features=feature_cols,
+                problem_type="classification",
+                n_repeats=3,
+                max_background_samples=100,
+                max_eval_samples=min(200, len(X_exp_val)),
+                max_perm_samples=min(1000, len(X_exp_val)),
+                max_local_samples=15,
+                random_seed=random_seed + 999,
+            )
         run_id = model_uri = None
         if mlflow_tracking_uri:
             with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as child:
@@ -317,6 +341,10 @@ def train_classification_suite(
                 mlflow.log_metrics({k: v for k, v in metrics.items() if v is not None})
                 mlflow.log_dict({"matrix": cm, "classes": pipe.classes_.tolist()}, "evaluation/confusion.json")
                 mlflow.log_dict(settings, "features/configuration.json")
+                if explain_report:
+                    mlflow.log_dict(explain_report, "diagnostics/explainability.json")
+                    if explain_report["methods"].get("shap", {}).get("status") == "available":
+                        mlflow.log_dict(explain_report["methods"]["shap"], "diagnostics/shap.json")
                 mlflow.log_dict({"predictions": pipe.predict(X_train).tolist(), "split": "training"},
                                 "reference_predictions.json")
                 model_uri = log_mlflow_pyfunc_model({
@@ -326,6 +354,8 @@ def train_classification_suite(
         results.append({
             "algorithmId": aid,
             "runId": run_id, "pyfuncUri": model_uri,
+            "explainability": explain_report,
+            "featureImportances": explain_report["feature_importances"] if explain_report else [],
             "name": "Majority Class Baseline" if is_base else SUPPORTED_CLASSIFIERS[aid],
             "isBaseline": is_base,
             "metrics": metrics,
