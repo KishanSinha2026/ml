@@ -305,21 +305,33 @@ def _ensure_schema_columns() -> None:
                          {"rev": revision, "at": datetime.utcnow()})
 
         if rev_002 not in applied:
-            if "champion_selections" in existing_tables:
-                present = {c["name"] for c in insp.get_columns("champion_selections")}
+            fresh_insp = inspect(conn)
+            if "champion_selections" in set(fresh_insp.get_table_names()):
+                present = {c["name"] for c in fresh_insp.get_columns("champion_selections")}
                 for cname, ctype in additions["champion_selections"]:
                     if cname not in present:
-                        conn.execute(text(f"ALTER TABLE champion_selections ADD COLUMN {cname} {ctype}"))
+                        ddl = (
+                            f"ALTER TABLE champion_selections ADD COLUMN IF NOT EXISTS {cname} {ctype}"
+                            if conn.dialect.name == "postgresql"
+                            else f"ALTER TABLE champion_selections ADD COLUMN {cname} {ctype}"
+                        )
+                        conn.execute(text(ddl))
             conn.execute(text("INSERT INTO automl_schema_versions (revision, applied_at) VALUES (:rev, :at)"),
                          {"rev": rev_002, "at": datetime.utcnow()})
 
         rev_003 = "003_local_job_reliability"
         if rev_003 not in applied:
-            if "training_jobs" in existing_tables:
-                present = {c["name"] for c in insp.get_columns("training_jobs")}
+            fresh_insp = inspect(conn)
+            if "training_jobs" in set(fresh_insp.get_table_names()):
+                present = {c["name"] for c in fresh_insp.get_columns("training_jobs")}
                 for cname, ctype in additions["training_jobs"]:
                     if cname not in present:
-                        conn.execute(text(f"ALTER TABLE training_jobs ADD COLUMN {cname} {ctype}"))
+                        ddl = (
+                            f"ALTER TABLE training_jobs ADD COLUMN IF NOT EXISTS {cname} {ctype}"
+                            if conn.dialect.name == "postgresql"
+                            else f"ALTER TABLE training_jobs ADD COLUMN {cname} {ctype}"
+                        )
+                        conn.execute(text(ddl))
             conn.execute(text("INSERT INTO automl_schema_versions (revision, applied_at) VALUES (:rev, :at)"),
                          {"rev": rev_003, "at": datetime.utcnow()})
 
