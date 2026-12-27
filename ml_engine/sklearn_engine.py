@@ -210,6 +210,8 @@ def train_classification_suite(
     n_repeats: int = 2,
     val_size: float | None = None,
     shuffle_split: bool = True,
+    optuna_enabled: bool = False,
+    optuna_trials: int = 6,
 ) -> dict[str, Any]:
     require_sklearn()
     t0 = time.perf_counter()
@@ -334,19 +336,20 @@ def train_classification_suite(
     else:
         skf = StratifiedKFold(n_splits=eff_folds, shuffle=shuffle_split, random_state=random_seed if shuffle_split else None)
 
-    def make_clf(aid: str):
+    def make_clf(aid: str, params: dict[str, Any] | None = None):
+        p = params or {}
         if aid == "logistic_regression":
-            return LogisticRegression(max_iter=500, class_weight="balanced")
+            return LogisticRegression(C=float(p.get("C", 1.0)), max_iter=500, class_weight="balanced")
         if aid == "decision_tree":
-            return DecisionTreeClassifier(max_depth=6, class_weight="balanced", random_state=random_seed)
+            return DecisionTreeClassifier(max_depth=int(p.get("max_depth", 6)), min_samples_leaf=int(p.get("min_samples_leaf", 2)), class_weight="balanced", random_state=random_seed)
         if aid == "random_forest":
-            return RandomForestClassifier(n_estimators=60, max_depth=8, class_weight="balanced", random_state=random_seed)
+            return RandomForestClassifier(n_estimators=int(p.get("n_estimators", 60)), max_depth=int(p.get("max_depth", 8)), min_samples_leaf=int(p.get("min_samples_leaf", 1)), class_weight="balanced", random_state=random_seed)
         if aid == "gradient_boosting":
-            return GradientBoostingClassifier(n_estimators=60, max_depth=4, random_state=random_seed)
+            return GradientBoostingClassifier(n_estimators=int(p.get("n_estimators", 60)), max_depth=int(p.get("max_depth", 4)), learning_rate=float(p.get("learning_rate", 0.1)), random_state=random_seed)
         if aid == "knn":
-            return KNeighborsClassifier(n_neighbors=5)
+            return KNeighborsClassifier(n_neighbors=int(p.get("n_neighbors", 5)))
         if aid == "svm":
-            return SVC(probability=True, class_weight="balanced", random_state=random_seed)
+            return SVC(C=float(p.get("C", 1.0)), probability=True, class_weight="balanced", random_state=random_seed)
         if aid == "naive_bayes":
             return GaussianNB()
         return DummyClassifier(strategy="most_frequent")
@@ -370,9 +373,55 @@ def train_classification_suite(
         if progress:
             progress("Classification", 10 + 80 * len(results) // len(plan), aid)
         mt0 = time.perf_counter()
+        best_params: dict[str, Any] = {}
+        optuna_history: list[dict[str, Any]] = []
+        if optuna_enabled and not is_base and int(optuna_trials) >= 2:
+            try:
+                import optuna
+                optuna.logging.set_verbosity(optuna.logging.WARNING)
+                study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=random_seed))
+
+                def _clf_obj(trial):
+                    tp: dict[str, Any] = {}
+                    if aid == "logistic_regression":
+                        tp["C"] = trial.suggest_float("C", 0.05, 10.0, log=True)
+                    elif aid == "decision_tree":
+                        tp["max_depth"] = trial.suggest_int("max_depth", 2, 12)
+                        tp["min_samples_leaf"] = trial.suggest_int("min_samples_leaf", 1, 10)
+                    elif aid == "random_forest":
+                        tp["n_estimators"] = trial.suggest_int("n_estimators", 25, 100, step=15)
+                        tp["max_depth"] = trial.suggest_int("max_depth", 3, 12)
+                    elif aid == "gradient_boosting":
+                        tp["n_estimators"] = trial.suggest_int("n_estimators", 25, 100, step=15)
+                        tp["max_depth"] = trial.suggest_int("max_depth", 2, 6)
+                        tp["learning_rate"] = trial.suggest_float("learning_rate", 0.03, 0.2, log=True)
+                    elif aid == "knn":
+                        tp["n_neighbors"] = trial.suggest_int("n_neighbors", 3, min(15, max(3, len(X_train) // 4)))
+                    elif aid == "svm":
+                        tp["C"] = trial.suggest_float("C", 0.1, 10.0, log=True)
+                    else:
+                        return 0.0
+                    t_pipe = Pipeline([
+                        ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
+                        ("model", make_clf(aid, tp)),
+                    ])
+                    sc = float(np.mean(cross_val_score(
+                        t_pipe, X_train, y_train,
+                        groups=groups_train if strategy == "group_kfold" else None,
+                        cv=skf, scoring="f1_weighted", error_score="raise",
+                    )))
+                    optuna_history.append({"number": trial.number, "params": tp, "score": round(sc, 4), "metric": "f1_weighted"})
+                    return sc
+
+                if aid != "naive_bayes":
+                    study.optimize(_clf_obj, n_trials=int(optuna_trials))
+                    best_params = dict(study.best_params or {})
+            except Exception:
+                best_params = {}
+
         pipe = Pipeline([
             ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
-            ("model", make_clf(aid)),
+            ("model", make_clf(aid, best_params)),
         ])
         cv_scores = cross_val_score(
             pipe, X_train, y_train,
@@ -470,6 +519,8 @@ def train_classification_suite(
             "runId": run_id, "pyfuncUri": model_uri,
             "artifactPath": cand_artifact_path,
             "trainReferencePath": train_ref_path,
+            "hyperparameters": best_params,
+            "optunaTrials": optuna_history,
             "explainability": explain_report,
             "featureImportances": explain_report["feature_importances"] if explain_report else [],
             "name": "Majority Class Baseline" if is_base else SUPPORTED_CLASSIFIERS[aid],

@@ -1158,8 +1158,8 @@ def _training_snapshot(db, req):
         raise ValueError(f"Snapshot missing columns: {sorted(missing)}")
     if not req.algorithms:
         raise ValueError("Select at least one algorithm.")
-    if req.classification and (req.optuna_enabled or req.batch_size):
-        raise ValueError("Classification does not support Optuna or batch training.")
+    if req.classification and req.batch_size:
+        raise ValueError("Classification does not support incremental batch training.")
     if req.feature_engineering.get("selection", "manual") not in (*SUPPORTED_SELECTION_METHODS, "none", "manual"):
         raise ValueError("Unsupported feature selection method.")
     return df, snap_id, snap_sha
@@ -3074,6 +3074,82 @@ def run_anomaly_endpoint(req: AnomalyRequest, db: Session = Depends(get_db)):
             random_seed=req.random_seed,
         )
         _audit(db, "anomaly_detection_completed", "dataset", req.table_name, f"contamination={req.contamination}")
+        db.commit()
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class ForecastingRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    time_column: str
+    target_column: str
+    algorithms: list[str] = Field(default_factory=lambda: ["ridge_lag", "random_forest_lag", "gradient_boosting_lag"])
+    n_lags: int = Field(4, ge=1, le=52)
+    horizon: int = Field(3, ge=1, le=30)
+    cv_folds: int = Field(3, ge=2, le=8)
+    test_size: float = Field(0.2, ge=0.1, le=0.4)
+    random_seed: int = 42
+
+
+@app.post(f"{settings.api_prefix}/automl/forecasting/run")
+def run_forecasting_endpoint(req: ForecastingRequest, db: Session = Depends(get_db)):
+    try:
+        from ml_engine.forecasting import train_forecasting_suite
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        res = train_forecasting_suite(
+            df,
+            time_column=req.time_column,
+            target_column=req.target_column,
+            algorithms=req.algorithms,
+            n_lags=req.n_lags,
+            horizon=req.horizon,
+            cv_folds=req.cv_folds,
+            test_size=req.test_size,
+            random_seed=req.random_seed,
+            mlflow_tracking_uri=settings.mlflow_tracking_uri,
+            mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_forecasting_{req.table_name}",
+        )
+        _audit(db, "forecasting_completed", "dataset", req.table_name, f"target={req.target_column}, horizon={req.horizon}")
+        db.commit()
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class RecommendationRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    user_column: str
+    item_column: str
+    rating_column: str | None = None
+    algorithms: list[str] = Field(default_factory=lambda: ["item_knn_cosine", "svd_matrix_factorization"])
+    top_k: int = Field(5, ge=1, le=50)
+    n_factors: int = Field(8, ge=1, le=64)
+    random_seed: int = 42
+
+
+@app.post(f"{settings.api_prefix}/automl/recommendation/run")
+def run_recommendation_endpoint(req: RecommendationRequest, db: Session = Depends(get_db)):
+    try:
+        from ml_engine.recommendation import train_recommendation_suite
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        res = train_recommendation_suite(
+            df,
+            user_column=req.user_column,
+            item_column=req.item_column,
+            rating_column=req.rating_column,
+            algorithms=req.algorithms,
+            top_k=req.top_k,
+            n_factors=req.n_factors,
+            random_seed=req.random_seed,
+            mlflow_tracking_uri=settings.mlflow_tracking_uri,
+            mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_recommendation_{req.table_name}",
+        )
+        _audit(db, "recommendation_completed", "dataset", req.table_name, f"user={req.user_column}, item={req.item_column}, k={req.top_k}")
         db.commit()
         return res
     except Exception as exc:

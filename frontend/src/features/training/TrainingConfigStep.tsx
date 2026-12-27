@@ -4,15 +4,8 @@ import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives'
 import { ALGORITHM_CATALOG } from '../../services/capabilityCatalog';
 import { api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
-import type { ComputeProfileId, SplitStrategy } from '../../types/automl';
+import type { SplitStrategy } from '../../types/automl';
 import { cn } from '../../utils/cn';
-
-const COMPUTE_PROFILES: Array<{ id: ComputeProfileId; label: string; cpus: string; ram: string; desc: string }> = [
-  { id: 'small', label: 'Small CPU', cpus: '2 vCPU', ram: '4 GB RAM', desc: 'Quick baselines & small tables' },
-  { id: 'medium', label: 'Medium CPU', cpus: '4 vCPU', ram: '8 GB RAM', desc: 'Recommended for 600–50k rows' },
-  { id: 'large', label: 'Large CPU', cpus: '8 vCPU', ram: '32 GB RAM', desc: 'Heavy Optuna sweeps & ensembles' },
-  { id: 'custom', label: 'Custom CPU', cpus: 'Configurable', ram: 'Configurable', desc: 'Specify exact worker quota' },
-];
 
 export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () => void }) {
   const {
@@ -41,9 +34,6 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
     batchEnabled,
     batchSize,
     maxBatches,
-    computeProfile,
-    customCpus,
-    customMemoryGb,
     regPreset,
     regL1Alpha,
     regL2Lambda,
@@ -782,47 +772,12 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
           </div>
 
           <div className="pt-2 border-t border-slate-100">
-            <div className="text-[11.5px] font-semibold text-slate-700 mb-2 flex items-center gap-1.5">
-              <Cpu className="w-3.5 h-3.5 text-[#2563EB]" /> CPU Compute Profile
+            <div className="text-[11.5px] font-semibold text-slate-700 mb-1.5 flex items-center gap-1.5">
+              <Cpu className="w-3.5 h-3.5 text-[#2563EB]" /> Execution Runtime
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              {COMPUTE_PROFILES.map((cp) => {
-                const active = false;
-                return (
-                  <button
-                    disabled title="Resource allocation is managed by the local runtime"
-                    key={cp.id}
-                    type="button"
-                    onClick={() => setTrainingSettings({ computeProfile: cp.id })}
-                    className={cn(
-                      'p-2 rounded-[7px] border text-left transition-all',
-                      active ? 'border-[#2563EB] bg-blue-50/50' : 'border-[#E2E8F0] hover:bg-slate-50'
-                    )}
-                  >
-                    <div className="text-[12px] font-semibold text-[#0F172A]">{cp.label}</div>
-                    <div className="text-[10.5px] font-mono text-[#2563EB]">{cp.cpus} · {cp.ram}</div>
-                  </button>
-                );
-              })}
-            </div>
-            {computeProfile === 'custom' && (
-              <div className="grid grid-cols-2 gap-2 mt-2">
-                <input
-                  type="number"
-                  value={customCpus}
-                  onChange={(e) => setTrainingSettings({ customCpus: Number(e.target.value) })}
-                  className="px-2 py-1 border rounded text-[11.5px] font-mono"
-                  placeholder="vCPUs"
-                />
-                <input
-                  type="number"
-                  value={customMemoryGb}
-                  onChange={(e) => setTrainingSettings({ customMemoryGb: Number(e.target.value) })}
-                  className="px-2 py-1 border rounded text-[11.5px] font-mono"
-                  placeholder="RAM GB"
-                />
-              </div>
-            )}
+            <p className="text-[11.5px] text-[#64748B] bg-slate-50 border border-slate-200 rounded-[7px] px-3 py-2">
+              Local CPU execution (no GPU or custom replica/RAM allocation in this runtime). Resource quotas are managed by the host OS or container.
+            </p>
           </div>
         </Card>
       </div>

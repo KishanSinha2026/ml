@@ -24,9 +24,11 @@ def test_capability_registry_endpoint_and_honesty():
     assert r.status_code == 200
     data = r.json()
     assert data["serving_scope"] == "local_subprocess"
-    # Unimplemented categories must explicitly report available=False
-    assert data["categories"]["forecasting"]["available"] is False
-    assert data["categories"]["recommendation"]["available"] is False
+    # Forecasting & Recommendation now have genuine local ML engines (no REST serving yet)
+    assert data["categories"]["forecasting"]["available"] is True
+    assert data["categories"]["forecasting"]["serving_supported"] is False
+    assert data["categories"]["recommendation"]["available"] is True
+    assert data["categories"]["recommendation"]["serving_supported"] is False
     assert data["categories"]["regression"]["serving_supported"] is True
     assert data["categories"]["clustering"]["serving_supported"] is False
     algos = {a["id"]: a for a in data["algorithms"] if "regression" in a["problem_types"]}

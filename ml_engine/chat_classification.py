@@ -21,6 +21,8 @@ def train_classifiers(df, req, directory, tracking_uri, progress, cancelled):
             n_repeats=getattr(req, "n_repeats", 2),
             val_size=getattr(req, "val_size", None),
             shuffle_split=getattr(req, "shuffle_split", True),
+            optuna_enabled=getattr(req, "optuna_enabled", False),
+            optuna_trials=getattr(req, "optuna_trials", 6),
         )
         winner = results["models"][0]
         results.update(parent_run_id=parent.info.run_id, mlflow_enabled=True, classification={
