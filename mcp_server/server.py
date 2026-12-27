@@ -279,88 +279,38 @@ def llm_explain_and_advise(
 def auto_select_training_parameters(
     connection_id: str,
     table_name: str,
-    target_column: str,
+    target_column: str = "",
     schema_name: str = "main",
+    ml_category: str | None = None,
     training_job_id: str | None = None,
     time_column: str | None = None,
+    user_column: str | None = None,
+    item_column: str | None = None,
 ) -> dict[str, Any]:
-    """Automatically select complete, evidence-based training parameters (algorithms, split, CV, regularization, Optuna, timeout) from the real dataset."""
+    """Automatically select valid category-specific training parameters (category, algorithms, split, CV, regularization, Optuna, metric, timeout) from the real dataset."""
+    from ml_engine.recommendations import auto_select_params_for_dataset
     with SessionLocal() as db:
         df = _load_df_from_connection(db, connection_id, schema_name, table_name)
-    import pandas as _pd
-    n_rows = int(len(df))
-    n_cols = int(len(df.columns))
-    is_ordered_time = bool(
-        time_column
-        and time_column in df.columns
-        and _pd.api.types.is_datetime64_any_dtype(df[time_column])
-        and df[time_column].is_monotonic_increasing
-    )
-    target_is_cat = target_column in df.columns and (df[target_column].dtype == object or df[target_column].nunique() <= 10)
-    strategy = "timeseries_cv" if is_ordered_time else "stratified_kfold" if target_is_cat else "kfold"
-    cv_folds = 3 if (n_rows < 150 or n_rows >= 50000) else 5
-    split = {"train_pct": 70, "val_pct": 15, "test_pct": 15} if n_rows >= 200 else {"train_pct": 65, "val_pct": 20, "test_pct": 15}
-
-    batch_enabled, batch_size, max_batches = False, 0, 0
-    if n_rows >= 50000:
-        algorithms = ["ridge", "decision_tree", "random_forest", "gradient_boosting"]
-        depth, min_leaf, l2, subsample = 5, 10, 5.0, 0.8
-        optuna_enabled, optuna_trials, timeout_sec = False, 6, 300
-    elif n_rows >= 5000:
-        algorithms = ["ridge", "decision_tree", "random_forest", "gradient_boosting"]
-        depth, min_leaf, l2, subsample = 6, 5, 3.0, 0.85
-        optuna_enabled, optuna_trials, timeout_sec = True, 6, 240
-    elif n_rows >= 500:
-        algorithms = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"]
-        depth, min_leaf, l2, subsample = 5, 5, 3.0, 0.85
-        optuna_enabled, optuna_trials, timeout_sec = True, 8, 180
-    else:
-        algorithms = ["linear_regression", "ridge", "lasso", "decision_tree"]
-        depth, min_leaf, l2, subsample = 4, 4, 5.0, 0.9
-        optuna_enabled, optuna_trials, timeout_sec = True, 10, 120
-
-    reasons = [
-        f"{n_rows:,} rows × {n_cols} cols detected → {'batch-wise training enabled' if batch_enabled else 'single-pass training'} (batch_size={batch_size:,}).",
-        f"Strategy '{strategy}' with {cv_folds}-fold CV chosen from target/column profile.",
-        f"Regularization set to depth={depth}, min_leaf={min_leaf}, L2={l2} to balance bias & variance for dataset size.",
-        f"Optuna {'enabled (' + str(optuna_trials) + ' trials)' if optuna_enabled else 'disabled to keep 50k+ row run fast'}.",
-    ]
+    prior_gap = None
     if training_job_id:
         try:
             _, models = _load_job_models(training_job_id)
             top = next((m for m in models if not m.get("isBaseline")), None)
-            if top and float(top.get("generalizationGap", 0)) >= 0.18:
-                depth = max(3, depth - 2)
-                min_leaf = max(min_leaf, 10)
-                l2 = max(l2, 10.0)
-                reasons.append(f"Tightened regularization (depth={depth}, min_leaf={min_leaf}, L2={l2}) due to prior job gap={top['generalizationGap']:.2f}.")
+            if top and top.get("generalizationGap") is not None:
+                prior_gap = float(top["generalizationGap"])
         except Exception:
-            pass
-
-    return {
-        "source": "deterministic_rule",
-        "context": {"connection_id": connection_id, "table_name": table_name, "target_column": target_column, "rows": n_rows, "columns": n_cols},
-        "parameters": {
-            "algorithms": algorithms,
-            "split_strategy": strategy,
-            "cv_folds": cv_folds,
-            "train_pct": split["train_pct"],
-            "val_pct": split["val_pct"],
-            "test_pct": split["test_pct"],
-            "batch_enabled": batch_enabled,
-            "batch_size": batch_size,
-            "max_batches": max_batches,
-            "tree_max_depth": depth,
-            "tree_min_samples_leaf": min_leaf,
-            "reg_l2_lambda": l2,
-            "tree_subsample": subsample,
-            "optuna_enabled": optuna_enabled,
-            "optuna_trials": optuna_trials,
-            "timeout_sec": timeout_sec,
-            "optimization_metric": "r2",
-        },
-        "reasons": reasons,
-    }
+            prior_gap = None
+    return auto_select_params_for_dataset(
+        df,
+        connection_id=connection_id,
+        table_name=table_name,
+        target_column=target_column,
+        ml_category=ml_category,
+        time_column=time_column,
+        user_column=user_column,
+        item_column=item_column,
+        prior_generalization_gap=prior_gap,
+    )
 
 
 @mcp.tool()

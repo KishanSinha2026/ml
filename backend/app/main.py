@@ -1920,7 +1920,9 @@ def _check_production_eligibility(
     require_approved: bool = True,
     verify_mlflow_alias: bool = False,
 ) -> dict[str, Any]:
-    """Server-side production eligibility gate enforcing completed job, lineage, finalized champion, holdout quality & explicit approval."""
+    """Server-side production eligibility gate deriving serving support from the capability registry."""
+    from ml_engine.capabilities import build_capability_registry
+
     reasons: list[str] = []
     checks: dict[str, bool] = {}
 
@@ -1934,46 +1936,137 @@ def _check_production_eligibility(
     if not checks["dataset_lineage_valid"]:
         reasons.append("Immutable dataset snapshot lineage or checksum is missing.")
 
-    champ = (
-        db.query(ChampionSelection)
-        .filter(ChampionSelection.training_job_id == rec.training_job_id)
-        .order_by(ChampionSelection.created_at.desc())
-        .first()
-        if rec.training_job_id
-        else None
-    )
-    checks["is_finalized_champion"] = bool(champ and champ.model_run_id == rec.run_id and champ.finalized == 1)
-    if not checks["is_finalized_champion"]:
-        reasons.append("Model version is not the finalized champion for its training job.")
-
-    checks["holdout_evaluated"] = bool(
-        champ and champ.model_run_id == rec.run_id and champ.holdout_evaluated == 1 and champ.holdout_status == "completed"
-    )
-    if not checks["holdout_evaluated"]:
-        reasons.append("Finalized champion has not completed locked holdout evaluation.")
-
-    checks["serving_supported"] = rec.problem_type in ("regression", "classification")
-    if not checks["serving_supported"]:
-        reasons.append(f"Category '{rec.problem_type}' supports MLflow Model Registry versioning (Candidate/Champion) but does not yet support Production serving deployment.")
-
-    # Configurable quality acceptance threshold checked against actual holdout results
-    quality_ok = False
-    if checks["serving_supported"] and checks["holdout_evaluated"] and champ:
+    cand_entry: dict[str, Any] | None = None
+    if job and job.payload_json:
         try:
-            hm = json.loads(champ.holdout_metrics_json or "{}")
+            cand_entry = next(
+                (m for m in json.loads(job.payload_json).get("models", []) if m.get("runId") == rec.run_id),
+                None,
+            )
         except Exception:
-            hm = {}
-        if rec.problem_type == "classification":
-            f1_val = hm.get("f1")
-            quality_ok = f1_val is not None and float(f1_val) >= float(settings.min_production_f1)
-            if not quality_ok:
-                reasons.append(f"Holdout F1 ({f1_val}) is below min_production_f1 ({settings.min_production_f1}).")
+            cand_entry = None
+
+    # Derive serving support strictly from the authoritative capability registry (single source of truth)
+    cap_reg = build_capability_registry()
+    cat_cap = cap_reg.get("categories", {}).get(rec.problem_type, {})
+    cat_serving_ok = bool(cat_cap.get("serving_supported", False))
+    algo_id = str((cand_entry or {}).get("algorithmId") or "")
+    algo_serving_ok = True
+    if algo_id:
+        algo_cap = next(
+            (a for a in cap_reg.get("algorithms", []) if a["id"] == algo_id and rec.problem_type in a.get("problem_types", [])),
+            None,
+        )
+        if algo_cap is not None:
+            algo_serving_ok = bool(algo_cap.get("supports_model_serving", False))
+    if cand_entry and cand_entry.get("pyfuncStatus") == "not_applicable_transductive":
+        algo_serving_ok = False
+    checks["serving_supported"] = bool(cat_serving_ok and algo_serving_ok)
+    if not checks["serving_supported"]:
+        if not cat_serving_ok:
+            reasons.append(f"Capability registry reports serving unsupported for category '{rec.problem_type}'.")
         else:
-            r2_val = hm.get("r2", champ.holdout_r2)
-            quality_ok = r2_val is not None and float(r2_val) >= float(settings.min_production_r2)
-            if not quality_ok:
-                reasons.append(f"Holdout R² ({r2_val}) is below min_production_r2 ({settings.min_production_r2}).")
-    checks["meets_quality_threshold"] = quality_ok
+            reasons.append(f"Algorithm '{algo_id}' is transductive and does not support out-of-sample serving.")
+
+    # Evaluation, champion & quality threshold gates (category-appropriate, never weakening regression/classification)
+    if rec.problem_type in ("regression", "classification"):
+        champ = (
+            db.query(ChampionSelection)
+            .filter(ChampionSelection.training_job_id == rec.training_job_id)
+            .order_by(ChampionSelection.created_at.desc())
+            .first()
+            if rec.training_job_id
+            else None
+        )
+        checks["is_finalized_champion"] = bool(champ and champ.model_run_id == rec.run_id and champ.finalized == 1)
+        if not checks["is_finalized_champion"]:
+            reasons.append("Model version is not the finalized champion for its training job.")
+
+        checks["holdout_evaluated"] = bool(
+            champ and champ.model_run_id == rec.run_id and champ.holdout_evaluated == 1 and champ.holdout_status == "completed"
+        )
+        if not checks["holdout_evaluated"]:
+            reasons.append("Finalized champion has not completed locked holdout evaluation.")
+
+        quality_ok = False
+        if checks["holdout_evaluated"] and champ:
+            try:
+                hm = json.loads(champ.holdout_metrics_json or "{}")
+            except Exception:
+                hm = {}
+            if rec.problem_type == "classification":
+                f1_val = hm.get("f1")
+                quality_ok = f1_val is not None and float(f1_val) >= float(settings.min_production_f1)
+                if not quality_ok:
+                    reasons.append(f"Holdout F1 ({f1_val}) is below min_production_f1 ({settings.min_production_f1}).")
+            else:
+                r2_val = hm.get("r2", champ.holdout_r2)
+                quality_ok = r2_val is not None and float(r2_val) >= float(settings.min_production_r2)
+                if not quality_ok:
+                    reasons.append(f"Holdout R² ({r2_val}) is below min_production_r2 ({settings.min_production_r2}).")
+        checks["meets_quality_threshold"] = quality_ok
+        eval_scope = "locked_holdout"
+    else:
+        # Non-regression/non-classification categories validate their own logged PyFunc & evaluation metrics
+        has_pyfunc = bool(cand_entry and cand_entry.get("pyfuncUri"))
+        checks["pyfunc_packaged"] = has_pyfunc
+        if not has_pyfunc:
+            reasons.append(f"Candidate model has no logged MLflow PyFunc artifact for '{rec.problem_type}'.")
+
+        rm_metrics = {}
+        try:
+            rm_metrics = json.loads(rec.metrics_json or "{}")
+        except Exception:
+            rm_metrics = {}
+
+        if rec.problem_type == "forecasting":
+            rmse_v = rm_metrics.get("rmse")
+            mae_v = rm_metrics.get("mae")
+            eval_ok = rmse_v is not None and mae_v is not None and np.isfinite(float(rmse_v)) and np.isfinite(float(mae_v))
+            checks["holdout_evaluated"] = bool(eval_ok)
+            checks["meets_quality_threshold"] = bool(eval_ok)
+            if not eval_ok:
+                reasons.append("Forecasting model lacks valid chronological holdout RMSE/MAE metrics.")
+            eval_scope = "chronological_holdout"
+        elif rec.problem_type == "recommendation":
+            ndcg_v = rm_metrics.get("ndcg_at_k")
+            hit_v = rm_metrics.get("hit_rate_at_k")
+            eval_ok = ndcg_v is not None and hit_v is not None and np.isfinite(float(ndcg_v)) and np.isfinite(float(hit_v))
+            checks["holdout_evaluated"] = bool(eval_ok)
+            checks["meets_quality_threshold"] = bool(eval_ok)
+            if not eval_ok:
+                reasons.append("Recommendation model lacks valid per-user holdout NDCG@K/HitRate@K metrics.")
+            eval_scope = "per_user_holdout"
+        elif rec.problem_type == "clustering":
+            sil_v = rm_metrics.get("silhouette", (cand_entry or {}).get("silhouette"))
+            n_cl = int(rm_metrics.get("clusters_found", (cand_entry or {}).get("clusters_found") or 0))
+            eval_ok = sil_v is not None and np.isfinite(float(sil_v)) and n_cl >= 2
+            checks["holdout_evaluated"] = bool(eval_ok)
+            checks["meets_quality_threshold"] = bool(eval_ok)
+            if not eval_ok:
+                reasons.append("Clustering model requires >= 2 clusters and a valid silhouette score.")
+            eval_scope = "unsupervised_internal_validation"
+        elif rec.problem_type == "anomaly_detection":
+            labeled = bool((cand_entry or {}).get("labeled_evaluation"))
+            if labeled:
+                f1_v = rm_metrics.get("f1")
+                eval_ok = f1_v is not None and float(f1_v) >= float(settings.min_production_f1)
+                if not eval_ok:
+                    reasons.append(f"Labeled anomaly F1 ({f1_v}) is below min_production_f1 ({settings.min_production_f1}).")
+                eval_scope = "labeled_evaluation"
+            else:
+                obj_v = (cand_entry or {}).get("objective_score", rm_metrics.get("unsupervised_score_margin"))
+                eval_ok = obj_v is not None and np.isfinite(float(obj_v))
+                if not eval_ok:
+                    reasons.append("Anomaly model lacks a valid unsupervised separation score.")
+                eval_scope = "unsupervised_internal_validation"
+            checks["holdout_evaluated"] = bool(eval_ok)
+            checks["meets_quality_threshold"] = bool(eval_ok)
+        else:
+            checks["holdout_evaluated"] = False
+            checks["meets_quality_threshold"] = False
+            reasons.append(f"Unsupported problem type '{rec.problem_type}' for production eligibility.")
+            eval_scope = "unsupported"
 
     checks["not_rejected"] = str(rec.approval_status or "") != "Rejected"
     if not checks["not_rejected"]:
@@ -2007,6 +2100,8 @@ def _check_production_eligibility(
         "model_id": rec.id,
         "name": rec.name,
         "version": rec.version,
+        "problem_type": rec.problem_type,
+        "evaluation_scope": eval_scope,
         "eligible": all(checks.values()),
         "checks": checks,
         "reasons": reasons,
@@ -2882,78 +2977,33 @@ def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
                 module = "preprocessing"
                 summary = f"Generated {len(result['recommendations'])} preprocessing recommendations for {tbl}"
         elif req.tool_name == "auto_select_training_parameters":
-            conn_id, tbl, target = args.get("connection_id"), args.get("table_name"), args.get("target_column")
-            if not conn_id or not tbl or not target:
-                raise HTTPException(status_code=400, detail="connection_id, table_name, and target_column are required.")
+            from ml_engine.recommendations import auto_select_params_for_dataset
+            conn_id, tbl = args.get("connection_id"), args.get("table_name")
+            target = args.get("target_column") or ""
+            ml_cat = args.get("ml_category") or None
+            if not conn_id or not tbl:
+                raise HTTPException(status_code=400, detail="connection_id and table_name are required.")
             df = _load_df_from_connection(db, conn_id, args.get("schema_name", "main"), tbl)
-            if target not in df or df[target].nunique() < 2:
+            if target and target in df and df[target].nunique() < 2 and ml_cat not in ("clustering", "anomaly_detection", "recommendation"):
                 raise HTTPException(400, "Choose a target with at least two distinct values.")
-            n_rows, n_cols = int(len(df)), int(len(df.columns))
-            # Do NOT recommend timeseries_cv merely because a column name contains 'date'/'time'
-            explicit_time_col = args.get("time_column") or ""
-            is_ordered_time = bool(
-                explicit_time_col
-                and explicit_time_col in df.columns
-                and pd.api.types.is_datetime64_any_dtype(df[explicit_time_col])
-                and df[explicit_time_col].is_monotonic_increasing
-            )
-            target_is_cat = target in df.columns and (df[target].dtype == object or df[target].nunique() <= 10)
-            strategy = "timeseries_cv" if is_ordered_time else "stratified_kfold" if target_is_cat else "kfold"
-            cv_folds = 3 if (n_rows < 150 or n_rows >= 50000) else 5
-            split = {"train_pct": 70, "val_pct": 15, "test_pct": 15} if n_rows >= 200 else {"train_pct": 65, "val_pct": 20, "test_pct": 15}
-            batch_enabled, batch_size, max_batches = False, 0, 0
-            if n_rows >= 50000:
-                algos, depth, min_leaf, l2, subsample = ["ridge", "decision_tree", "random_forest", "gradient_boosting"], 5, 10, 5.0, 0.8
-                optuna_enabled, optuna_trials, timeout_sec = False, 6, 300
-            elif n_rows >= 5000:
-                algos, depth, min_leaf, l2, subsample = ["ridge", "decision_tree", "random_forest", "gradient_boosting"], 6, 5, 3.0, 0.85
-                optuna_enabled, optuna_trials, timeout_sec = True, 6, 240
-            elif n_rows >= 500:
-                algos, depth, min_leaf, l2, subsample = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"], 5, 5, 3.0, 0.85
-                optuna_enabled, optuna_trials, timeout_sec = True, 8, 180
-            else:
-                algos, depth, min_leaf, l2, subsample = ["linear_regression", "ridge", "lasso", "decision_tree"], 4, 4, 5.0, 0.9
-                optuna_enabled, optuna_trials, timeout_sec = True, 10, 120
-
-            reasons = [
-                f"{n_rows:,} rows × {n_cols} cols → {'batch-wise enabled' if batch_enabled else 'single-pass'} (batch_size={batch_size:,}).",
-                f"Validation '{strategy}' ({cv_folds}-fold, {split['train_pct']}/{split['val_pct']}/{split['test_pct']}).",
-                f"Regularization: depth={depth}, min_leaf={min_leaf}, L2={l2}, subsample={subsample}.",
-                f"Optuna {'enabled (' + str(optuna_trials) + ' trials)' if optuna_enabled else 'disabled for 50k+ speed'}.",
-            ]
+            prior_gap = None
             if args.get("training_job_id"):
                 prev = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == args["training_job_id"]).first()
-                if prev and float(prev.generalization_gap or 0) >= 0.18:
-                    depth, min_leaf, l2 = max(3, depth - 2), max(min_leaf, 10), max(l2, 10.0)
-                    reasons.append(f"Tightened regularization from prior gap={prev.generalization_gap:.2f}.")
-
-            result = {
-                "source": "deterministic_rule",
-                "rows": n_rows,
-                "classification": bool(not pd.api.types.is_numeric_dtype(df[target]) or df[target].nunique() == 2),
-                "parameters": {
-                    "algorithms": algos,
-                    "split_strategy": strategy,
-                    "cv_folds": cv_folds,
-                    "train_pct": split["train_pct"],
-                    "val_pct": split["val_pct"],
-                    "test_pct": split["test_pct"],
-                    "batch_enabled": batch_enabled,
-                    "batch_size": batch_size,
-                    "max_batches": max_batches,
-                    "tree_max_depth": depth,
-                    "tree_min_samples_leaf": min_leaf,
-                    "reg_l2_lambda": l2,
-                    "tree_subsample": subsample,
-                    "optuna_enabled": optuna_enabled,
-                    "optuna_trials": optuna_trials,
-                    "timeout_sec": timeout_sec,
-                    "optimization_metric": "r2",
-                },
-                "reasons": reasons,
-            }
+                if prev and prev.generalization_gap is not None:
+                    prior_gap = float(prev.generalization_gap)
+            result = auto_select_params_for_dataset(
+                df,
+                connection_id=conn_id,
+                table_name=tbl,
+                target_column=target,
+                ml_category=ml_cat,
+                time_column=args.get("time_column") or None,
+                user_column=args.get("user_column") or None,
+                item_column=args.get("item_column") or None,
+                prior_generalization_gap=prior_gap,
+            )
             module = "training_configuration"
-            summary = f"Auto-selected training params for {tbl} ({n_rows:,} rows): batch={batch_enabled}({batch_size}), depth={depth}, optuna={optuna_enabled}"
+            summary = f"Auto-selected {result['ml_category']} parameters for {tbl}: {', '.join(result['parameters']['algorithms'])}"
         elif req.tool_name in ("diagnose_overfitting", "compare_models_and_select_champion", "recommend_regularization_plan"):
             job_id = args.get("training_job_id")
             if not job_id:

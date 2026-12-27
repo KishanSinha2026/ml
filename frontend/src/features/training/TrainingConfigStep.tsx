@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Lock, Play, Cpu, Sparkles, Check, Shield, Loader2 } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
 import { ALGORITHM_CATALOG } from '../../services/capabilityCatalog';
@@ -15,6 +15,9 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
     selectedSchema,
     selectedTable,
     targetColumn,
+    timeColumn,
+    entityIdColumn,
+    itemColumn,
     backendConnected,
     backendHealth,
     lastTrainError,
@@ -131,15 +134,16 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         recommended_split: { train_pct: number; val_pct: number; test_pct: number };
         reason: string;
       };
-      if (r.recommended_strategy !== 'kfold') throw new Error(`Suggested ${r.recommended_strategy} is unavailable for regression. No settings applied.`);
+      const rawStrat = String(r.recommended_strategy || 'kfold');
+      const strategy = (rawStrat === 'timeseries_cv' ? 'timeseries_split' : rawStrat) as SplitStrategy;
       setTrainingSettings({
-        splitStrategy: r.recommended_strategy,
+        splitStrategy: strategy,
         cvFolds: r.recommended_cv_folds,
         trainPct: r.recommended_split.train_pct,
         valPct: r.recommended_split.val_pct,
         testPct: r.recommended_split.test_pct,
       });
-      setMcpSplitNote(`ProvAI Suggestion applied ${r.recommended_strategy} (${r.recommended_cv_folds}-fold): ${r.reason}`);
+      setMcpSplitNote(`ProvAI Suggestion applied ${strategy} (${r.recommended_cv_folds}-fold): ${r.reason}`);
       await refreshMcpTraces();
     } catch (err) {
       setMcpSplitNote(err instanceof Error ? err.message : String(err));
@@ -149,7 +153,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
   };
 
   const handleMcpAutoConfigure = async () => {
-    if (!backendConnected || !selectedTable || !targetColumn) return;
+    if (!backendConnected || !selectedTable) return;
     setMcpAutoLoading(true);
     setMcpAutoSummary(null);
     try {
@@ -157,14 +161,20 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         connection_id: selectedConnectionId,
         schema_name: selectedSchema,
         table_name: selectedTable,
-        target_column: targetColumn,
+        target_column: targetColumn || '',
+        ml_category: mlCategory,
+        time_column: timeColumn || undefined,
+        user_column: entityIdColumn || undefined,
+        item_column: itemColumn || undefined,
         training_job_id: experimentRuns[0]?.id || undefined,
       });
       const r = res.result as {
         rows: number;
+        ml_category?: string;
         parameters: {
+          ml_category?: string;
           algorithms: string[];
-          split_strategy: SplitStrategy;
+          split_strategy: string;
           cv_folds: number;
           train_pct: number;
           val_pct: number;
@@ -179,14 +189,16 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
           optuna_enabled: boolean;
           optuna_trials: number;
           timeout_sec: number;
-          optimization_metric: 'r2' | 'rmse' | 'mae' | 'neg_mse';
+          optimization_metric: string;
         };
         reasons: string[];
       };
       const p = r.parameters;
-      if (p.split_strategy !== 'kfold') throw new Error(`Suggested ${p.split_strategy} is unavailable for regression. No settings applied.`);
+      const strategy = (p.split_strategy === 'timeseries_cv' ? 'timeseries_split' : p.split_strategy) as SplitStrategy;
+      const catPool = ALGORITHM_CATALOG.filter((a) => a.category === (p.ml_category || mlCategory)).map((a) => a.id);
+      const safeAlgos = p.algorithms.filter((id) => (supportedList.length ? supportedList.includes(id) : catPool.includes(id as typeof selectedAlgorithms[number])));
       setTrainingSettings({
-        splitStrategy: p.split_strategy,
+        splitStrategy: strategy,
         cvFolds: p.cv_folds,
         trainPct: p.train_pct,
         valPct: p.val_pct,
@@ -197,7 +209,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         optunaEnabled: p.optuna_enabled,
         optunaTrials: p.optuna_trials,
         timeoutSec: p.timeout_sec,
-        optimizationMetric: p.optimization_metric,
+        optimizationMetric: p.optimization_metric as typeof optimizationMetric,
       });
       setRegularization({
         regPreset: 'custom',
@@ -206,8 +218,10 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         regL2Lambda: p.reg_l2_lambda,
         treeSubsample: p.tree_subsample,
       });
-      useAutoMLStore.setState({ selectedAlgorithms: p.algorithms as typeof selectedAlgorithms });
-      setMcpAutoSummary({ rows: r.rows, reasons: r.reasons });
+      if (safeAlgos.length) {
+        useAutoMLStore.setState({ selectedAlgorithms: safeAlgos as typeof selectedAlgorithms, lastTrainError: null });
+      }
+      setMcpAutoSummary({ rows: r.rows, reasons: [...r.reasons, 'All selections applied as defaults — you can change any setting manually.'] });
       await refreshMcpTraces();
     } catch (err) {
       setMcpSplitNote(err instanceof Error ? err.message : String(err));
@@ -215,6 +229,20 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
       setMcpAutoLoading(false);
     }
   };
+
+  // Automatically invoke MCP auto-select once per dataset/category when selection is empty or stale
+  const autoKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!backendConnected || !selectedTable || mlCategory === 'association_rules') return;
+    const key = `${selectedConnectionId}:${selectedTable}:${targetColumn}:${mlCategory}`;
+    const validForCat = supportedList.length
+      ? selectedAlgorithms.filter((id) => supportedList.includes(id))
+      : selectedAlgorithms.filter((id) => algorithms.some((a) => a.id === id));
+    if (validForCat.length === 0 && autoKeyRef.current !== key) {
+      autoKeyRef.current = key;
+      void handleMcpAutoConfigure();
+    }
+  }, [backendConnected, selectedConnectionId, selectedTable, targetColumn, mlCategory, supportedList.join(','), selectedAlgorithms.join(',')]);
 
   if (mlCategory === 'association_rules') {
     return (

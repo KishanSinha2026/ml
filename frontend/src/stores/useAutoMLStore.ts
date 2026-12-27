@@ -451,14 +451,25 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   connectBackend: async () => {
     try {
       const health = await api.health();
-      set((s) => ({
-        backendConnected: true,
-        backendHealth: health,
-        apiError: null,
-        selectedAlgorithms: health.supported_algorithms?.length
-          ? s.selectedAlgorithms.filter((a) => health.supported_algorithms.includes(a))
-          : s.selectedAlgorithms,
-      }));
+      set((s) => {
+        const pool = s.mlCategory === 'classification'
+          ? (health.supported_classifiers ?? [])
+          : s.mlCategory === 'regression'
+            ? (health.supported_algorithms ?? [])
+            : [];
+        const filtered = pool.length ? s.selectedAlgorithms.filter((a) => pool.includes(a)) : s.selectedAlgorithms;
+        const fallback = s.mlCategory === 'classification'
+          ? (['logistic_regression', 'decision_tree', 'random_forest'] as AlgorithmId[])
+          : s.mlCategory === 'regression'
+            ? (['ridge', 'decision_tree', 'random_forest'] as AlgorithmId[])
+            : s.selectedAlgorithms;
+        return {
+          backendConnected: true,
+          backendHealth: health,
+          apiError: null,
+          selectedAlgorithms: pool.length && filtered.length === 0 ? fallback.filter((a) => pool.includes(a)) : filtered,
+        };
+      });
     } catch (err) {
       set({
         backendConnected: false,
@@ -771,14 +782,22 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       if (!allowedStrategies.includes(s.splitStrategy)) {
         throw new Error(`Unsupported validation strategy '${s.splitStrategy}'.`);
       }
-      const validAlgos = s.selectedAlgorithms.filter((a) => supported.includes(a));
-      if (!validAlgos.length || validAlgos.length !== s.selectedAlgorithms.length) {
-        set({
-          isTraining: false,
-          activeJobStatus: 'failed',
-          lastTrainError: `Unsupported or empty algorithm selection. Available: ${supported.join(', ')}`,
-        });
-        return;
+      let validAlgos: string[] = s.selectedAlgorithms.filter((a) => supported.includes(a));
+      if (!validAlgos.length) {
+        const defaults = classification
+          ? ['logistic_regression', 'decision_tree', 'random_forest', 'gradient_boosting']
+          : ['linear_regression', 'ridge', 'decision_tree', 'random_forest', 'gradient_boosting'];
+        validAlgos = defaults.filter((a) => supported.includes(a));
+        if (!validAlgos.length) validAlgos = supported.slice(0, 3);
+        if (!validAlgos.length) {
+          set({
+            isTraining: false,
+            activeJobStatus: 'failed',
+            lastTrainError: `Unsupported or empty algorithm selection. Available: ${supported.join(', ')}`,
+          });
+          return;
+        }
+        set({ selectedAlgorithms: validAlgos as AlgorithmId[] });
       }
 
       const startRes = await api.startTraining({
