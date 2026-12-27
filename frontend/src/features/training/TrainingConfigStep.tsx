@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Lock, Play, Cpu, Sparkles, Check, Shield, Shuffle, Loader2 } from 'lucide-react';
+import { Lock, Play, Cpu, Sparkles, Check, Shield, Loader2 } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
 import { ALGORITHM_CATALOG } from '../../services/mockCatalog';
 import { api } from '../../services/apiClient';
@@ -55,15 +55,12 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
     treeColsampleByTree,
     treeCcpAlpha,
     shuffleSplit,
-    dataNoiseStd,
-    dataSeed,
     experimentRuns,
     setTrainingSettings,
     toggleAlgorithm,
     updateAlgoParam,
     setRegularization,
     applyRegularizationPreset,
-    regenerateDataset,
     refreshMcpTraces,
   } = useAutoMLStore();
 
@@ -1016,12 +1013,6 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
                 />
                 Shuffle split before CV
               </label>
-              <Button variant="secondary" size="xs" onClick={() => regenerateDataset(true)}>
-                <Shuffle className="w-3 h-3" /> Re-seed Data
-              </Button>
-            </div>
-            <div className="text-[10.5px] text-slate-500 font-mono">
-              Active data: seed={dataSeed} · noise σ={dataNoiseStd.toFixed(1)}
             </div>
           </div>
         </div>

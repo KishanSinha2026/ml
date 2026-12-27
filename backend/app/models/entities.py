@@ -55,21 +55,6 @@ class DatasetSnapshot(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
-class SalesCustomerRow(Base):
-    """Optional testing-environment fixture table; only seeded when ENABLE_TESTING_SEED=true."""
-    __tablename__ = "sales_customers"
-
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    customer_id = Column(String(32), index=True, nullable=False)
-    age = Column(Integer, nullable=False)
-    region = Column(String(32), nullable=False)
-    contract_type = Column(String(32), nullable=False)
-    monthly_charges = Column(Float, nullable=True)
-    support_tickets = Column(Integer, nullable=True)
-    churned = Column(String(8), nullable=False)
-    tenure_months = Column(Integer, nullable=False)
-
-
 class TrainingRunRecord(Base):
     __tablename__ = "training_jobs"
 

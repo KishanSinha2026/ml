@@ -194,24 +194,9 @@ export const api = {
     apiFetch<{ connection_id: string; schemas: SchemaGroup[] }>(`/connections/${id}/schemas`),
 
   // Datasets
-  getSalesCustomers: () =>
-    apiFetch<{ table: string; testing_environment: boolean; rows_count: number; columns: string[]; rows: DatasetRow[] }>(
-      '/datasets/sales/customers'
-    ),
   previewDataset: (connId: string, table: string, schema: string, limit = 50) =>
     apiFetch<{ rows: DatasetRow[]; columns: string[]; rows_count: number }>(
       `/datasets/${connId}/preview?table=${encodeURIComponent(table)}&schema=${encodeURIComponent(schema)}&limit=${limit}`
-    ),
-  regenerateTestingDataset: (payload: {
-    seed: number;
-    noise_std: number;
-    missing_rate: number;
-    outlier_rate: number;
-    shuffle_rows: boolean;
-  }) =>
-    apiFetch<{ testing_environment: boolean; rows_count: number; seed: number; rows: DatasetRow[] }>(
-      '/datasets/regenerate',
-      { method: 'POST', body: JSON.stringify(payload) }
     ),
   createSnapshot: (payload: Record<string, unknown>) =>
     apiFetch<{ id: string; name: string; version: string; row_count: number; column_count: number }>(

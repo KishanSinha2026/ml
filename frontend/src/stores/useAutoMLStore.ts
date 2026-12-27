@@ -216,8 +216,6 @@ export interface AutoMLStore {
   addJoin: (join: JoinSpec) => void;
   removeJoin: (id: string) => void;
   setDatasetMeta: (patch: Partial<Pick<AutoMLStore, 'datasetName' | 'datasetDescription' | 'rowFilterSql' | 'customSqlMode' | 'customSqlText' | 'samplingStrategy' | 'sampleSize' | 'datasetVersion'>>) => void;
-  setDataRandomness: (patch: Partial<Pick<AutoMLStore, 'dataSeed' | 'dataNoiseStd' | 'dataMissingRate' | 'dataOutlierRate' | 'shuffleRows'>>) => void;
-  regenerateDataset: (randomizeSeed?: boolean) => Promise<void>;
   setRegularization: (patch: Partial<Pick<AutoMLStore, 'regPreset' | 'regL1Alpha' | 'regL2Lambda' | 'elasticL1Ratio' | 'treeMaxDepth' | 'treeMinSamplesLeaf' | 'treeSubsample' | 'treeColsampleByTree' | 'treeCcpAlpha' | 'shuffleSplit'>>) => void;
   applyRegularizationPreset: (preset: 'none' | 'moderate' | 'strong') => void;
 
@@ -451,13 +449,6 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       get().refreshMonitoring(),
       get().refreshMcpTraces(),
     ]);
-    try {
-      const data = await api.getSalesCustomers();
-      set({ datasetRows: data.rows });
-      await get().refreshRecommendations();
-    } catch (err) {
-      set({ apiError: err instanceof Error ? err.message : String(err) });
-    }
   },
 
   refreshConnections: async () => {
@@ -825,27 +816,6 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
   addJoin: (join) => set((s) => ({ joins: [...s.joins, join] })),
   removeJoin: (id) => set((s) => ({ joins: s.joins.filter((j) => j.id !== id) })),
   setDatasetMeta: (patch) => set(patch),
-  setDataRandomness: (patch) => set(patch),
-
-  regenerateDataset: async (randomizeSeed = false) => {
-    const s = get();
-    const nextSeed = randomizeSeed ? Math.floor(Date.now() % 9000000) : s.dataSeed;
-    try {
-      const res = await api.regenerateTestingDataset({
-        seed: nextSeed,
-        noise_std: s.dataNoiseStd,
-        missing_rate: s.dataMissingRate,
-        outlier_rate: s.dataOutlierRate,
-        shuffle_rows: s.shuffleRows,
-      });
-      const verParts = s.datasetVersion.replace(/^v/, '').split('.');
-      const nextVer = `v${verParts[0] || 1}.${(Number(verParts[1] ?? 0) || 0) + 1}`;
-      set({ dataSeed: nextSeed, datasetRows: res.rows, datasetVersion: nextVer, apiError: null });
-      await get().refreshRecommendations();
-    } catch (err) {
-      set({ apiError: err instanceof Error ? err.message : String(err) });
-    }
-  },
 
   setRegularization: (patch) => set({ ...patch, regPreset: patch.regPreset ?? 'custom' }),
   applyRegularizationPreset: (preset) => {

@@ -13,7 +13,7 @@ import {
 } from 'recharts';
 import { AlertTriangle, ShieldAlert, Check } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
-import { DEMO_PROMPT_TARGET_ASSOCIATIONS } from '../../services/mockDataset';
+
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import { computeCorrelationValue, computeVIF, inferSchemaFromRows } from '../../utils/stats';
 import { cn } from '../../utils/cn';
@@ -49,7 +49,7 @@ export function CorrelationTab() {
   const [highOnly, setHighOnly] = useState(false);
   const [featureSearch, setFeatureSearch] = useState('');
   const [selectedPair, setSelectedPair] = useState<{ a: string; b: string } | null>(null);
-  const [targetChartMode, setTargetChartMode] = useState<'computed' | 'demo'>('computed');
+
 
   const schemaCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
 
@@ -146,7 +146,7 @@ export function CorrelationTab() {
       .sort((a, b) => b.score - a.score);
   }, [datasetRows, schemaCols, shuffleRows, targetColumn, corrMethod]);
 
-  const targetChartData = targetChartMode === 'demo' ? DEMO_PROMPT_TARGET_ASSOCIATIONS : computedTargetAssoc;
+  const targetChartData = computedTargetAssoc;
 
   // VIF scores on numeric features
   const vifRows = useMemo(() => {
@@ -387,22 +387,7 @@ export function CorrelationTab() {
               </h4>
               <p className="text-[11px] text-[#64748B]">Method displayed per feature; association ≠ causation or leakage.</p>
             </div>
-            <div className="inline-flex bg-slate-100 p-0.5 rounded-[6px] border text-[11px]">
-              <button
-                type="button"
-                onClick={() => setTargetChartMode('computed')}
-                className={cn('px-2 py-0.5 rounded font-medium', targetChartMode === 'computed' ? 'bg-white text-[#0F172A] shadow-subtle' : 'text-slate-500')}
-              >
-                Live Computed
-              </button>
-              <button
-                type="button"
-                onClick={() => setTargetChartMode('demo')}
-                className={cn('px-2 py-0.5 rounded font-medium', targetChartMode === 'demo' ? 'bg-white text-amber-800 shadow-subtle' : 'text-slate-500')}
-              >
-                Demo Reference
-              </button>
-            </div>
+            <Badge tone="blue">Live Computed</Badge>
           </div>
 
           <div className="h-[220px]">

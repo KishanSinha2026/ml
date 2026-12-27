@@ -23,9 +23,6 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
 
-    # Explicit opt-in for testing environment dataset seeding (never silently substituted!)
-    enable_testing_seed: bool = True
-
     # Auth & Security
     # Set AUTH_REQUIRED=true in production; dev mode issues verifiable signed session tokens via /auth/session
     auth_required: bool = False

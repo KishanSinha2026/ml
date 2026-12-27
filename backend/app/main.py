@@ -27,7 +27,6 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from ml_engine.association import mine_association_rules
-from ml_engine.dataset_seed import generate_sales_customers_df
 from ml_engine.drift import compute_drift_report
 from ml_engine.profiler import profile_dataframe
 from ml_engine.recommendations import generate_rule_recommendations
@@ -75,7 +74,6 @@ from .models.entities import (
     MonitoringAlertEntry,
     MonitoringConfigEntry,
     RegisteredModelEntry,
-    SalesCustomerRow,
     TrainingRunRecord,
 )
 from .services.llm_service import ask_llm_with_context, generate_llm_recommendations, get_llm_status
@@ -139,38 +137,7 @@ def _audit(db: Session, action: str, entity_type: str, entity_id: str = "", deta
 LOCAL_SCHEMA = "public" if engine.dialect.name == "postgresql" else "main"
 
 
-def _seed_testing_env_if_enabled(db: Session) -> None:
-    if not settings.enable_testing_seed:
-        return
-    if db.query(SalesCustomerRow).count() == 0:
-        df = generate_sales_customers_df(count=600, seed=20261225)
-        db.bulk_insert_mappings(SalesCustomerRow, _df_to_records(df))
-        db.commit()
-    if not db.query(DataConnection).filter(DataConnection.id == "conn-local-testing").first():
-        insp = inspect(engine)
-        db.add(
-            DataConnection(
-                id="conn-local-testing",
-                name=f"local-testing-db ({engine.dialect.name})",
-                engine=engine.dialect.name,
-                category="Relational",
-                environment="TESTING",
-                host=engine.url.host or "local-file",
-                port=engine.url.port,
-                database_name=Path(engine.url.database or "").name,
-                username=engine.url.username or "read_only_local",
-                encrypted_secret="",
-                extra_config_json=json.dumps({"testing_environment": True}),
-                connection_url_encrypted=encrypt_secret(settings.database_url),
-                status="healthy",
-                last_error="",
-                last_validated_at=datetime.utcnow(),
-                tables_count=len(insp.get_table_names()),
-                schemas_count=1,
-                read_only=1,
-            )
-        )
-        db.commit()
+
 
 
 def _build_sqlalchemy_url(payload: dict[str, Any]) -> str:
@@ -230,9 +197,6 @@ def _load_df_from_connection(
         cols = [c for c in (selected_columns or tbl_cols) if c in tbl_cols]
         if not cols:
             raise ValueError(f"None of the selected columns exist in table '{table_name}'.")
-        # Exclude internal SQLite autoincrement id unless explicitly requested
-        if "id" in cols and not selected_columns and table_name == "sales_customers":
-            cols = [c for c in cols if c != "id"]
 
         qual = f'"{schema_name}"."{table_name}"' if schema_name not in ("main", "") else f'"{table_name}"'
         sql = f'SELECT {", ".join(f"{chr(34)}{c}{chr(34)}" for c in cols)} FROM {qual}'
@@ -249,8 +213,6 @@ def _load_df_from_connection(
 @app.on_event("startup")
 def on_startup():
     Base.metadata.create_all(bind=engine)
-    with SessionLocal() as db:
-        _seed_testing_env_if_enabled(db)
 
 
 # ---------- Schemas ----------
@@ -282,14 +244,6 @@ class DatasetSnapshotRequest(BaseModel):
     custom_sql: str = ""
     sampling_strategy: str = "none"
     sample_size: int = 0
-
-
-class RegenerateTestingDatasetRequest(BaseModel):
-    seed: int = 20261225
-    noise_std: float = Field(5.5, ge=0.5, le=25.0)
-    missing_rate: float = Field(0.025, ge=0.0, le=0.35)
-    outlier_rate: float = Field(0.018, ge=0.0, le=0.2)
-    shuffle_rows: bool = False
 
 
 class ProfileRequest(BaseModel):
@@ -483,8 +437,8 @@ async def upload_csv_dataset(file: UploadFile = File(...), table_name: str = For
     if engine.dialect.name == "postgresql" and any(len(n) > 63 for n in [safe_tname, *clean_cols]):
         raise HTTPException(400, "PostgreSQL table and column names must be at most 63 characters.")
 
-    # Ensure local application connection exists for storing uploaded CSVs
-    conn_rec = db.query(DataConnection).filter(DataConnection.id.in_(["conn-local-testing", "conn-local-uploads"])).first()
+    # Ensure local application connection exists for storing uploaded CSVs (no synthetic seed!)
+    conn_rec = db.query(DataConnection).filter(DataConnection.id == "conn-local-uploads").first()
     if not conn_rec:
         conn_id = "conn-local-uploads"
         conn_rec = DataConnection(
@@ -693,26 +647,6 @@ def preview_dataset(conn_id: str, table: str, schema: str = "main", limit: int =
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"table": table, "schema": schema, "rows_count": len(df), "columns": list(df.columns), "rows": _df_to_records(df)}
-
-
-@app.get(f"{settings.api_prefix}/datasets/sales/customers")
-def get_sales_customers(db: Session = Depends(get_db)):
-    if not settings.enable_testing_seed:
-        raise HTTPException(status_code=404, detail="Testing fixture dataset is disabled.")
-    df = _load_df_from_connection(db, "conn-local-testing", "main", "sales_customers")
-    return {"table": "sales_customers", "testing_environment": True, "rows_count": len(df), "columns": list(df.columns), "rows": _df_to_records(df)}
-
-
-@app.post(f"{settings.api_prefix}/datasets/regenerate")
-def regenerate_testing_dataset(req: RegenerateTestingDatasetRequest, db: Session = Depends(get_db)):
-    if not settings.enable_testing_seed:
-        raise HTTPException(status_code=403, detail="Testing dataset regeneration disabled.")
-    df = generate_sales_customers_df(count=600, seed=req.seed, noise_std=req.noise_std, missing_rate=req.missing_rate, outlier_rate=req.outlier_rate, shuffle_rows=req.shuffle_rows)
-    db.query(SalesCustomerRow).delete()
-    db.bulk_insert_mappings(SalesCustomerRow, _df_to_records(df))
-    _audit(db, "testing_dataset_regenerated", "dataset", "sales_customers", f"seed={req.seed}, noise={req.noise_std}")
-    db.commit()
-    return {"testing_environment": True, "rows_count": len(df), "seed": req.seed, "rows": _df_to_records(df)}
 
 
 @app.post(f"{settings.api_prefix}/datasets/snapshots")
