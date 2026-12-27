@@ -45,7 +45,19 @@ def main():
     print("UPLOADED:", up["table_name"], "rows:", up["rows_count"], "target:", up["suggested_target"])
 
     print("\n=== 3. VERIFY CONTEXT-AWARE PROFILING DIFFERS ACROSS DATASETS ===")
-    pa = c.post(f"{base}/automl/profile", json={"connection_id": "conn-local-testing", "table_name": "sales_customers", "target_column": "tenure_months"}).json()
+    rng_a = random.Random(17)
+    lines_a = ["rec_id,units,discount,score"]
+    for i in range(100):
+        u = rng_a.randint(1, 50)
+        d = round(rng_a.uniform(0, 0.3), 2)
+        sc = round(u * 2.1 - d * 25 + rng_a.gauss(0, 3), 2)
+        lines_a.append(f"R-{i},{u},{d},{sc}")
+    up_a = c.post(
+        f"{base}/connections/upload-csv",
+        files={"file": ("e2e_fixture_a.csv", "\n".join(lines_a).encode("utf-8"), "text/csv")},
+        data={"table_name": "e2e_fixture_a"},
+    ).json()
+    pa = c.post(f"{base}/automl/profile", json={"connection_id": up_a["connection_id"], "table_name": "e2e_fixture_a", "target_column": "score"}).json()
     pb = c.post(f"{base}/automl/profile", json={"connection_id": up["connection_id"], "table_name": "housing_e2e", "target_column": "price"}).json()
     print("Dataset A top_assoc:", pa["target_associations"][0])
     print("Dataset B top_assoc:", pb["target_associations"][0])

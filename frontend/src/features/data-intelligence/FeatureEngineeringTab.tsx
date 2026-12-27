@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import { Plus, ShieldCheck, Layers } from 'lucide-react';
 import { Badge, Button, Card } from '../../components/ui/primitives';
 import { inferSchemaFromRows } from '../../utils/stats';
@@ -12,14 +11,6 @@ const PRESETS = [
   { id: 'explainability', label: 'Explainability First', desc: 'Prefers direct business features, no PCA' },
   { id: 'minimal', label: 'Minimal Features', desc: 'Top-ranked concise subset only' },
 ] as const;
-
-const PCA_VARIANCE = [
-  { comp: 'PC1', variance: 34, cumulative: 34 },
-  { comp: 'PC2', variance: 22, cumulative: 56 },
-  { comp: 'PC3', variance: 17, cumulative: 73 },
-  { comp: 'PC4', variance: 13, cumulative: 86 },
-  { comp: 'PC5', variance: 9, cumulative: 95 },
-];
 
 export function FeatureEngineeringTab() {
   const {
@@ -264,19 +255,13 @@ export function FeatureEngineeringTab() {
             />
             <span className="font-mono font-bold text-[#2563EB]">{pcaComponents}</span>
           </div>
-          <div className="h-[175px]">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={PCA_VARIANCE.slice(0, pcaEnabled ? pcaComponents : 5)}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
-                <XAxis dataKey="comp" tick={{ fontSize: 11 }} />
-                <YAxis unit="%" tick={{ fontSize: 10 }} width={34} />
-                <Tooltip contentStyle={{ fontSize: 11 }} />
-                <Bar dataKey="variance" name="Explained %" fill={pcaEnabled ? '#2563EB' : '#CBD5E1'} radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+          <div className="rounded-[8px] border border-dashed border-[#CBD5E1] bg-slate-50/70 p-5 text-center text-[12px] text-[#64748B]">
+            {pcaEnabled
+              ? `PCA (${pcaComponents} components) is configured to fit strictly on the training fold during execution. Actual explained variance ratios are logged to MLflow after training.`
+              : 'PCA is currently disabled. Enable PCA above to compress numeric features inside the training pipeline.'}
           </div>
           <p className="text-[11px] text-[#64748B]">
-            Illustrative explained variance preview. PCA reduces interpretability — keep disabled for Explainability First workflows.
+            PCA reduces interpretability — keep disabled for Explainability First workflows.
           </p>
         </Card>
       </div>

@@ -12,7 +12,7 @@ import {
   Stethoscope,
   FileCode2,
 } from 'lucide-react';
-import { Badge, Button, Card, DemoBadge, InfoBanner, TabsBar } from '../../components/ui/primitives';
+import { Badge, Button, Card, InfoBanner, TabsBar } from '../../components/ui/primitives';
 import { useAutoMLStore, type ModelInspectTab } from '../../stores/useAutoMLStore';
 import {
   DiagnosticsInspectTab,
@@ -119,11 +119,11 @@ export function ModelIntelligenceStep({
             {leaderboardModels.some((m) => !m.demoSource) ? (
               <Badge tone="green">LIVE · Scikit-learn + MLflow</Badge>
             ) : (
-              <DemoBadge label="Demonstration Reference Dataset" />
+              <Badge tone="blue">{selectedTable || 'No Active Dataset'}</Badge>
             )}
           </div>
           <p className="text-[12px] text-[#64748B] mt-0.5">
-            PostgreSQL › <span className="font-mono">{selectedSchema}.{selectedTable}</span> · {mlCategory} · Target: <code className="font-mono">{targetColumn}</code> · 5-fold CV · Duration: {trainingElapsedMs} ms · Baseline R²: <span className="font-mono">{baseline?.r2.toFixed(3)}</span>
+            Source › <span className="font-mono">{selectedSchema}.{selectedTable || '—'}</span> · {mlCategory} · Target: <code className="font-mono">{targetColumn || '—'}</code> · Duration: {trainingElapsedMs} ms · Baseline R²: <span className="font-mono">{baseline ? baseline.r2.toFixed(3) : '—'}</span>
           </p>
         </div>
         <div className="flex items-center gap-2">

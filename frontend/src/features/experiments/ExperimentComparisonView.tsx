@@ -1,5 +1,5 @@
 import { ArrowUpRight, ArrowDownRight, FlaskConical, RefreshCw } from 'lucide-react';
-import { Badge, Button, Card, DemoBadge, InfoBanner } from '../../components/ui/primitives';
+import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 
 export function ExperimentComparisonView() {
@@ -23,7 +23,7 @@ export function ExperimentComparisonView() {
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-[18px] font-semibold text-[#0F172A]">Experiment Comparison (MLflow)</h1>
-            <DemoBadge />
+            <Badge tone="green">MLflow Tracked</Badge>
           </div>
           <p className="text-[12.5px] text-[#64748B]">
             Side-by-side comparison of dataset versions, configurations, validation metrics, and generalization gaps.

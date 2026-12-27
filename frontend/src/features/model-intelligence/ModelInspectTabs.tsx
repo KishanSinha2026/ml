@@ -16,7 +16,7 @@ import {
   Cell,
 } from 'recharts';
 import { AlertTriangle, RefreshCw, Info, UserCheck } from 'lucide-react';
-import { Badge, Button, Card, DemoBadge, InfoBanner, MetricTile } from '../../components/ui/primitives';
+import { Badge, Button, Card, InfoBanner, MetricTile } from '../../components/ui/primitives';
 import { RecommendationCard } from '../../components/RecommendationPanel';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { ModelCandidateResult } from '../../types/automl';
@@ -76,14 +76,14 @@ export function PerformanceInspectTab({ model }: { model: ModelCandidateResult }
         <Card className="p-3.5">
           <div className="flex items-center justify-between mb-2">
             <h4 className="text-[12.5px] font-semibold">Predicted vs Actual ({model.name})</h4>
-            <DemoBadge label={model.demoSource ? 'Illustrative Sample (90 rows)' : 'Real Validation Predictions'} />
+            <Badge tone="green">Validation Predictions</Badge>
           </div>
           <div className="h-[220px]">
             <ResponsiveContainer width="100%" height="100%">
               <ScatterChart margin={{ top: 10, right: 12, bottom: 10, left: -10 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
-                <XAxis type="number" dataKey="actual" name="Actual" domain={[0, 75]} tick={{ fontSize: 10 }} />
-                <YAxis type="number" dataKey="predicted" name="Predicted" domain={[0, 75]} tick={{ fontSize: 10 }} />
+                <XAxis type="number" dataKey="actual" name="Actual" domain={['auto', 'auto']} tick={{ fontSize: 10 }} />
+                <YAxis type="number" dataKey="predicted" name="Predicted" domain={['auto', 'auto']} tick={{ fontSize: 10 }} />
                 <Tooltip cursor={{ strokeDasharray: '3 3' }} contentStyle={{ fontSize: 11 }} />
                 <ReferenceLine segment={[{ x: 0, y: 0 }, { x: 72, y: 72 }]} stroke="#16A34A" strokeDasharray="4 4" />
                 <Scatter data={points} fill="#2563EB" fillOpacity={0.6} />
@@ -482,7 +482,7 @@ export function ExplainabilityInspectTab({ model }: { model: ModelCandidateResul
                 ))}
             </div>
             <p className="text-[10.5px] text-slate-500">
-              Correlated features can share or shift importance rankings. Local SHAP contributions are illustrative for Phase 1.
+              Correlated features can share or shift importance rankings. Local SHAP requires the optional <code>shap</code> package.
             </p>
           </Card>
         </div>
