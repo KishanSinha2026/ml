@@ -251,6 +251,30 @@ def test_apriori_association_rules():
     assert res["rules"][0]["lift"] > 1.2
 
 
+def test_profiler_high_corr_pairs_respect_all_methods():
+    rng = np.random.default_rng(42)
+    x = rng.normal(0, 10, size=200)
+    y = x * 2.0 + rng.normal(0, 2.5, size=200)
+    t = rng.normal(0, 5, size=200)
+    df = pd.DataFrame({"x": x, "y": y, "target": t})
+    expected = {
+        "pearson": "Pearson r",
+        "spearman": "Spearman ρ",
+        "kendall": "Kendall τ",
+        "mutual_info": "Mutual Information (norm.)",
+    }
+    values = {}
+    for method, label in expected.items():
+        rep = profile_dataframe(df, target_column="target", corr_method=method, corr_threshold=0.5)
+        assert len(rep["high_correlation_pairs"]) == 1, f"{method} missing pair"
+        pair = rep["high_correlation_pairs"][0]
+        assert pair["method"] == label, f"expected {label}, got {pair['method']}"
+        values[method] = pair["correlation"]
+    # Kendall τ MUST differ from Pearson r on continuous noisy linear data
+    assert values["kendall"] != values["pearson"]
+    assert values["mutual_info"] != values["pearson"]
+
+
 # ---------- 6. Standalone MLflow Pyfunc Helper ----------
 
 def test_batch_mode_reports_honest_engine():

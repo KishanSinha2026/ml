@@ -236,14 +236,25 @@ def profile_dataframe(
             valid = df[[a, b]].dropna()
             if len(valid) < 4 or valid[a].nunique() < 2 or valid[b].nunique() < 2:
                 continue
-            r = float(stats.spearmanr(valid[a], valid[b]).statistic if corr_method == "spearman" else stats.pearsonr(valid[a], valid[b]).statistic)
+            if corr_method == "spearman":
+                r = float(stats.spearmanr(valid[a], valid[b]).statistic)
+                pair_method = "Spearman ρ"
+            elif corr_method == "kendall":
+                r = float(stats.kendalltau(valid[a], valid[b]).statistic)
+                pair_method = "Kendall τ"
+            elif corr_method == "mutual_info":
+                r = float(_discrete_mutual_info(valid[a], valid[b]))
+                pair_method = "Mutual Information (norm.)"
+            else:
+                r = float(stats.pearsonr(valid[a], valid[b]).statistic)
+                pair_method = "Pearson r"
             if np.isfinite(r) and abs(r) >= corr_threshold:
                 high_corr_pairs.append(
                     {
                         "feature_a": a,
                         "feature_b": b,
                         "correlation": round(r, 4),
-                        "method": "Spearman ρ" if corr_method == "spearman" else "Pearson r",
+                        "method": pair_method,
                         "risk": "High" if abs(r) >= 0.9 else "Moderate",
                     }
                 )

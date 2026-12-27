@@ -247,9 +247,48 @@ export function computeCorrelationValue(
     if (method === 'spearman') return { value: spearmanCorr(xs, ys), usedMethod: 'Spearman ρ', n: xs.length };
     if (method === 'kendall') return { value: kendallTau(xs, ys), usedMethod: 'Kendall τ', n: xs.length };
     if (method === 'mutual_info') {
-      const r = Math.abs(pearsonCorr(xs, ys));
-      const mi = r < 0.999 ? -0.5 * Math.log(1 - r * r) : 1.8;
-      return { value: Math.min(1, mi / 1.2), usedMethod: 'Mutual Info (norm.)', n: xs.length };
+      const bins = Math.min(8, Math.max(2, new Set(xs).size));
+      const binValues = (arr: number[]) => {
+        const sorted = [...arr].sort((a, b) => a - b);
+        const uniq = new Set(arr);
+        if (uniq.size <= bins) return arr.map((v) => String(v));
+        const edges: number[] = [];
+        for (let i = 1; i < bins; i++) {
+          edges.push(sorted[Math.floor((i * (sorted.length - 1)) / bins)]);
+        }
+        return arr.map((v) => {
+          let b = 0;
+          while (b < edges.length && v > edges[b]) b++;
+          return `b${b}`;
+        });
+      };
+      const bx = binValues(xs);
+      const by = binValues(ys);
+      const n = bx.length;
+      if (n < 6) return { value: 0, usedMethod: 'Mutual Information (norm.)', n };
+      const px = new Map<string, number>();
+      const py = new Map<string, number>();
+      const pxy = new Map<string, number>();
+      for (let i = 0; i < n; i++) {
+        px.set(bx[i], (px.get(bx[i]) || 0) + 1);
+        py.set(by[i], (py.get(by[i]) || 0) + 1);
+        const key = `${bx[i]}|${by[i]}`;
+        pxy.set(key, (pxy.get(key) || 0) + 1);
+      }
+      let mi = 0;
+      for (const [key, cnt] of pxy.entries()) {
+        const [kx, ky] = key.split('|');
+        const pJoint = cnt / n;
+        const pX = (px.get(kx) || 1) / n;
+        const pY = (py.get(ky) || 1) / n;
+        mi += pJoint * Math.log(pJoint / (pX * pY));
+      }
+      let hx = 0;
+      for (const cnt of px.values()) { const p = cnt / n; hx -= p * Math.log(p); }
+      let hy = 0;
+      for (const cnt of py.values()) { const p = cnt / n; hy -= p * Math.log(p); }
+      const denom = Math.max(1e-9, Math.min(hx, hy));
+      return { value: Math.max(0, Math.min(1, mi / denom)), usedMethod: 'Mutual Information (norm.)', n };
     }
     return { value: pearsonCorr(xs, ys), usedMethod: 'Pearson r', n: xs.length };
   }
