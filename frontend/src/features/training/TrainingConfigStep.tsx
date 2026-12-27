@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Lock, Play, Cpu, Sparkles, Check, Shield, Loader2 } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
-import { ALGORITHM_CATALOG } from '../../services/mockCatalog';
+import { ALGORITHM_CATALOG } from '../../services/capabilityCatalog';
 import { api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { ComputeProfileId, SplitStrategy } from '../../types/automl';

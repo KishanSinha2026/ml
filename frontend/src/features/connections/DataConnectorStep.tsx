@@ -13,7 +13,7 @@ import {
   FileSpreadsheet,
 } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
-import { CONNECTOR_DEFINITIONS } from '../../services/mockCatalog';
+import { CONNECTOR_DEFINITIONS } from '../../services/capabilityCatalog';
 import { api, API_BASE } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { ConnectorEngine } from '../../types/automl';

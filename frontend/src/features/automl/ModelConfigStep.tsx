@@ -15,7 +15,7 @@ import {
   Tag,
 } from 'lucide-react';
 import { Badge, Button, Card, DataTypePill, InfoBanner } from '../../components/ui/primitives';
-import { CATEGORY_META } from '../../services/mockCatalog';
+import { CATEGORY_META } from '../../services/capabilityCatalog';
 import { inferSchemaFromRows } from '../../utils/stats';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { MLCategory, SimpleRole } from '../../types/automl';
