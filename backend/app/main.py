@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import pickle
 import re
 import sys
 import threading
@@ -25,13 +26,16 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from ml_engine.association import mine_association_rules
 from ml_engine.dataset_seed import generate_sales_customers_df
 from ml_engine.drift import compute_drift_report
 from ml_engine.profiler import profile_dataframe
 from ml_engine.recommendations import generate_rule_recommendations
 from ml_engine.trainer import (
+    OPTUNA_AVAILABLE,
     SUPPORTED_ALGORITHMS,
     TrainingCancelledError,
+    TrainingTimeoutError,
     _try_import_sklearn,
     evaluate_artifact_on_holdout,
     predict_from_artifact,
@@ -40,7 +44,25 @@ from ml_engine.trainer import (
 
 from .core.config import DATA_DIR, settings
 from .core.database import Base, SessionLocal, engine, get_db
-from .core.security import decrypt_secret, encrypt_secret
+from .core.security import (
+    compute_file_sha256,
+    decrypt_secret,
+    encrypt_secret,
+    validate_readonly_filter_sql,
+    validate_readonly_select_sql,
+    verify_artifact_integrity,
+)
+from ml_engine.sklearn_engine import (
+    SUPPORTED_ANOMALY_MODELS,
+    SUPPORTED_CLASSIFIERS,
+    SUPPORTED_CLUSTERERS,
+    SUPPORTED_SKLEARN_REGRESSORS,
+    get_library_versions,
+    train_anomaly_suite,
+    train_classification_suite,
+    train_clustering_suite,
+)
+from ml_engine.trainer import compute_dataset_fingerprint
 from .models.entities import (
     ApprovalRequest,
     AuditLogEntry,
@@ -56,9 +78,10 @@ from .models.entities import (
     SalesCustomerRow,
     TrainingRunRecord,
 )
+from .services.llm_service import ask_llm_with_context, generate_llm_recommendations, get_llm_status
 from .services.mlflow_service import get_mlflow_status
 
-app = FastAPI(title="ProvAI AutoML API", version="1.0.0")
+app = FastAPI(title="ProvAI AutoML API", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -68,18 +91,43 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# In-memory registry of active background training jobs (real threads + real cancellation events)
 _ACTIVE_JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
 ARTIFACTS_DIR = DATA_DIR / "artifacts"
 ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+SNAPSHOTS_DIR = DATA_DIR / "snapshots"
+SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _audit(db: Session, action: str, entity_type: str, entity_id: str = "", details: str = "", actor: str = "local_user") -> None:
+def _save_immutable_snapshot_file(snapshot_id: str, df: pd.DataFrame) -> tuple[str, str]:
+    """Saves an immutable gzip-compressed CSV snapshot artifact and returns (path, sha256)."""
+    snap_path = SNAPSHOTS_DIR / f"{snapshot_id}.csv.gz"
+    df.to_csv(snap_path, index=False, compression="gzip")
+    return str(snap_path), compute_file_sha256(snap_path)
+
+
+def _load_df_from_snapshot(db: Session, snapshot_id: str) -> pd.DataFrame:
+    snap = db.query(DatasetSnapshot).filter(DatasetSnapshot.id == snapshot_id).first()
+    if not snap:
+        raise ValueError(f"Dataset snapshot '{snapshot_id}' not found.")
+    snap_path = SNAPSHOTS_DIR / f"{snapshot_id}.csv.gz"
+    if not snap_path.exists():
+        raise ValueError(f"Immutable snapshot file missing for '{snapshot_id}'.")
+    if snap.fingerprint_sha256 and len(snap.fingerprint_sha256) == 64:
+        verify_artifact_integrity(snap_path, snap.fingerprint_sha256)
+    return pd.read_csv(snap_path, compression="gzip")
+
+
+def _df_to_records(df: pd.DataFrame) -> list[dict[str, Any]]:
+    clean = df.replace([np.inf, -np.inf], np.nan)
+    return json.loads(clean.to_json(orient="records", date_format="iso"))
+
+
+def _audit(db: Session, action: str, entity_type: str, entity_id: str = "", details: str = "") -> None:
     db.add(
         AuditLogEntry(
             id=f"aud_{uuid.uuid4().hex[:10]}",
-            actor=actor,
+            actor="workspace_operator",
             action=action,
             entity_type=entity_type,
             entity_id=entity_id,
@@ -88,38 +136,36 @@ def _audit(db: Session, action: str, entity_type: str, entity_id: str = "", deta
     )
 
 
-def _seed_testing_env_if_empty(db: Session) -> None:
-    # Only create the local SQLite testing database table & connection record (explicitly labelled TESTING env)
+LOCAL_SCHEMA = "public" if engine.dialect.name == "postgresql" else "main"
+
+
+def _seed_testing_env_if_enabled(db: Session) -> None:
+    if not settings.enable_testing_seed:
+        return
     if db.query(SalesCustomerRow).count() == 0:
         df = generate_sales_customers_df(count=600, seed=20261225)
-        db.bulk_insert_mappings(
-            SalesCustomerRow,
-            df.where(pd.notna(df), None).to_dict(orient="records"),
-        )
+        db.bulk_insert_mappings(SalesCustomerRow, _df_to_records(df))
         db.commit()
-
     if not db.query(DataConnection).filter(DataConnection.id == "conn-local-testing").first():
-        local_url = settings.database_url
         insp = inspect(engine)
-        tables = insp.get_table_names()
         db.add(
             DataConnection(
                 id="conn-local-testing",
-                name="local-testing-db (SQLite)",
-                engine="sqlite",
+                name=f"local-testing-db ({engine.dialect.name})",
+                engine=engine.dialect.name,
                 category="Relational",
                 environment="TESTING",
-                host="local-file",
-                port=None,
-                database_name="provai_automl.db",
-                username="read_only_local",
+                host=engine.url.host or "local-file",
+                port=engine.url.port,
+                database_name=Path(engine.url.database or "").name,
+                username=engine.url.username or "read_only_local",
                 encrypted_secret="",
                 extra_config_json=json.dumps({"testing_environment": True}),
-                connection_url_encrypted=encrypt_secret(local_url),
+                connection_url_encrypted=encrypt_secret(settings.database_url),
                 status="healthy",
                 last_error="",
                 last_validated_at=datetime.utcnow(),
-                tables_count=len(tables),
+                tables_count=len(insp.get_table_names()),
                 schemas_count=1,
                 read_only=1,
             )
@@ -147,85 +193,67 @@ def _build_sqlalchemy_url(payload: dict[str, Any]) -> str:
         return f"mysql+pymysql://{username}:{password}@{host}:{port}/{database}"
     if eng == "sqlserver":
         return f"mssql+pyodbc://{username}:{password}@{host}:{port}/{database}?driver=ODBC+Driver+17+for+SQL+Server"
-    raise ValueError(f"Real live connector adapter for '{eng}' is not configured in this local environment.")
+    raise ValueError(f"Live connector adapter for '{eng}' is not installed in this environment.")
 
 
 def _load_df_from_connection(
     db: Session,
-    connection_id: str | None = None,
-    schema_name: str | None = None,
-    table_name: str | None = None,
+    connection_id: str,
+    schema_name: str,
+    table_name: str,
     selected_columns: list[str] | None = None,
     row_filter_sql: str | None = None,
     custom_sql: str | None = None,
     sample_size: int | None = None,
 ) -> pd.DataFrame:
-    if not connection_id or connection_id == "conn-local-testing":
-        target_tbl = table_name or "sales_customers"
+    if not connection_id:
+        raise ValueError("connection_id is required.")
+    if not table_name and not (custom_sql and custom_sql.strip()):
+        raise ValueError("table_name or custom_sql is required.")
+
+    conn_rec = db.query(DataConnection).filter(DataConnection.id == connection_id).first()
+    if not conn_rec:
+        raise ValueError(f"Connection '{connection_id}' not found. Never substituting another dataset.")
+
+    is_local = decrypt_secret(conn_rec.connection_url_encrypted) == settings.database_url
+    target_engine = engine if is_local else create_engine(decrypt_secret(conn_rec.connection_url_encrypted))
+    try:
         if custom_sql and custom_sql.strip():
-            q = custom_sql.strip()
-            if not q.lower().startswith("select"):
-                raise ValueError("Only read-only SELECT queries are permitted.")
-            if any(bad in q.lower() for bad in (";drop ", ";delete ", ";update ", ";insert ", "alter ", "truncate ")):
-                raise ValueError("Query rejected by read-only SQL policy.")
-            return pd.read_sql_query(text(q), engine)
-        # Validate table exists
-        valid_tables = inspect(engine).get_table_names()
-        if target_tbl not in valid_tables:
-            # Handle logical "customers" alias from schema tree
-            if target_tbl == "customers" and "sales_customers" in valid_tables:
-                target_tbl = "sales_customers"
-            else:
-                raise ValueError(f"Table '{target_tbl}' not found in local database.")
-        tbl_cols = [c["name"] for c in inspect(engine).get_columns(target_tbl)]
+            safe_sql = validate_readonly_select_sql(custom_sql)
+            return pd.read_sql_query(text(safe_sql), target_engine)
+
+        valid_tables = inspect(target_engine).get_table_names(schema=None if schema_name in ("main", "") else schema_name)
+        if table_name not in valid_tables:
+            raise ValueError(f"Table '{table_name}' not found in connection '{connection_id}' (schema '{schema_name}').")
+
+        tbl_cols = [c["name"] for c in inspect(target_engine).get_columns(table_name, schema=None if schema_name in ("main", "") else schema_name)]
         cols = [c for c in (selected_columns or tbl_cols) if c in tbl_cols]
         if not cols:
-            cols = [c for c in tbl_cols if c != "id"]
-        sql = f'SELECT {", ".join(cols)} FROM "{target_tbl}"'
-        if row_filter_sql and row_filter_sql.strip():
-            rf = row_filter_sql.strip()
-            if any(bad in rf.lower() for bad in (";", "drop ", "delete ", "update ", "insert ")):
-                raise ValueError("Row filter rejected by read-only policy.")
-            sql += f" WHERE ({rf})"
-        if sample_size and sample_size > 0:
-            sql += f" LIMIT {int(sample_size)}"
-        df = pd.read_sql_query(text(sql), engine)
-        if "id" in df.columns and target_tbl == "sales_customers" and (not selected_columns or "id" not in selected_columns):
-            df = df.drop(columns=["id"])
-        return df
+            raise ValueError(f"None of the selected columns exist in table '{table_name}'.")
+        # Exclude internal SQLite autoincrement id unless explicitly requested
+        if "id" in cols and not selected_columns and table_name == "sales_customers":
+            cols = [c for c in cols if c != "id"]
 
-    conn = db.query(DataConnection).filter(DataConnection.id == connection_id).first()
-    if not conn:
-        raise ValueError(f"Connection '{connection_id}' not found.")
-    url = decrypt_secret(conn.connection_url_encrypted)
-    ext_engine = create_engine(url, connect_args={"connect_timeout": 5} if "postgres" in url else {})
-    try:
-        tbl = table_name or "customers"
-        qual = f'"{schema_name}"."{tbl}"' if schema_name and schema_name not in ("main", "") else f'"{tbl}"'
-        if custom_sql and custom_sql.strip():
-            q = custom_sql.strip()
-            if not q.lower().startswith("select"):
-                raise ValueError("Only read-only SELECT queries are permitted.")
-            return pd.read_sql_query(text(q), ext_engine)
-        cols = ", ".join(selected_columns) if selected_columns else "*"
-        sql = f"SELECT {cols} FROM {qual}"
+        qual = f'"{schema_name}"."{table_name}"' if schema_name not in ("main", "") else f'"{table_name}"'
+        sql = f'SELECT {", ".join(f"{chr(34)}{c}{chr(34)}" for c in cols)} FROM {qual}'
         if row_filter_sql and row_filter_sql.strip():
-            sql += f" WHERE ({row_filter_sql.strip()})"
+            sql += f" WHERE ({validate_readonly_filter_sql(row_filter_sql)})"
         if sample_size and sample_size > 0:
             sql += f" LIMIT {int(sample_size)}"
-        return pd.read_sql_query(text(sql), ext_engine)
+        return pd.read_sql_query(text(sql), target_engine)
     finally:
-        ext_engine.dispose()
+        if not is_local:
+            target_engine.dispose()
 
 
 @app.on_event("startup")
 def on_startup():
     Base.metadata.create_all(bind=engine)
     with SessionLocal() as db:
-        _seed_testing_env_if_empty(db)
+        _seed_testing_env_if_enabled(db)
 
 
-# ---------- Pydantic Schemas ----------
+# ---------- Schemas ----------
 
 class ConnectionTestRequest(BaseModel):
     engine: str = "postgresql"
@@ -245,9 +273,9 @@ class ConnectionCreateRequest(ConnectionTestRequest):
 class DatasetSnapshotRequest(BaseModel):
     name: str
     description: str = ""
-    connection_id: str = "conn-local-testing"
+    connection_id: str
     schema_name: str = "main"
-    table_name: str = "sales_customers"
+    table_name: str
     selected_columns: list[str] = Field(default_factory=list)
     joins: list[dict[str, Any]] = Field(default_factory=list)
     row_filter_sql: str = ""
@@ -265,35 +293,46 @@ class RegenerateTestingDatasetRequest(BaseModel):
 
 
 class ProfileRequest(BaseModel):
-    connection_id: str = "conn-local-testing"
+    connection_id: str
     schema_name: str = "main"
-    table_name: str = "sales_customers"
-    target_column: str = "tenure_months"
+    table_name: str
+    target_column: str
+    selected_columns: list[str] = Field(default_factory=list)
     corr_method: str = "pearson"
+    corr_threshold: float = 0.85
     excluded_columns: list[str] = Field(default_factory=list)
     row_filter_sql: str = ""
     custom_sql: str = ""
     sample_size: int = 0
+    training_job_id: str | None = None
 
 
 class TrainRequest(BaseModel):
-    connection_id: str = "conn-local-testing"
+    connection_id: str
     schema_name: str = "main"
-    table_name: str = "sales_customers"
+    table_name: str
+    dataset_name: str = ""
     selected_columns: list[str] = Field(default_factory=list)
     row_filter_sql: str = ""
     custom_sql: str = ""
     sample_size: int = 0
-    target_column: str = "tenure_months"
-    excluded_columns: list[str] = Field(default_factory=lambda: ["customer_id"])
+    target_column: str
+    excluded_columns: list[str] = Field(default_factory=list)
     prep_configs: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    feature_engineering: dict[str, Any] = Field(default_factory=dict)
     algorithms: list[str] = Field(default_factory=lambda: ["gradient_boosting", "decision_tree", "ridge", "random_forest"])
+    training_mode: str = "guided"
+    classification: bool = False
     cv_folds: int = Field(5, ge=2, le=10)
     test_size: float = Field(0.15, ge=0.05, le=0.4)
     val_size: float = Field(0.15, ge=0.05, le=0.4)
     random_seed: int = 42
     shuffle_split: bool = True
     remove_duplicates: bool = True
+    optuna_enabled: bool = False
+    optuna_trials: int = Field(8, ge=2, le=60)
+    optimization_metric: str = "r2"
+    timeout_sec: int = Field(180, ge=15, le=1800)
     reg_l1_alpha: float = 0.0
     reg_l2_lambda: float = 1.0
     elastic_l1_ratio: float = 0.5
@@ -303,7 +342,9 @@ class TrainRequest(BaseModel):
     tree_ccp_alpha: float = Field(0.0, ge=0.0, le=0.5)
     gap_threshold: float = 0.15
     low_score_threshold: float = 0.25
-    bv_iterations: int = Field(8, ge=3, le=25)
+    bv_iterations: int = Field(6, ge=3, le=25)
+    batch_size: int = Field(0, ge=0, le=500000)
+    max_batches: int = Field(0, ge=0, le=200)
     dataset_version: str = "v1.0"
     run_label: str = "ProvAI Training Run"
 
@@ -313,20 +354,17 @@ class ChampionSelectRequest(BaseModel):
     model_run_id: str
     model_name: str
     priority: str = "balanced"
-    approved_by: str = "Prateek Sharma"
 
 
 class RegisterModelRequest(BaseModel):
     training_job_id: str
     run_id: str
-    model_name: str = "sales_tenure_predictor"
+    model_name: str
     alias: str = "Candidate"
-    owner: str = "Prateek Sharma"
 
 
 class PromoteModelRequest(BaseModel):
     alias: str
-    actor: str = "Prateek Sharma"
     notes: str = ""
 
 
@@ -336,9 +374,6 @@ class CreateDeploymentRequest(BaseModel):
     environment: str = "Staging"
     deployment_type: str = "REST API"
     compute_profile: str = "small"
-    auth_mode: str = "Bearer Token"
-    rate_limit_rpm: int = 300
-    timeout_sec: int = 30
 
 
 class PredictRequest(BaseModel):
@@ -347,6 +382,10 @@ class PredictRequest(BaseModel):
 
 class MonitoringConfigRequest(BaseModel):
     deployment_id: str = ""
+    connection_id: str = ""
+    schema_name: str = "main"
+    table_name: str = ""
+    target_column: str = ""
     psi_threshold: float = 0.2
     ks_alpha: float = 0.05
     frequency: str = "Daily"
@@ -362,19 +401,24 @@ class McpInvokeRequest(BaseModel):
 @app.get(f"{settings.api_prefix}/health")
 def health():
     engine_name = "sklearn" if _try_import_sklearn() else "numpy_deterministic"
+    llm_status = get_llm_status()
     return {
         "status": "ok",
         "database_url": settings.database_url.split("://")[0],
         "mlflow": get_mlflow_status(),
         "mcp_server_url": settings.mcp_server_url,
-        "llm_provider": settings.llm_provider,
+        "llm": llm_status,
+        "llm_provider": llm_status["provider"],
         "mode": engine_name,
+        "optuna_available": OPTUNA_AVAILABLE,
         "supported_algorithms": list(SUPPORTED_ALGORITHMS.keys()),
         "sklearn_available": engine_name == "sklearn",
+        "serving_mode": settings.serving_deployment_mode,
+        "public_base_url": settings.public_base_url,
     }
 
 
-# ---------- Step 1: Real Database Connections ----------
+# ---------- Connections & CSV Upload ----------
 
 @app.get(f"{settings.api_prefix}/connections")
 def list_connections(db: Session = Depends(get_db)):
@@ -404,86 +448,74 @@ def list_connections(db: Session = Depends(get_db)):
 
 
 @app.post(f"{settings.api_prefix}/connections/upload-csv")
-async def upload_csv_dataset(
-    file: UploadFile = File(...),
-    table_name: str = Form(""),
-    db: Session = Depends(get_db),
-):
+async def upload_csv_dataset(file: UploadFile = File(...), table_name: str = Form(""), db: Session = Depends(get_db)):
     filename = (file.filename or "").strip()
     if not filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only .csv files are supported.")
     raw = await file.read()
-    if not raw or len(raw) == 0:
+    if not raw:
         raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
     if len(raw) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="CSV exceeds 25 MB upload limit.")
-
+        raise HTTPException(status_code=400, detail="CSV exceeds 25 MB limit.")
     try:
         df = pd.read_csv(io.BytesIO(raw))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to parse CSV: {exc}")
-
     if df.empty or len(df.columns) < 2:
         raise HTTPException(status_code=400, detail="CSV must contain at least 1 row and 2 columns.")
 
-    # Sanitize column names safely for SQL & ML pipelines
     clean_cols: list[str] = []
     seen: dict[str, int] = {}
     for idx, c in enumerate(df.columns):
-        base = re.sub(r"[^a-zA-Z0-9_]+", "_", str(c).strip().lower()).strip("_")
-        if not base:
-            base = f"col_{idx}"
+        base = re.sub(r"[^a-zA-Z0-9_]+", "_", str(c).strip().lower()).strip("_") or f"col_{idx}"
         if base[0].isdigit():
             base = f"c_{base}"
-        count = seen.get(base, 0)
-        seen[base] = count + 1
-        clean_cols.append(base if count == 0 else f"{base}_{count}")
+        cnt = seen.get(base, 0)
+        seen[base] = cnt + 1
+        clean_cols.append(base if cnt == 0 else f"{base}_{cnt}")
     df.columns = clean_cols
 
-    stem = Path(filename).stem
-    raw_tname = table_name.strip() or stem
-    safe_tname = re.sub(r"[^a-zA-Z0-9_]+", "_", raw_tname.lower()).strip("_")
-    if not safe_tname:
-        safe_tname = f"csv_upload_{uuid.uuid4().hex[:6]}"
+    safe_tname = re.sub(r"[^a-zA-Z0-9_]+", "_", (table_name.strip() or Path(filename).stem).lower()).strip("_") or f"csv_{uuid.uuid4().hex[:6]}"
     if safe_tname[0].isdigit():
         safe_tname = f"tbl_{safe_tname}"
-
-    # Prevent overwriting internal platform metadata tables
-    reserved = {
-        "data_connections",
-        "dataset_versions",
-        "training_jobs",
-        "champion_selections",
-        "registered_model_references",
-        "approval_requests",
-        "deployments",
-        "inference_logs",
-        "monitoring_configurations",
-        "monitoring_alerts",
-        "mcp_tool_executions",
-        "audit_logs",
-    }
-    if safe_tname in reserved:
+    if safe_tname in Base.metadata.tables:
         safe_tname = f"csv_{safe_tname}"
+    if engine.dialect.name == "postgresql" and any(len(n) > 63 for n in [safe_tname, *clean_cols]):
+        raise HTTPException(400, "PostgreSQL table and column names must be at most 63 characters.")
 
-    df.to_sql(safe_tname, engine, if_exists="replace", index=False)
+    # Ensure local application connection exists for storing uploaded CSVs
+    conn_rec = db.query(DataConnection).filter(DataConnection.id.in_(["conn-local-testing", "conn-local-uploads"])).first()
+    if not conn_rec:
+        conn_id = "conn-local-uploads"
+        conn_rec = DataConnection(
+            id=conn_id,
+            name=f"local-uploads ({engine.dialect.name})",
+            engine=engine.dialect.name,
+            category="Relational",
+            environment="DEV",
+            host=engine.url.host or "local-file",
+            database_name=Path(engine.url.database or "").name,
+            connection_url_encrypted=encrypt_secret(settings.database_url),
+            status="healthy",
+            last_validated_at=datetime.utcnow(),
+            read_only=1,
+        )
+        db.add(conn_rec)
+        db.flush()
 
-    # Refresh connection metadata counts
-    insp = inspect(engine)
-    tables = insp.get_table_names()
-    conn_rec = db.query(DataConnection).filter(DataConnection.id == "conn-local-testing").first()
-    if conn_rec:
-        conn_rec.tables_count = len(tables)
-        conn_rec.last_validated_at = datetime.utcnow()
+    df.to_sql(safe_tname, db.connection(), if_exists="replace", index=False)
+    conn_rec.tables_count = len(inspect(engine).get_table_names())
+    conn_rec.last_validated_at = datetime.utcnow()
 
     sid = f"ds-{uuid.uuid4().hex[:8]}"
+    _, snap_sha256 = _save_immutable_snapshot_file(sid, df)
     db.add(
         DatasetSnapshot(
             id=sid,
             name=safe_tname,
-            description=f"Uploaded from CSV file: {filename}",
-            connection_id="conn-local-testing",
-            schema_name="main",
+            description=f"Uploaded CSV: {filename}",
+            connection_id=conn_rec.id,
+            schema_name=LOCAL_SCHEMA,
             table_name=safe_tname,
             version="v1.0",
             row_count=len(df),
@@ -491,19 +523,18 @@ async def upload_csv_dataset(
             selected_columns_json=json.dumps(list(df.columns)),
             sampling_strategy="none",
             sample_size=len(df),
+            fingerprint_sha256=snap_sha256,
         )
     )
-    _audit(db, "csv_uploaded", "dataset", sid, f"{filename} -> table '{safe_tname}' ({len(df)} rows x {len(df.columns)} cols)")
+    _audit(db, "csv_uploaded", "dataset", sid, f"{filename} -> {safe_tname} ({len(df)}x{len(df.columns)})")
     db.commit()
 
     num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
     cat_cols = [c for c in df.columns if c not in num_cols]
-    suggested_target = num_cols[-1] if num_cols else df.columns[-1]
-
     return {
         "snapshot_id": sid,
-        "connection_id": "conn-local-testing",
-        "schema_name": "main",
+        "connection_id": conn_rec.id,
+        "schema_name": LOCAL_SCHEMA,
         "table_name": safe_tname,
         "filename": filename,
         "rows_count": int(len(df)),
@@ -511,8 +542,10 @@ async def upload_csv_dataset(
         "columns": list(df.columns),
         "numeric_columns": num_cols,
         "categorical_columns": cat_cols,
-        "suggested_target": suggested_target,
-        "rows": df.where(pd.notna(df), None).to_dict(orient="records"),
+        "suggested_target": num_cols[-1] if num_cols else df.columns[-1],
+        # Keep ALL rows persisted in DB; cap JSON preview payload to 1500 rows for crisp UI speed
+        "preview_truncated": bool(len(df) > 1500),
+        "rows": _df_to_records(df.head(1500)),
     }
 
 
@@ -523,26 +556,18 @@ def test_connection(req: ConnectionTestRequest):
         url = _build_sqlalchemy_url(req.model_dump())
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
-    test_engine = create_engine(url, connect_args={"connect_timeout": 5} if "postgres" in url else {})
+    te = create_engine(url, connect_args={"connect_timeout": 5} if "postgres" in url else {})
     try:
-        with test_engine.connect() as conn:
+        with te.connect() as conn:
             conn.execute(text("SELECT 1"))
-        insp = inspect(test_engine)
-        schemas = insp.get_schema_names()
-        tables = insp.get_table_names()
-        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        return {
-            "ok": True,
-            "latency_ms": latency_ms,
-            "schemas_count": len(schemas),
-            "tables_count": len(tables),
-            "message": f"Connected successfully in {latency_ms} ms ({len(schemas)} schemas, {len(tables)} tables).",
-        }
+        insp = inspect(te)
+        s_cnt, t_cnt = len(insp.get_schema_names()), len(insp.get_table_names())
+        lat = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {"ok": True, "latency_ms": lat, "schemas_count": s_cnt, "tables_count": t_cnt, "message": f"Connected in {lat} ms ({s_cnt} schemas, {t_cnt} tables)."}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Connection failed: {exc}")
     finally:
-        test_engine.dispose()
+        te.dispose()
 
 
 @app.post(f"{settings.api_prefix}/connections")
@@ -552,46 +577,42 @@ def create_connection(req: ConnectionCreateRequest, db: Session = Depends(get_db
         url = _build_sqlalchemy_url(req.model_dump())
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
-    test_engine = create_engine(url, connect_args={"connect_timeout": 5} if "postgres" in url else {})
+    te = create_engine(url, connect_args={"connect_timeout": 5} if "postgres" in url else {})
     try:
-        with test_engine.connect() as conn:
+        with te.connect() as conn:
             conn.execute(text("SELECT 1"))
-        insp = inspect(test_engine)
-        schemas = insp.get_schema_names()
-        tables = insp.get_table_names()
-        status = "healthy"
-        last_err = ""
+        insp = inspect(te)
+        s_cnt, t_cnt = len(insp.get_schema_names()), len(insp.get_table_names())
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Connection validation failed; not saved: {exc}")
     finally:
-        test_engine.dispose()
+        te.dispose()
 
     cid = f"conn-{uuid.uuid4().hex[:8]}"
-    rec = DataConnection(
-        id=cid,
-        name=req.name,
-        engine=req.engine,
-        category=req.category,
-        environment=req.environment,
-        host=req.host or "local",
-        port=req.port,
-        database_name=req.database,
-        username=req.username,
-        encrypted_secret=encrypt_secret(req.password),
-        extra_config_json=json.dumps({"latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}),
-        connection_url_encrypted=encrypt_secret(url),
-        status=status,
-        last_error=last_err,
-        last_validated_at=datetime.utcnow(),
-        tables_count=len(tables),
-        schemas_count=len(schemas),
-        read_only=1,
+    db.add(
+        DataConnection(
+            id=cid,
+            name=req.name,
+            engine=req.engine,
+            category=req.category,
+            environment=req.environment,
+            host=req.host or "local",
+            port=req.port,
+            database_name=req.database,
+            username=req.username,
+            encrypted_secret=encrypt_secret(req.password),
+            extra_config_json=json.dumps({"latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}),
+            connection_url_encrypted=encrypt_secret(url),
+            status="healthy",
+            last_validated_at=datetime.utcnow(),
+            tables_count=t_cnt,
+            schemas_count=s_cnt,
+            read_only=1,
+        )
     )
-    db.add(rec)
-    _audit(db, "connection_created", "data_connection", cid, f"{req.name} ({req.engine})")
+    _audit(db, "connection_created", "data_connection", cid, req.name)
     db.commit()
-    return {"id": cid, "status": status, "tables_count": len(tables), "schemas_count": len(schemas)}
+    return {"id": cid, "status": "healthy", "tables_count": t_cnt, "schemas_count": s_cnt}
 
 
 @app.post(f"{settings.api_prefix}/connections/{{conn_id}}/test")
@@ -600,36 +621,26 @@ def test_saved_connection(conn_id: str, db: Session = Depends(get_db)):
     if not rec:
         raise HTTPException(status_code=404, detail="Connection not found.")
     t0 = time.perf_counter()
-    url = decrypt_secret(rec.connection_url_encrypted)
-    test_engine = create_engine(url, connect_args={"connect_timeout": 5} if "postgres" in url else {})
+    te = create_engine(decrypt_secret(rec.connection_url_encrypted))
     try:
-        with test_engine.connect() as conn:
+        with te.connect() as conn:
             conn.execute(text("SELECT 1"))
-        insp = inspect(test_engine)
-        schemas = insp.get_schema_names()
-        tables = insp.get_table_names()
+        insp = inspect(te)
         rec.status = "healthy"
         rec.last_error = ""
         rec.last_validated_at = datetime.utcnow()
-        rec.schemas_count = len(schemas)
-        rec.tables_count = len(tables)
+        rec.schemas_count = len(insp.get_schema_names())
+        rec.tables_count = len(insp.get_table_names())
         db.commit()
-        return {
-            "ok": True,
-            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            "schemas_count": len(schemas),
-            "tables_count": len(tables),
-        }
+        return {"ok": True, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "schemas_count": rec.schemas_count, "tables_count": rec.tables_count}
     except Exception as exc:
         rec.status = "error"
         rec.last_error = str(exc)
         db.commit()
         raise HTTPException(status_code=400, detail=f"Connection test failed: {exc}")
     finally:
-        test_engine.dispose()
+        te.dispose()
 
-
-# ---------- Step 2: Real Schema Discovery & Dataset Preview ----------
 
 @app.get(f"{settings.api_prefix}/connections/{{conn_id}}/schemas")
 def discover_schemas(conn_id: str, db: Session = Depends(get_db)):
@@ -637,225 +648,295 @@ def discover_schemas(conn_id: str, db: Session = Depends(get_db)):
     if not rec:
         raise HTTPException(status_code=404, detail="Connection not found.")
     url = decrypt_secret(rec.connection_url_encrypted)
-    target_engine = engine if conn_id == "conn-local-testing" else create_engine(url)
+    is_local = url == settings.database_url
+    te = engine if is_local else create_engine(url)
     try:
-        insp = inspect(target_engine)
-        schema_names = insp.get_schema_names()
-        if not schema_names:
-            schema_names = ["main"]
+        insp = inspect(te)
+        schema_names = [s for s in (insp.get_schema_names() or ["main"]) if s not in ("information_schema", "pg_catalog")]
         groups = []
         for s_name in schema_names:
-            if s_name in ("information_schema", "pg_catalog"):
-                continue
             tables_out = []
-            tbl_list = insp.get_table_names(schema=None if s_name == "main" else s_name)
-            for t_name in tbl_list:
+            for t_name in insp.get_table_names(schema=None if s_name == "main" else s_name):
                 cols_info = insp.get_columns(t_name, schema=None if s_name == "main" else s_name)
                 pk_cols = set(insp.get_pk_constraint(t_name, schema=None if s_name == "main" else s_name).get("constrained_columns", []))
                 try:
-                    with target_engine.connect() as conn:
+                    with te.connect() as conn:
                         cnt = int(conn.execute(text(f'SELECT COUNT(*) FROM "{t_name}"')).scalar() or 0)
                 except Exception:
                     cnt = 0
-                cols_out = []
-                for c in cols_info:
-                    dt = str(c["type"]).upper()
-                    mapped = "INT" if "INT" in dt else "FLOAT" if any(k in dt for k in ("FLOAT", "REAL", "NUMERIC", "DOUBLE", "DEC")) else "DATE" if "DATE" in dt else "TIMESTAMP" if "TIME" in dt else "VARCHAR"
-                    cols_out.append(
-                        {
-                            "name": c["name"],
-                            "dataType": mapped,
-                            "nullable": bool(c.get("nullable", True)),
-                            "isPrimaryKey": c["name"] in pk_cols,
-                            "uniqueCount": 0,
-                            "missingPct": 0.0,
-                            "sampleValues": [],
-                        }
-                    )
-                tables_out.append(
+                cols_out = [
                     {
-                        "name": t_name,
-                        "schema": s_name,
-                        "type": "TABLE",
-                        "rowCount": cnt,
-                        "description": f"Live table discovered from {rec.name}",
-                        "columns": cols_out,
+                        "name": c["name"],
+                        "dataType": "INT" if "INT" in str(c["type"]).upper() else "FLOAT" if any(k in str(c["type"]).upper() for k in ("FLOAT", "REAL", "NUM", "DOUBLE", "DEC")) else "DATE" if "DATE" in str(c["type"]).upper() else "VARCHAR",
+                        "nullable": bool(c.get("nullable", True)),
+                        "isPrimaryKey": c["name"] in pk_cols,
+                        "uniqueCount": 0,
+                        "missingPct": 0.0,
+                        "sampleValues": [],
                     }
-                )
+                    for c in cols_info
+                ]
+                tables_out.append({"name": t_name, "schema": s_name, "type": "TABLE", "rowCount": cnt, "description": f"Discovered from {rec.name}", "columns": cols_out})
             groups.append({"name": s_name, "tables": tables_out})
         return {"connection_id": conn_id, "schemas": groups}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Schema discovery failed: {exc}")
     finally:
-        if conn_id != "conn-local-testing":
-            target_engine.dispose()
+        if not is_local:
+            te.dispose()
 
 
 @app.get(f"{settings.api_prefix}/datasets/{{conn_id}}/preview")
-def preview_dataset(conn_id: str, table: str = "sales_customers", schema: str = "main", limit: int = 50, db: Session = Depends(get_db)):
+def preview_dataset(conn_id: str, table: str, schema: str = "main", limit: int = 50, db: Session = Depends(get_db)):
     try:
-        df = _load_df_from_connection(db, conn_id, schema, table, sample_size=min(200, max(1, limit)))
+        df = _load_df_from_connection(db, conn_id, schema, table, sample_size=min(500, max(1, limit)))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {
-        "table": table,
-        "schema": schema,
-        "rows_count": len(df),
-        "columns": list(df.columns),
-        "rows": df.where(pd.notna(df), None).to_dict(orient="records"),
-    }
+    return {"table": table, "schema": schema, "rows_count": len(df), "columns": list(df.columns), "rows": _df_to_records(df)}
 
 
 @app.get(f"{settings.api_prefix}/datasets/sales/customers")
 def get_sales_customers(db: Session = Depends(get_db)):
+    if not settings.enable_testing_seed:
+        raise HTTPException(status_code=404, detail="Testing fixture dataset is disabled.")
     df = _load_df_from_connection(db, "conn-local-testing", "main", "sales_customers")
-    return {
-        "table": "sales_customers",
-        "testing_environment": True,
-        "rows_count": len(df),
-        "columns": list(df.columns),
-        "rows": df.where(pd.notna(df), None).to_dict(orient="records"),
-    }
+    return {"table": "sales_customers", "testing_environment": True, "rows_count": len(df), "columns": list(df.columns), "rows": _df_to_records(df)}
 
 
 @app.post(f"{settings.api_prefix}/datasets/regenerate")
 def regenerate_testing_dataset(req: RegenerateTestingDatasetRequest, db: Session = Depends(get_db)):
-    df = generate_sales_customers_df(
-        count=600,
-        seed=req.seed,
-        noise_std=req.noise_std,
-        missing_rate=req.missing_rate,
-        outlier_rate=req.outlier_rate,
-        shuffle_rows=req.shuffle_rows,
-    )
+    if not settings.enable_testing_seed:
+        raise HTTPException(status_code=403, detail="Testing dataset regeneration disabled.")
+    df = generate_sales_customers_df(count=600, seed=req.seed, noise_std=req.noise_std, missing_rate=req.missing_rate, outlier_rate=req.outlier_rate, shuffle_rows=req.shuffle_rows)
     db.query(SalesCustomerRow).delete()
-    db.bulk_insert_mappings(SalesCustomerRow, df.where(pd.notna(df), None).to_dict(orient="records"))
+    db.bulk_insert_mappings(SalesCustomerRow, _df_to_records(df))
     _audit(db, "testing_dataset_regenerated", "dataset", "sales_customers", f"seed={req.seed}, noise={req.noise_std}")
     db.commit()
-    return {
-        "testing_environment": True,
-        "rows_count": len(df),
-        "seed": req.seed,
-        "rows": df.where(pd.notna(df), None).to_dict(orient="records"),
-    }
+    return {"testing_environment": True, "rows_count": len(df), "seed": req.seed, "rows": _df_to_records(df)}
 
 
 @app.post(f"{settings.api_prefix}/datasets/snapshots")
 def create_snapshot(req: DatasetSnapshotRequest, db: Session = Depends(get_db)):
-    df = _load_df_from_connection(
-        db,
-        req.connection_id,
-        req.schema_name,
-        req.table_name,
-        req.selected_columns or None,
-        req.row_filter_sql or None,
-        req.custom_sql or None,
-        req.sample_size or None,
-    )
-    existing = db.query(DatasetSnapshot).filter(DatasetSnapshot.name == req.name).count()
-    ver = f"v1.{existing}"
+    try:
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name, req.selected_columns or None, req.row_filter_sql or None, req.custom_sql or None, req.sample_size or None)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    ver = f"v1.{db.query(DatasetSnapshot).filter(DatasetSnapshot.name == req.name).count()}"
     sid = f"ds-{uuid.uuid4().hex[:8]}"
-    rec = DatasetSnapshot(
-        id=sid,
-        name=req.name,
-        description=req.description,
-        connection_id=req.connection_id,
-        schema_name=req.schema_name,
-        table_name=req.table_name,
-        version=ver,
-        row_count=len(df),
-        column_count=len(df.columns),
-        selected_columns_json=json.dumps(list(df.columns)),
-        joins_json=json.dumps(req.joins),
-        row_filter_sql=req.row_filter_sql,
-        custom_sql=req.custom_sql,
-        sampling_strategy=req.sampling_strategy,
-        sample_size=req.sample_size or len(df),
+    snap_path, snap_sha256 = _save_immutable_snapshot_file(sid, df)
+    db.add(
+        DatasetSnapshot(
+            id=sid, name=req.name, description=req.description, connection_id=req.connection_id,
+            schema_name=req.schema_name, table_name=req.table_name, version=ver, row_count=len(df),
+            column_count=len(df.columns), selected_columns_json=json.dumps(list(df.columns)),
+            joins_json=json.dumps(req.joins), row_filter_sql=req.row_filter_sql, custom_sql=req.custom_sql,
+            sampling_strategy=req.sampling_strategy, sample_size=req.sample_size or len(df),
+            fingerprint_sha256=snap_sha256,
+        )
     )
-    db.add(rec)
-    _audit(db, "snapshot_created", "dataset_version", sid, f"{req.name} {ver} ({len(df)}x{len(df.columns)})")
+    _audit(db, "snapshot_created", "dataset_version", sid, f"{req.name} {ver} ({len(df)}x{len(df.columns)}) sha256:{snap_sha256[:12]}")
     db.commit()
-    return {"id": sid, "name": req.name, "version": ver, "row_count": len(df), "column_count": len(df.columns)}
+    return {"id": sid, "name": req.name, "version": ver, "row_count": len(df), "column_count": len(df.columns), "fingerprint_sha256": snap_sha256, "artifact_path": snap_path}
+
+
+@app.get(f"{settings.api_prefix}/datasets/snapshots/{{snapshot_id}}/preview")
+def preview_snapshot(snapshot_id: str, limit: int = 50, db: Session = Depends(get_db)):
+    try:
+        df = _load_df_from_snapshot(db, snapshot_id)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"snapshot_id": snapshot_id, "rows_count": len(df), "columns": list(df.columns), "rows": _df_to_records(df.head(min(500, max(1, limit))))}
 
 
 @app.get(f"{settings.api_prefix}/datasets/snapshots")
 def list_snapshots(db: Session = Depends(get_db)):
     rows = db.query(DatasetSnapshot).order_by(DatasetSnapshot.created_at.desc()).all()
-    return {
-        "snapshots": [
-            {
-                "id": r.id,
-                "name": r.name,
-                "description": r.description,
-                "connectionId": r.connection_id,
-                "schemaName": r.schema_name,
-                "tableName": r.table_name,
-                "version": r.version,
-                "rowCount": r.row_count,
-                "columnCount": r.column_count,
-                "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else "",
-            }
-            for r in rows
-        ]
-    }
+    return {"snapshots": [{"id": r.id, "name": r.name, "connectionId": r.connection_id, "schemaName": r.schema_name, "tableName": r.table_name, "version": r.version, "rowCount": r.row_count, "columnCount": r.column_count, "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else ""} for r in rows]}
 
 
-# ---------- Step 4: Real EDA Profiling & Rule Recommendations ----------
+# ---------- EDA & Context-Aware Recommendations ----------
 
 @app.post(f"{settings.api_prefix}/automl/profile")
 def profile_data(req: ProfileRequest, db: Session = Depends(get_db)):
     try:
-        df = _load_df_from_connection(
-            db, req.connection_id, req.schema_name, req.table_name, None, req.row_filter_sql, req.custom_sql, req.sample_size
-        )
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name, req.selected_columns or None, req.row_filter_sql, req.custom_sql, req.sample_size)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    report = profile_dataframe(df, target_column=req.target_column, corr_method=req.corr_method, excluded_columns=req.excluded_columns)
+    report = profile_dataframe(df, target_column=req.target_column, corr_method=req.corr_method, excluded_columns=req.excluded_columns, corr_threshold=req.corr_threshold)
     report["recommendations"] = generate_rule_recommendations(profile_report=report)
+    _audit(db, "profile_completed", "dataset", req.connection_id, json.dumps({"table": req.table_name, "target": req.target_column, "report": report}, default=str))
+    db.commit()
     return report
 
 
 @app.post(f"{settings.api_prefix}/automl/recommendations")
-def compute_recommendations(req: ProfileRequest, db: Session = Depends(get_db)):
-    df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+def compute_recommendations(req: ProfileRequest, use_llm: bool = True, db: Session = Depends(get_db)):
+    try:
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name, req.selected_columns or None)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     report = profile_dataframe(df, target_column=req.target_column, excluded_columns=req.excluded_columns)
-    latest = db.query(TrainingRunRecord).order_by(TrainingRunRecord.created_at.desc()).first()
-    models = json.loads(latest.payload_json).get("models", []) if latest else []
+    models = []
+    # Never silently pull globally latest training run — require explicit training_job_id!
+    if req.training_job_id:
+        job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
+        if job:
+            models = json.loads(job.payload_json).get("models", [])
+
+    llm_status = get_llm_status()
+    if use_llm and llm_status["configured"]:
+        try:
+            llm_out = generate_llm_recommendations(report, models=models, target_column=req.target_column, table_name=req.table_name)
+            exec_id = f"llm_{uuid.uuid4().hex[:8]}"
+            db.add(
+                McpExecutionLog(
+                    id=exec_id,
+                    tool_name="grok_recommendations",
+                    module="model_improvement",
+                    execution_mode=llm_out["model"],
+                    status="completed",
+                    latency_ms=llm_out["latency_ms"],
+                    arguments_json=json.dumps({"table": req.table_name, "target": req.target_column, "training_job_id": req.training_job_id}),
+                    summary=f"Generated {len(llm_out['recommendations'])} recommendations via {llm_out['model']} (metadata only)",
+                )
+            )
+            db.commit()
+            return {
+                "source": llm_out["model"],
+                "latency_ms": llm_out["latency_ms"],
+                "context": {"connection_id": req.connection_id, "table_name": req.table_name, "target_column": req.target_column, "training_job_id": req.training_job_id},
+                "recommendations": llm_out["recommendations"],
+            }
+        except Exception as exc:
+            # Transparent fallback — NEVER claim deterministic rules came from the LLM!
+            rule_recs = generate_rule_recommendations(profile_report=report, models=models)
+            return {
+                "source": "deterministic_rule",
+                "llm_error": str(exc),
+                "context": {"connection_id": req.connection_id, "table_name": req.table_name, "target_column": req.target_column, "training_job_id": req.training_job_id},
+                "recommendations": rule_recs,
+            }
+
     recs = generate_rule_recommendations(profile_report=report, models=models)
-    return {"source": "deterministic_rule", "recommendations": recs}
+    return {
+        "source": "deterministic_rule",
+        "context": {"connection_id": req.connection_id, "table_name": req.table_name, "target_column": req.target_column, "training_job_id": req.training_job_id},
+        "recommendations": recs,
+    }
 
 
-# ---------- Steps 5–6: Real Async Training Jobs + Progress + Cancellation ----------
+class LlmAskRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    target_column: str
+    training_job_id: str | None = None
+    question: str
+
+
+@app.post(f"{settings.api_prefix}/llm/ask")
+def llm_ask(req: LlmAskRequest, db: Session = Depends(get_db)):
+    try:
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    report = profile_dataframe(df, target_column=req.target_column)
+    models = []
+    if req.training_job_id:
+        job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
+        if job:
+            models = [
+                {"name": m["name"], "r2": m["r2"], "rmse": m["rmse"], "trainR2": m["trainR2"], "gap": m["generalizationGap"], "health": m["health"]}
+                for m in json.loads(job.payload_json).get("models", [])
+            ]
+    try:
+        ctx = {
+            "table": req.table_name,
+            "target_column": req.target_column,
+            "rows": report["rows"],
+            "missing_cells": report["missing_cells"],
+            "quality_score": report["quality_score"],
+            "top_associations": report["target_associations"][:6],
+            "leakage_findings": report["leakage_findings"],
+            "models": models,
+        }
+        out = ask_llm_with_context(req.question, ctx)
+        return out
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LLM call failed: {exc}")
+
+
+# ---------- Training Jobs (Optuna + Full MLflow Logging + Cancellation + Timeout) ----------
 
 def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
     cancel_event: threading.Event = _ACTIVE_JOBS[job_id]["cancel_event"]
 
     def progress_cb(stage: str, pct: int, msg: str):
-        ts = datetime.utcnow().strftime("%H:%M:%S")
-        line = f"[{ts}] [{stage}] {msg}"
+        line = f"[{datetime.utcnow().strftime('%H:%M:%S')}] [{stage}] {msg}"
         with _JOBS_LOCK:
-            j = _ACTIVE_JOBS.get(job_id)
-            if j:
-                j["stage"] = stage
-                j["progress"] = pct
-                j["logs"].append(line)
+            if job_id in _ACTIVE_JOBS:
+                _ACTIVE_JOBS[job_id]["stage"] = stage
+                _ACTIVE_JOBS[job_id]["progress"] = pct
+                _ACTIVE_JOBS[job_id]["logs"].append(line)
 
     try:
         with SessionLocal() as db:
             df = _load_df_from_connection(
-                db,
-                req.connection_id,
-                req.schema_name,
-                req.table_name,
-                req.selected_columns or None,
-                req.row_filter_sql or None,
-                req.custom_sql or None,
-                req.sample_size or None,
+                db, req.connection_id, req.schema_name, req.table_name,
+                req.selected_columns or None, req.row_filter_sql or None, req.custom_sql or None, req.sample_size or None
             )
-            art_dir = ARTIFACTS_DIR / job_id
+            if req.classification:
+                from ml_engine.chat_classification import train_classifiers
+                result = train_classifiers(df, req, ARTIFACTS_DIR / job_id, settings.mlflow_tracking_uri, progress_cb, cancel_event)
+                snapshot = {"job_id": job_id, "status": "completed", "stage": "Completed", "progress": 100,
+                            "logs": list(_ACTIVE_JOBS[job_id]["logs"]), "error": None, "result": result}
+                _audit(db, "classification_completed", "training_job", job_id, json.dumps(snapshot))
+                db.commit()
+                with _JOBS_LOCK:
+                    _ACTIVE_JOBS[job_id].update(snapshot)
+                return
+            fe = req.feature_engineering or {}
+            fe_notes: list[str] = []
+            cand_cols = [c for c in df.columns if c != req.target_column and c not in req.excluded_columns]
+            num_cols = [c for c in cand_cols if pd.api.types.is_numeric_dtype(df[c])]
+            if fe.get("domainDerivedEnabled"):
+                dm = fe.get("domainDerivedMethod", "none")
+                if dm == "missing_count" and cand_cols:
+                    df["_fe_missing_count"] = df[cand_cols].isna().sum(axis=1).astype(float)
+                    fe_notes.append("domain:missing_count")
+                elif dm == "row_stats" and len(num_cols) >= 2:
+                    df["_fe_num_mean"] = df[num_cols].mean(axis=1)
+                    df["_fe_num_std"] = df[num_cols].std(axis=1).fillna(0.0)
+                    fe_notes.append("domain:row_stats")
+            if fe.get("featureInteractionsEnabled") and len(num_cols) >= 2:
+                im = fe.get("featureInteractionsMethod", "none")
+                a, b = num_cols[0], num_cols[1]
+                if im == "products":
+                    df[f"_fe_{a}_x_{b}"] = pd.to_numeric(df[a], errors="coerce") * pd.to_numeric(df[b], errors="coerce")
+                    fe_notes.append(f"interact:product({a},{b})")
+                elif im == "ratios":
+                    denom = pd.to_numeric(df[b], errors="coerce").replace(0, np.nan)
+                    df[f"_fe_{a}_div_{b}"] = pd.to_numeric(df[a], errors="coerce") / denom
+                    fe_notes.append(f"interact:ratio({a},{b})")
+            if fe.get("numericalTransformsEnabled") and fe.get("numericalTransformsMethod") == "sqrt":
+                for c in num_cols:
+                    df[c] = np.sqrt(np.maximum(0.0, pd.to_numeric(df[c], errors="coerce")))
+                fe_notes.append("num:sqrt")
+            elif fe.get("numericalTransformsEnabled") and fe.get("numericalTransformsMethod") == "power_sq":
+                for c in num_cols:
+                    df[c] = np.square(pd.to_numeric(df[c], errors="coerce"))
+                fe_notes.append("num:power_sq")
+            if fe.get("featureSelectionEnabled") and fe.get("featureSelectionMethod") == "variance" and num_cols:
+                low_var = [c for c in num_cols if float(pd.to_numeric(df[c], errors="coerce").var() or 0.0) < 1e-6]
+                if low_var:
+                    req.excluded_columns = list(set(req.excluded_columns + low_var))
+                    fe_notes.append(f"fs:variance_dropped({len(low_var)})")
+
+            exp_name = f"{settings.mlflow_experiment_prefix}_{req.table_name}"
             result = run_real_training_suite(
                 df,
                 target_column=req.target_column,
+                selected_columns=(req.selected_columns + [c for c in df.columns if c.startswith("_fe_")]) if req.selected_columns else None,
                 excluded_columns=req.excluded_columns,
                 prep_configs=req.prep_configs,
                 algorithms=req.algorithms,
@@ -865,6 +946,11 @@ def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
                 random_seed=req.random_seed,
                 shuffle_split=req.shuffle_split,
                 remove_duplicates=req.remove_duplicates,
+                optuna_enabled=req.optuna_enabled,
+                optuna_trials=req.optuna_trials,
+                optimization_metric=req.optimization_metric,
+                timeout_sec=req.timeout_sec,
+                training_mode=req.training_mode,
                 reg_l1_alpha=req.reg_l1_alpha,
                 reg_l2_lambda=req.reg_l2_lambda,
                 elastic_l1_ratio=req.elastic_l1_ratio,
@@ -876,84 +962,68 @@ def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
                 low_score_threshold=req.low_score_threshold,
                 bv_iterations=req.bv_iterations,
                 mlflow_tracking_uri=settings.mlflow_tracking_uri,
-                mlflow_experiment_name=settings.mlflow_experiment_name,
+                mlflow_experiment_name=exp_name,
+                dataset_name=req.dataset_name or req.table_name,
                 dataset_version=req.dataset_version,
                 run_label=req.run_label,
-                artifact_dir=art_dir,
+                batch_size=req.batch_size,
+                max_batches=req.max_batches,
+                artifact_dir=ARTIFACTS_DIR / job_id,
                 cancel_event=cancel_event,
                 progress_cb=progress_cb,
             )
-
+            result["source_schema"] = req.schema_name
             best = next((m for m in result["models"] if not m["isBaseline"]), result["models"][0])
             logs_copy = list(_ACTIVE_JOBS[job_id]["logs"])
-            rec = TrainingRunRecord(
-                id=job_id,
-                label=req.run_label,
-                status="completed",
-                experiment_id=result["experiment_id"],
-                parent_run_id=result["parent_run_id"],
-                connection_id=req.connection_id,
-                table_name=req.table_name,
-                dataset_version=req.dataset_version,
-                feature_count=len(result["feature_columns"]),
-                excluded_columns_json=json.dumps(result["excluded_columns"]),
-                duration_ms=result["duration_ms"],
-                best_model=best["name"],
-                best_r2=best["r2"],
-                best_rmse=best["rmse"],
-                best_mae=best["mae"],
-                generalization_gap=best["generalizationGap"],
-                cv_std=best["cvStd"],
-                engine=result["engine"],
-                notes=f"L1={req.reg_l1_alpha}, L2={req.reg_l2_lambda}, depth={req.tree_max_depth}, leaf={req.tree_min_samples_leaf}, sub={req.tree_subsample}",
-                mlflow_enabled=1 if result["mlflow_enabled"] else 0,
-                logs_json=json.dumps(logs_copy),
-                payload_json=json.dumps(result),
-                artifact_dir=result["artifact_dir"],
-            )
-            db.add(rec)
             db.add(
-                McpExecutionLog(
-                    id=f"exec_{uuid.uuid4().hex[:8]}",
-                    tool_name="run_training_suite",
-                    module="training_execution",
-                    execution_mode="direct_backend_service",
+                TrainingRunRecord(
+                    id=job_id,
+                    label=req.run_label,
                     status="completed",
-                    latency_ms=result["duration_ms"],
-                    arguments_json=json.dumps({"algorithms": req.algorithms, "depth": req.tree_max_depth, "leaf": req.tree_min_samples_leaf}),
-                    summary=f"Trained {len(result['models'])} models ({result['engine']}) · best={best['name']} R²={best['r2']:.3f} · MLflow run {result['parent_run_id'][:8]}",
+                    experiment_id=result["experiment_id"],
+                    parent_run_id=result["parent_run_id"],
+                    connection_id=req.connection_id,
+                    table_name=req.table_name,
+                    dataset_version=req.dataset_version,
+                    feature_count=len(result["feature_columns"]),
+                    excluded_columns_json=json.dumps(result["excluded_columns"]),
+                    duration_ms=result["duration_ms"],
+                    best_model=best["name"],
+                    best_r2=best["r2"],
+                    best_rmse=best["rmse"],
+                    best_mae=best["mae"],
+                    generalization_gap=best["generalizationGap"],
+                    cv_std=best["cvStd"],
+                    engine=result["engine"],
+                    notes=f"target={req.target_column}, optuna={req.optuna_enabled}({result['optuna_trials_total']}), depth={req.tree_max_depth}, L2={req.reg_l2_lambda}" + (f", fe=[{','.join(fe_notes)}]" if fe_notes else ""),
+                    mlflow_enabled=1 if result["mlflow_enabled"] else 0,
+                    logs_json=json.dumps(logs_copy),
+                    payload_json=json.dumps(result),
+                    artifact_dir=result["artifact_dir"],
                 )
             )
-            _audit(db, "training_completed", "training_job", job_id, f"best={best['name']} R²={best['r2']:.3f}")
+            _audit(db, "training_completed", "training_job", job_id, f"{req.table_name}.{req.target_column} -> {best['name']} R²={best['r2']:.3f}")
             db.commit()
-
             with _JOBS_LOCK:
-                _ACTIVE_JOBS[job_id]["status"] = "completed"
-                _ACTIVE_JOBS[job_id]["progress"] = 100
-                _ACTIVE_JOBS[job_id]["result"] = result
-    except TrainingCancelledError as exc:
+                _ACTIVE_JOBS[job_id].update({"status": "completed", "progress": 100, "result": result})
+    except (TrainingCancelledError, TrainingTimeoutError) as exc:
+        st = "cancelled" if isinstance(exc, TrainingCancelledError) else "timed_out"
         with _JOBS_LOCK:
             if job_id in _ACTIVE_JOBS:
-                _ACTIVE_JOBS[job_id]["status"] = "cancelled"
-                _ACTIVE_JOBS[job_id]["error"] = str(exc)
-                _ACTIVE_JOBS[job_id]["logs"].append(f"[{datetime.utcnow().strftime('%H:%M:%S')}] [CANCELLED] {exc}")
+                _ACTIVE_JOBS[job_id].update({"status": st, "error": str(exc)})
+                _ACTIVE_JOBS[job_id]["logs"].append(f"[{datetime.utcnow().strftime('%H:%M:%S')}] [{st.upper()}] {exc}")
     except Exception as exc:
         with _JOBS_LOCK:
             if job_id in _ACTIVE_JOBS:
-                _ACTIVE_JOBS[job_id]["status"] = "failed"
-                _ACTIVE_JOBS[job_id]["error"] = str(exc)
+                _ACTIVE_JOBS[job_id].update({"status": "failed", "error": str(exc)})
                 _ACTIVE_JOBS[job_id]["logs"].append(f"[{datetime.utcnow().strftime('%H:%M:%S')}] [ERROR] {exc}")
 
 
 @app.post(f"{settings.api_prefix}/automl/train/start")
 def start_training_async(req: TrainRequest):
-    engine_name = "sklearn" if _try_import_sklearn() else "numpy_deterministic"
     unsupported = [a for a in req.algorithms if a not in SUPPORTED_ALGORITHMS]
     if unsupported:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported algorithm(s) for active engine '{engine_name}': {', '.join(unsupported)}. Supported: {', '.join(SUPPORTED_ALGORITHMS.keys())}",
-        )
+        raise HTTPException(status_code=400, detail=f"Unsupported algorithm(s): {', '.join(unsupported)}. Supported: {', '.join(SUPPORTED_ALGORITHMS.keys())}")
     job_id = f"job_{uuid.uuid4().hex[:10]}"
     with _JOBS_LOCK:
         _ACTIVE_JOBS[job_id] = {
@@ -961,14 +1031,13 @@ def start_training_async(req: TrainRequest):
             "status": "running",
             "stage": "Queued",
             "progress": 2,
-            "logs": [f"[{datetime.utcnow().strftime('%H:%M:%S')}] [INFO] Job {job_id} started ({engine_name})"],
+            "logs": [f"[{datetime.utcnow().strftime('%H:%M:%S')}] [INFO] Job {job_id} queued for {req.table_name}.{req.target_column}"],
             "cancel_event": threading.Event(),
             "result": None,
             "error": None,
         }
-    t = threading.Thread(target=_run_training_job_worker, args=(job_id, req), daemon=True)
-    t.start()
-    return {"job_id": job_id, "status": "running", "engine": engine_name}
+    threading.Thread(target=_run_training_job_worker, args=(job_id, req), daemon=True).start()
+    return {"job_id": job_id, "status": "running"}
 
 
 @app.get(f"{settings.api_prefix}/automl/train/{{job_id}}")
@@ -976,27 +1045,14 @@ def get_training_job_status(job_id: str, db: Session = Depends(get_db)):
     with _JOBS_LOCK:
         j = _ACTIVE_JOBS.get(job_id)
         if j:
-            return {
-                "job_id": j["job_id"],
-                "status": j["status"],
-                "stage": j["stage"],
-                "progress": j["progress"],
-                "logs": list(j["logs"]),
-                "error": j["error"],
-                "result": j["result"],
-            }
+            return {"job_id": j["job_id"], "status": j["status"], "stage": j["stage"], "progress": j["progress"], "logs": list(j["logs"]), "error": j["error"], "result": j["result"]}
+    snapshot = db.query(AuditLogEntry).filter_by(action="classification_completed", entity_id=job_id).first()
+    if snapshot:
+        return json.loads(snapshot.details)
     rec = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == job_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Training job not found.")
-    return {
-        "job_id": rec.id,
-        "status": rec.status,
-        "stage": "Completed",
-        "progress": 100,
-        "logs": json.loads(rec.logs_json or "[]"),
-        "error": None,
-        "result": json.loads(rec.payload_json),
-    }
+    return {"job_id": rec.id, "status": rec.status, "stage": "Completed", "progress": 100, "logs": json.loads(rec.logs_json or "[]"), "error": None, "result": json.loads(rec.payload_json)}
 
 
 @app.post(f"{settings.api_prefix}/automl/train/{{job_id}}/cancel")
@@ -1006,113 +1062,77 @@ def cancel_training_job(job_id: str):
         if not j:
             raise HTTPException(status_code=404, detail="Active job not found.")
         j["cancel_event"].set()
-        j["logs"].append(f"[{datetime.utcnow().strftime('%H:%M:%S')}] [INFO] Cancellation signal sent...")
         return {"job_id": job_id, "status": "cancelling"}
 
 
 @app.post(f"{settings.api_prefix}/automl/train")
 def train_models_sync(req: TrainRequest, db: Session = Depends(get_db)):
     try:
-        df = _load_df_from_connection(
-            db, req.connection_id, req.schema_name, req.table_name, req.selected_columns or None, req.row_filter_sql or None, req.custom_sql or None, req.sample_size or None
-        )
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name, req.selected_columns or None, req.row_filter_sql or None, req.custom_sql or None, req.sample_size or None)
         job_id = f"job_{uuid.uuid4().hex[:10]}"
+        exp_name = f"{settings.mlflow_experiment_prefix}_{req.table_name}"
         result = run_real_training_suite(
-            df,
-            target_column=req.target_column,
-            excluded_columns=req.excluded_columns,
-            prep_configs=req.prep_configs,
-            algorithms=req.algorithms,
-            cv_folds=req.cv_folds,
-            test_size=req.test_size,
-            val_size=req.val_size,
-            random_seed=req.random_seed,
-            shuffle_split=req.shuffle_split,
-            remove_duplicates=req.remove_duplicates,
-            reg_l1_alpha=req.reg_l1_alpha,
-            reg_l2_lambda=req.reg_l2_lambda,
-            elastic_l1_ratio=req.elastic_l1_ratio,
-            tree_max_depth=req.tree_max_depth,
-            tree_min_samples_leaf=req.tree_min_samples_leaf,
-            tree_subsample=req.tree_subsample,
-            tree_ccp_alpha=req.tree_ccp_alpha,
-            gap_threshold=req.gap_threshold,
-            low_score_threshold=req.low_score_threshold,
-            bv_iterations=req.bv_iterations,
-            mlflow_tracking_uri=settings.mlflow_tracking_uri,
-            mlflow_experiment_name=settings.mlflow_experiment_name,
-            dataset_version=req.dataset_version,
-            run_label=req.run_label,
-            artifact_dir=ARTIFACTS_DIR / job_id,
+            df, target_column=req.target_column, selected_columns=req.selected_columns or None,
+            excluded_columns=req.excluded_columns, prep_configs=req.prep_configs, algorithms=req.algorithms,
+            cv_folds=req.cv_folds, test_size=req.test_size, val_size=req.val_size, random_seed=req.random_seed,
+            shuffle_split=req.shuffle_split, remove_duplicates=req.remove_duplicates,
+            optuna_enabled=req.optuna_enabled, optuna_trials=req.optuna_trials, optimization_metric=req.optimization_metric,
+            timeout_sec=req.timeout_sec, training_mode=req.training_mode,
+            reg_l1_alpha=req.reg_l1_alpha, reg_l2_lambda=req.reg_l2_lambda, elastic_l1_ratio=req.elastic_l1_ratio,
+            tree_max_depth=req.tree_max_depth, tree_min_samples_leaf=req.tree_min_samples_leaf,
+            tree_subsample=req.tree_subsample, tree_ccp_alpha=req.tree_ccp_alpha,
+            gap_threshold=req.gap_threshold, low_score_threshold=req.low_score_threshold, bv_iterations=req.bv_iterations,
+            mlflow_tracking_uri=settings.mlflow_tracking_uri, mlflow_experiment_name=exp_name,
+            dataset_name=req.dataset_name or req.table_name, dataset_version=req.dataset_version,
+            run_label=req.run_label, artifact_dir=ARTIFACTS_DIR / job_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
     best = next((m for m in result["models"] if not m["isBaseline"]), result["models"][0])
-    rec = TrainingRunRecord(
-        id=job_id,
-        label=req.run_label,
-        status="completed",
-        experiment_id=result["experiment_id"],
-        parent_run_id=result["parent_run_id"],
-        connection_id=req.connection_id,
-        table_name=req.table_name,
-        dataset_version=req.dataset_version,
-        feature_count=len(result["feature_columns"]),
-        excluded_columns_json=json.dumps(result["excluded_columns"]),
-        duration_ms=result["duration_ms"],
-        best_model=best["name"],
-        best_r2=best["r2"],
-        best_rmse=best["rmse"],
-        best_mae=best["mae"],
-        generalization_gap=best["generalizationGap"],
-        cv_std=best["cvStd"],
-        engine=result["engine"],
-        notes=f"L1={req.reg_l1_alpha}, L2={req.reg_l2_lambda}, depth={req.tree_max_depth}, leaf={req.tree_min_samples_leaf}, sub={req.tree_subsample}",
-        mlflow_enabled=1 if result["mlflow_enabled"] else 0,
-        logs_json=json.dumps([f"Trained {len(result['models'])} models in {result['duration_ms']} ms"]),
-        payload_json=json.dumps(result),
-        artifact_dir=result["artifact_dir"],
+    db.add(
+        TrainingRunRecord(
+            id=job_id, label=req.run_label, status="completed", experiment_id=result["experiment_id"],
+            parent_run_id=result["parent_run_id"], connection_id=req.connection_id, table_name=req.table_name,
+            dataset_version=req.dataset_version, feature_count=len(result["feature_columns"]),
+            excluded_columns_json=json.dumps(result["excluded_columns"]), duration_ms=result["duration_ms"],
+            best_model=best["name"], best_r2=best["r2"], best_rmse=best["rmse"], best_mae=best["mae"],
+            generalization_gap=best["generalizationGap"], cv_std=best["cvStd"], engine=result["engine"],
+            notes=f"target={req.target_column}, optuna={req.optuna_enabled}({result['optuna_trials_total']}), depth={req.tree_max_depth}, L2={req.reg_l2_lambda}",
+            mlflow_enabled=1 if result["mlflow_enabled"] else 0, logs_json="[]",
+            payload_json=json.dumps(result), artifact_dir=result["artifact_dir"],
+        )
     )
-    db.add(rec)
     db.commit()
     result["job_id"] = job_id
     return result
 
 
-# ---------- Step 7: Real Experiments, Champion Selection & Holdout Test ----------
+# ---------- Experiments, Champion, Registry, Deployment & Monitoring ----------
 
 @app.get(f"{settings.api_prefix}/experiments")
-def list_experiments(db: Session = Depends(get_db)):
-    records = db.query(TrainingRunRecord).order_by(TrainingRunRecord.created_at.desc()).limit(50).all()
+def list_experiments(table_name: str = "", db: Session = Depends(get_db)):
+    q = db.query(TrainingRunRecord)
+    if table_name:
+        q = q.filter(TrainingRunRecord.table_name == table_name)
+    records = q.order_by(TrainingRunRecord.created_at.desc()).limit(50).all()
     out = []
     for r in records:
-        payload = json.loads(r.payload_json)
-        out.append(
-            {
-                "id": r.id,
-                "label": r.label,
-                "status": r.status,
-                "experimentId": r.experiment_id,
-                "parentRunId": r.parent_run_id,
-                "datasetVersion": r.dataset_version,
-                "featureCount": r.feature_count,
-                "excludedFeatures": json.loads(r.excluded_columns_json or "[]"),
-                "durationMs": r.duration_ms,
-                "bestModel": r.best_model,
-                "bestR2": r.best_r2,
-                "bestRmse": r.best_rmse,
-                "bestMae": r.best_mae,
-                "generalizationGap": r.generalization_gap,
-                "cvStd": r.cv_std,
-                "engine": r.engine,
-                "hyperparameterNotes": r.notes,
-                "mlflowEnabled": bool(r.mlflow_enabled),
-                "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else "",
-                "models": payload.get("models", []),
-                "splitCounts": payload.get("split_counts"),
-            }
-        )
+        p = json.loads(r.payload_json)
+        out.append({
+            "id": r.id, "label": r.label, "status": r.status, "experimentId": r.experiment_id,
+            "parentRunId": r.parent_run_id, "connectionId": r.connection_id, "tableName": r.table_name,
+            "datasetVersion": r.dataset_version, "featureCount": r.feature_count,
+            "excludedFeatures": json.loads(r.excluded_columns_json or "[]"), "durationMs": r.duration_ms,
+            "bestModel": r.best_model, "bestR2": r.best_r2, "bestRmse": r.best_rmse, "bestMae": r.best_mae,
+            "generalizationGap": r.generalization_gap, "cvStd": r.cv_std, "engine": r.engine,
+            "hyperparameterNotes": r.notes, "mlflowEnabled": bool(r.mlflow_enabled),
+            "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else "",
+            "models": p.get("models", []), "datasetFingerprint": p.get("dataset_fingerprint", ""),
+            "preprocessingSummary": p.get("preprocessing_summary"),
+            "optunaEnabled": p.get("optuna_enabled", False),
+            "optunaTrialsTotal": p.get("optuna_trials_total", 0),
+        })
     return {"runs": out}
 
 
@@ -1122,28 +1142,8 @@ def select_champion(req: ChampionSelectRequest, db: Session = Depends(get_db)):
     if not job:
         raise HTTPException(status_code=404, detail="Training job not found.")
     cid = f"chp_{uuid.uuid4().hex[:8]}"
-    entry = ChampionSelection(
-        id=cid,
-        training_job_id=req.training_job_id,
-        model_run_id=req.model_run_id,
-        model_name=req.model_name,
-        priority=req.priority,
-        approved_by=req.approved_by,
-        status="Champion",
-    )
-    db.add(entry)
-    db.add(
-        ApprovalRequest(
-            id=f"apr_{uuid.uuid4().hex[:8]}",
-            entity_type="champion",
-            entity_id=cid,
-            requested_action="nominate_champion",
-            actor=req.approved_by,
-            decision="Approved",
-            notes=f"Nominated {req.model_name} (run {req.model_run_id})",
-        )
-    )
-    _audit(db, "champion_selected", "champion", cid, f"{req.model_name} ({req.model_run_id})", actor=req.approved_by)
+    db.add(ChampionSelection(id=cid, training_job_id=req.training_job_id, model_run_id=req.model_run_id, model_name=req.model_name, priority=req.priority, approved_by="workspace_operator", status="Champion"))
+    _audit(db, "champion_selected", "champion", cid, f"{req.model_name} ({req.model_run_id})")
     db.commit()
     return {"id": cid, "status": "Champion", "model_name": req.model_name, "model_run_id": req.model_run_id}
 
@@ -1153,52 +1153,19 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
     job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == training_job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Training job not found.")
-    payload = json.loads(job.payload_json)
-    model = next((m for m in payload.get("models", []) if m.get("runId") == model_run_id), None)
-    if not model or not model.get("artifactPath"):
-        raise HTTPException(status_code=400, detail="Persisted fitted model artifact not found for this run. Re-run training first.")
-    res = evaluate_artifact_on_holdout(model["artifactPath"])
-    champ = db.query(ChampionSelection).filter(ChampionSelection.model_run_id == model_run_id).order_by(ChampionSelection.created_at.desc()).first()
-    if champ:
-        champ.holdout_evaluated = 1
-        champ.holdout_r2 = res["r2"]
-        champ.holdout_rmse = res["rmse"]
-        champ.holdout_mae = res["mae"]
-        champ.holdout_n = res["n_rows"]
+    m = next((x for x in json.loads(job.payload_json).get("models", []) if x.get("runId") == model_run_id), None)
+    if not m or not m.get("artifactPath"):
+        raise HTTPException(status_code=400, detail="Persisted model artifact not found.")
+    res = evaluate_artifact_on_holdout(m["artifactPath"])
     _audit(db, "holdout_evaluated", "model_run", model_run_id, f"R²={res['r2']}, RMSE={res['rmse']}, n={res['n_rows']}")
     db.commit()
     return res
 
 
-# ---------- Step 8: Real MLflow Model Registry & Approvals ----------
-
 @app.get(f"{settings.api_prefix}/models")
 def list_models(db: Session = Depends(get_db)):
     rows = db.query(RegisteredModelEntry).order_by(RegisteredModelEntry.created_at.desc()).all()
-    return {
-        "models": [
-            {
-                "id": r.id,
-                "name": r.name,
-                "version": r.version,
-                "experimentId": r.experiment_id,
-                "runId": r.run_id,
-                "datasetVersion": r.dataset_version,
-                "algorithm": r.algorithm,
-                "alias": r.alias,
-                "approvalStatus": r.approval_status,
-                "approvedBy": r.approved_by,
-                "owner": r.owner,
-                "r2": r.r2,
-                "rmse": r.rmse,
-                "mae": r.mae,
-                "tags": json.loads(r.tags_json or "[]"),
-                "limitations": r.limitations,
-                "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else "",
-            }
-            for r in rows
-        ]
-    }
+    return {"models": [{"id": r.id, "name": r.name, "version": r.version, "experimentId": r.experiment_id, "runId": r.run_id, "datasetVersion": r.dataset_version, "algorithm": r.algorithm, "alias": r.alias, "approvalStatus": r.approval_status, "owner": r.owner, "r2": r.r2, "rmse": r.rmse, "mae": r.mae, "tags": json.loads(r.tags_json or "[]"), "limitations": r.limitations, "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else ""} for r in rows]}
 
 
 @app.post(f"{settings.api_prefix}/models/register")
@@ -1206,14 +1173,9 @@ def register_model(req: RegisterModelRequest, db: Session = Depends(get_db)):
     job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Training job not found.")
-    payload = json.loads(job.payload_json)
-    m = next((x for x in payload.get("models", []) if x.get("runId") == req.run_id), None)
-    if not m:
-        raise HTTPException(status_code=404, detail=f"Model run '{req.run_id}' not found in job.")
-    if not m.get("artifactPath") or not Path(m["artifactPath"]).exists():
-        raise HTTPException(status_code=400, detail="Fitted model artifact file missing on disk; cannot register.")
-
-    # Real MLflow Model Registry call — NEVER insert a local record if MLflow fails!
+    m = next((x for x in json.loads(job.payload_json).get("models", []) if x.get("runId") == req.run_id), None)
+    if not m or not m.get("artifactPath") or not Path(m["artifactPath"]).exists():
+        raise HTTPException(status_code=400, detail="Model artifact missing; cannot register.")
     try:
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
         client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
@@ -1221,35 +1183,16 @@ def register_model(req: RegisterModelRequest, db: Session = Depends(get_db)):
         try:
             client.get_registered_model(req.model_name)
         except Exception:
-            client.create_registered_model(req.model_name, description="ProvAI AutoML registered model")
-        artifact_source = f"{run_info.info.artifact_uri}/model"
-        mv = client.create_model_version(name=req.model_name, source=artifact_source, run_id=req.run_id)
+            client.create_registered_model(req.model_name, description=f"ProvAI model for {job.table_name}")
+        mv = client.create_model_version(name=req.model_name, source=f"{run_info.info.artifact_uri}/model", run_id=req.run_id)
         client.set_registered_model_alias(name=req.model_name, alias=req.alias, version=mv.version)
         version_str = f"v{mv.version}"
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"MLflow Model Registry registration failed: {exc}")
 
     rid = f"reg_{uuid.uuid4().hex[:8]}"
-    rec = RegisteredModelEntry(
-        id=rid,
-        name=req.model_name,
-        version=version_str,
-        experiment_id=job.experiment_id,
-        run_id=req.run_id,
-        dataset_version=job.dataset_version,
-        algorithm=m["name"],
-        alias=req.alias,
-        approval_status="Pending Approval",
-        owner=req.owner,
-        r2=m["r2"],
-        rmse=m["rmse"],
-        mae=m["mae"],
-        artifact_path=m["artifactPath"],
-        limitations=m["healthExplanation"],
-        tags_json=json.dumps([m["algorithmId"], job.engine, "mlflow-registered"]),
-    )
-    db.add(rec)
-    _audit(db, "model_registered", "registered_model", rid, f"{req.model_name} {version_str} (run {req.run_id})", actor=req.owner)
+    db.add(RegisteredModelEntry(id=rid, name=req.model_name, version=version_str, experiment_id=job.experiment_id, run_id=req.run_id, dataset_version=job.dataset_version, algorithm=m["name"], alias=req.alias, approval_status="Pending Approval", owner="workspace_operator", r2=m["r2"], rmse=m["rmse"], mae=m["mae"], artifact_path=m["artifactPath"], limitations=m["healthExplanation"], tags_json=json.dumps([m["algorithmId"], job.table_name, job.engine])))
+    _audit(db, "model_registered", "registered_model", rid, f"{req.model_name} {version_str}")
     db.commit()
     return {"id": rid, "name": req.model_name, "version": version_str, "alias": req.alias, "run_id": req.run_id}
 
@@ -1259,109 +1202,40 @@ def promote_model(model_id: str, req: PromoteModelRequest, db: Session = Depends
     rec = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == model_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Registered model not found.")
-    if req.alias not in ("Candidate", "Champion", "Production"):
-        raise HTTPException(status_code=400, detail="Invalid alias.")
     try:
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
-        client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
-        client.set_registered_model_alias(name=rec.name, alias=req.alias, version=rec.version.lstrip("v"))
+        MlflowClient(tracking_uri=settings.mlflow_tracking_uri).set_registered_model_alias(name=rec.name, alias=req.alias, version=rec.version.lstrip("v"))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"MLflow alias update failed: {exc}")
-
     rec.alias = req.alias
     rec.approval_status = "Approved"
-    rec.approved_by = req.actor
-    db.add(
-        ApprovalRequest(
-            id=f"apr_{uuid.uuid4().hex[:8]}",
-            entity_type="registered_model",
-            entity_id=rec.id,
-            requested_action=f"promote_to_{req.alias}",
-            actor=req.actor,
-            decision="Approved",
-            notes=req.notes,
-        )
-    )
-    _audit(db, f"model_promoted_{req.alias.lower()}", "registered_model", rec.id, f"{rec.name} {rec.version} -> {req.alias}", actor=req.actor)
+    db.add(ApprovalRequest(id=f"apr_{uuid.uuid4().hex[:8]}", entity_type="registered_model", entity_id=rec.id, requested_action=f"promote_to_{req.alias}", actor="workspace_operator", decision="Approved", notes=req.notes))
     db.commit()
     return {"id": rec.id, "alias": rec.alias, "approval_status": rec.approval_status}
 
 
-# ---------- Step 8b: Real Model Deployments & REST Inference ----------
-
 @app.get(f"{settings.api_prefix}/deployments")
 def list_deployments(db: Session = Depends(get_db)):
-    deps = db.query(DeploymentEntry).order_by(DeploymentEntry.created_at.desc()).all()
     out = []
-    for d in deps:
+    for d in db.query(DeploymentEntry).order_by(DeploymentEntry.created_at.desc()).all():
         logs = db.query(InferenceRequestLog).filter(InferenceRequestLog.deployment_id == d.id).all()
-        total_reqs = len(logs)
-        errors = sum(1 for l in logs if not l.success)
+        tot = len(logs)
+        errs = sum(1 for l in logs if not l.success)
         lats = [l.latency_ms for l in logs if l.success]
-        p95 = float(np.percentile(lats, 95)) if lats else 0.0
-        out.append(
-            {
-                "id": d.id,
-                "name": d.name,
-                "registeredModelId": d.registered_model_id,
-                "modelName": d.model_name,
-                "modelVersion": d.model_version,
-                "environment": d.environment,
-                "type": d.deployment_type,
-                "status": d.status,
-                "computeProfile": d.compute_profile,
-                "endpointUrl": d.endpoint_url,
-                "requestsCount": total_reqs,
-                "errorRate": round((errors / total_reqs) * 100.0, 2) if total_reqs else 0.0,
-                "p95LatencyMs": round(p95, 2),
-                "replicas": d.replicas,
-                "rateLimitRpm": d.rate_limit_rpm,
-                "timeoutSec": d.timeout_sec,
-                "authMode": d.auth_mode,
-                "inputSchema": json.loads(d.input_schema_json or "[]"),
-                "createdAt": d.created_at.strftime("%Y-%m-%d %H:%M UTC") if d.created_at else "",
-            }
-        )
+        out.append({"id": d.id, "name": d.name, "registeredModelId": d.registered_model_id, "modelName": d.model_name, "modelVersion": d.model_version, "environment": d.environment, "type": d.deployment_type, "status": d.status, "computeProfile": d.compute_profile, "endpointUrl": d.endpoint_url, "requestsCount": tot, "errorRate": round((errs / tot) * 100.0, 2) if tot else 0.0, "p95LatencyMs": round(float(np.percentile(lats, 95)), 2) if lats else 0.0, "replicas": d.replicas, "rateLimitRpm": d.rate_limit_rpm, "timeoutSec": d.timeout_sec, "authMode": d.auth_mode, "inputSchema": json.loads(d.input_schema_json or "[]"), "createdAt": d.created_at.strftime("%Y-%m-%d %H:%M UTC") if d.created_at else ""})
     return {"deployments": out}
 
 
 @app.post(f"{settings.api_prefix}/deployments")
 def create_deployment(req: CreateDeploymentRequest, db: Session = Depends(get_db)):
     rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == req.registered_model_id).first()
-    if not rm:
-        raise HTTPException(status_code=404, detail="Registered model not found.")
-    if not Path(rm.artifact_path).exists():
-        raise HTTPException(status_code=400, detail="Model artifact missing on disk; deployment aborted.")
-    if req.environment == "Production" and rm.approval_status != "Approved":
-        raise HTTPException(status_code=403, detail="Production deployment requires approved model status.")
-
-    # Verify artifact loads & read input schema before marking deployment Running
-    import pickle
+    if not rm or not Path(rm.artifact_path).exists():
+        raise HTTPException(status_code=400, detail="Registered model or artifact not found.")
     with open(rm.artifact_path, "rb") as f:
-        bundle = pickle.load(f)
-    schema_cols = bundle.get("feature_columns", [])
-
+        schema_cols = pickle.load(f).get("feature_columns", [])
     dep_id = f"dep_{uuid.uuid4().hex[:8]}"
-    endpoint = f"http://127.0.0.1:8008{settings.api_prefix}/deployments/{dep_id}/predict"
-    dep = DeploymentEntry(
-        id=dep_id,
-        name=req.name,
-        registered_model_id=rm.id,
-        model_name=rm.name,
-        model_version=rm.version,
-        environment=req.environment,
-        deployment_type=req.deployment_type,
-        status="Running",
-        compute_profile=req.compute_profile,
-        endpoint_url=endpoint,
-        artifact_path=rm.artifact_path,
-        input_schema_json=json.dumps(schema_cols),
-        auth_mode=req.auth_mode,
-        rate_limit_rpm=req.rate_limit_rpm,
-        timeout_sec=req.timeout_sec,
-    )
-    db.add(dep)
-    _audit(db, "deployment_created", "deployment", dep_id, f"{req.name} -> {rm.name} {rm.version}")
+    endpoint = f"{settings.public_base_url}{settings.api_prefix}/deployments/{dep_id}/predict"
+    db.add(DeploymentEntry(id=dep_id, name=req.name, registered_model_id=rm.id, model_name=rm.name, model_version=rm.version, environment=req.environment, deployment_type=req.deployment_type, status="Running", compute_profile=req.compute_profile, endpoint_url=endpoint, artifact_path=rm.artifact_path, input_schema_json=json.dumps(schema_cols)))
     db.commit()
     return {"id": dep_id, "status": "Running", "endpoint_url": endpoint, "input_schema": schema_cols}
 
@@ -1372,9 +1246,10 @@ def update_deployment_status(dep_id: str, status: str, db: Session = Depends(get
     if not dep:
         raise HTTPException(status_code=404, detail="Deployment not found.")
     if status not in ("Running", "Stopped"):
-        raise HTTPException(status_code=400, detail="Invalid deployment status.")
+        raise HTTPException(400, "Status must be Running or Stopped.")
+    if status == "Running" and not Path(dep.artifact_path).is_file():
+        raise HTTPException(409, "Deployment artifact is unavailable.")
     dep.status = status
-    _audit(db, f"deployment_{status.lower()}", "deployment", dep_id, f"Status set to {status}")
     db.commit()
     return {"id": dep_id, "status": dep.status}
 
@@ -1385,92 +1260,118 @@ def predict_deployment(dep_id: str, req: PredictRequest, db: Session = Depends(g
     if not dep:
         raise HTTPException(status_code=404, detail="Deployment not found.")
     if dep.status != "Running":
-        raise HTTPException(status_code=503, detail=f"Deployment is '{dep.status}', not Running.")
+        raise HTTPException(status_code=503, detail=f"Deployment is '{dep.status}'.")
     try:
         res = predict_from_artifact(dep.artifact_path, req.features)
-        db.add(
-            InferenceRequestLog(
-                id=f"inf_{uuid.uuid4().hex[:10]}",
-                deployment_id=dep_id,
-                input_json=json.dumps(req.features),
-                prediction_value=res["prediction"],
-                latency_ms=res["latency_ms"],
-                success=1,
-            )
-        )
+        db.add(InferenceRequestLog(id=f"inf_{uuid.uuid4().hex[:10]}", deployment_id=dep_id, input_json=json.dumps(req.features), prediction_value=res["prediction"], latency_ms=res["latency_ms"], success=1))
         db.commit()
-        return {
-            "deployment_id": dep_id,
-            "model": f"{dep.model_name}:{dep.model_version}",
-            "prediction": {res["target_column"]: res["prediction"]},
-            "latency_ms": res["latency_ms"],
-            "features_used": res["features_used"],
-        }
+        return {"deployment_id": dep_id, "model": f"{dep.model_name}:{dep.model_version}", "prediction": {res["target_column"]: res["prediction"]}, "latency_ms": res["latency_ms"], "features_used": res["features_used"]}
     except Exception as exc:
-        db.add(
-            InferenceRequestLog(
-                id=f"inf_{uuid.uuid4().hex[:10]}",
-                deployment_id=dep_id,
-                input_json=json.dumps(req.features),
-                prediction_value=None,
-                latency_ms=0.0,
-                success=0,
-                error_message=str(exc),
-            )
-        )
+        db.rollback()
+        db.add(InferenceRequestLog(id=f"inf_{uuid.uuid4().hex[:10]}", deployment_id=dep_id, input_json=json.dumps(req.features), prediction_value=None, latency_ms=0.0, success=0, error_message=str(exc)))
         db.commit()
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-# ---------- Step 9: Real Monitoring & Drift Detection ----------
-
 @app.get(f"{settings.api_prefix}/monitoring")
-def get_monitoring(deployment_id: str = "", db: Session = Depends(get_db)):
+def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name: str = "", db: Session = Depends(get_db)):
     cfg = db.query(MonitoringConfigEntry).first()
     if not cfg:
         cfg = MonitoringConfigEntry(id="mon-default", psi_threshold=0.2, ks_alpha=0.05, frequency="Daily")
         db.add(cfg)
         db.commit()
 
-    logs_q = db.query(InferenceRequestLog)
+    if deployment_id and not db.get(DeploymentEntry, deployment_id):
+        raise HTTPException(404, "Deployment not found.")
+    lq = db.query(InferenceRequestLog)
     if deployment_id:
-        logs_q = logs_q.filter(InferenceRequestLog.deployment_id == deployment_id)
-    logs = logs_q.order_by(InferenceRequestLog.created_at.desc()).limit(500).all()
-
-    total_reqs = len(logs)
+        lq = lq.filter(InferenceRequestLog.deployment_id == deployment_id)
+    logs = lq.order_by(InferenceRequestLog.created_at.desc()).limit(500).all()
+    tot = len(logs)
     succ = sum(1 for l in logs if l.success)
     lats = [l.latency_ms for l in logs if l.success]
-    p95 = round(float(np.percentile(lats, 95)), 2) if lats else 0.0
 
-    ref_df = _load_df_from_connection(db, "conn-local-testing", "main", "sales_customers")
-    cur_rows = [json.loads(l.input_json) for l in logs if l.success]
-    cur_df = pd.DataFrame(cur_rows) if cur_rows else pd.DataFrame()
-    features = [c for c in ref_df.columns if c not in ("customer_id", "tenure_months")]
-    drift = compute_drift_report(ref_df, cur_df, features, cfg.psi_threshold, cfg.ks_alpha)
+    # Resolve reference dataset AND live MLflow run metadata dynamically
+    ref_df = pd.DataFrame()
+    features: list[str] = []
+    mlflow_info: dict[str, Any] = {
+        "connected": False,
+        "experiment_id": "",
+        "run_id": "",
+        "model_name": "",
+        "model_version": "",
+        "run_url": "",
+        "training_metrics": {},
+        "artifacts": [],
+        "execution_logs": [],
+    }
+    dep_ref = db.get(DeploymentEntry, deployment_id) if deployment_id else None
+    if dep_ref:
+        rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == dep_ref.registered_model_id).first()
+        features = json.loads(dep_ref.input_schema_json or "[]")
+        if rm:
+            job = next((run for run in db.query(TrainingRunRecord).filter_by(experiment_id=rm.experiment_id)
+                        if any(m.get("runId") == rm.run_id for m in json.loads(run.payload_json).get("models", []))), None)
+            if not job:
+                job = db.query(TrainingRunRecord).filter(TrainingRunRecord.experiment_id == rm.experiment_id).order_by(TrainingRunRecord.created_at.desc()).first()
+            if job and job.connection_id and job.table_name:
+                try:
+                    ref_df = _load_df_from_connection(db, job.connection_id, json.loads(job.payload_json).get("source_schema", "main"), job.table_name)
+                except Exception:
+                    pass
+            mlflow_info.update({
+                "experiment_id": str(rm.experiment_id or ""),
+                "run_id": str(rm.run_id or ""),
+                "model_name": str(rm.name or ""),
+                "model_version": str(rm.version or ""),
+                "run_url": f"{settings.mlflow_ui_url.rstrip('/')}/#/experiments/{rm.experiment_id}/runs/{rm.run_id}" if rm.experiment_id and rm.run_id else "",
+                "execution_logs": json.loads(job.logs_json or "[]")[-25:] if job else [],
+            })
+            # Fetch live metrics & artifacts directly from MLflow tracking server
+            try:
+                mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+                client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
+                run_data = client.get_run(rm.run_id)
+                mlflow_info["connected"] = True
+                mlflow_info["training_metrics"] = {k: round(float(v), 4) for k, v in run_data.data.metrics.items() if not k.startswith("system/")}
+                mlflow_info["artifacts"] = [a.path for a in client.list_artifacts(rm.run_id)]
+            except Exception:
+                pass
+    elif connection_id and table_name:
+        ref_df = _load_df_from_connection(db, connection_id, "main", table_name)
+        features = list(ref_df.columns)
 
-    alerts = db.query(MonitoringAlertEntry).order_by(MonitoringAlertEntry.created_at.desc()).limit(30).all()
+    cur_df = pd.DataFrame([json.loads(l.input_json) for l in logs if l.success]) if succ else pd.DataFrame()
+    drift = compute_drift_report(ref_df, cur_df, features, cfg.psi_threshold, cfg.ks_alpha) if len(cur_df) > 0 and len(ref_df) > 0 else {
+        "status": "insufficient_data", "message": "No live inference requests logged yet.", "reference_rows": int(len(ref_df)), "current_rows": 0, "features": [], "alerts": [], "distribution_preview": [], "distributions_by_feature": {},
+    }
+    if not deployment_id and not connection_id:
+        drift.update(message="Select a deployment to compare live requests with its training data.", current_rows=succ)
+    alerts_query = db.query(MonitoringAlertEntry)
+    if deployment_id:
+        alerts_query = alerts_query.filter_by(deployment_id=deployment_id)
+    alerts = alerts_query.order_by(MonitoringAlertEntry.created_at.desc()).limit(30).all()
+    recent_requests = [
+        {
+            "id": l.id,
+            "deployment_id": l.deployment_id,
+            "input": json.loads(l.input_json or "{}"),
+            "prediction": round(float(l.prediction_value), 3) if l.prediction_value is not None else None,
+            "latency_ms": round(float(l.latency_ms), 2),
+            "success": bool(l.success),
+            "error": l.error_message or "",
+            "created_at": l.created_at.strftime("%Y-%m-%d %H:%M:%S UTC") if l.created_at else "",
+        }
+        for l in logs[:20]
+    ]
     return {
+        "deployment_id": deployment_id,
         "config": {"psi_threshold": cfg.psi_threshold, "ks_alpha": cfg.ks_alpha, "frequency": cfg.frequency},
-        "metrics": {
-            "prediction_volume": total_reqs,
-            "success_rate": round((succ / total_reqs) * 100.0, 2) if total_reqs else None,
-            "error_rate": round(((total_reqs - succ) / total_reqs) * 100.0, 2) if total_reqs else None,
-            "p95_latency_ms": p95 if total_reqs else None,
-            "max_psi": max((f["psi"] for f in drift["features"]), default=None),
-        },
+        "metrics": {"prediction_volume": tot, "success_rate": round((succ / tot) * 100.0, 2) if tot else None, "error_rate": round(((tot - succ) / tot) * 100.0, 2) if tot else None, "p95_latency_ms": round(float(np.percentile(lats, 95)), 2) if lats else None, "max_psi": max((f["psi"] for f in drift["features"]), default=None)},
+        "mlflow": mlflow_info,
+        "recent_requests": recent_requests,
         "drift": drift,
-        "alerts": [
-            {
-                "id": a.id,
-                "severity": a.severity,
-                "metric": a.metric,
-                "feature": a.feature,
-                "message": a.message,
-                "status": a.status,
-                "detectedAt": a.created_at.strftime("%Y-%m-%d %H:%M UTC") if a.created_at else "",
-            }
-            for a in alerts
-        ],
+        "alerts": [{"id": a.id, "severity": a.severity, "metric": a.metric, "feature": a.feature, "message": a.message, "status": a.status, "detectedAt": a.created_at.strftime("%Y-%m-%d %H:%M UTC") if a.created_at else ""} for a in alerts],
     }
 
 
@@ -1480,7 +1381,6 @@ def save_monitoring_config(req: MonitoringConfigRequest, db: Session = Depends(g
     if not cfg:
         cfg = MonitoringConfigEntry(id="mon-default")
         db.add(cfg)
-    cfg.deployment_id = req.deployment_id
     cfg.psi_threshold = req.psi_threshold
     cfg.ks_alpha = req.ks_alpha
     cfg.frequency = req.frequency
@@ -1491,24 +1391,44 @@ def save_monitoring_config(req: MonitoringConfigRequest, db: Session = Depends(g
 
 @app.post(f"{settings.api_prefix}/monitoring/run")
 def run_monitoring_check(deployment_id: str = "", db: Session = Depends(get_db)):
-    res = get_monitoring(deployment_id, db)
+    if not deployment_id:
+        checks = [run_monitoring_check(dep.id, db) for dep in db.query(DeploymentEntry).all()]
+        return {"status": "completed", "new_alerts": sum(check["new_alerts"] for check in checks)}
+    res = get_monitoring(deployment_id=deployment_id, db=db)
     created = 0
     for a in res["drift"].get("alerts", []):
-        db.add(
-            MonitoringAlertEntry(
-                id=f"alt_{uuid.uuid4().hex[:8]}",
-                deployment_id=deployment_id,
-                severity=a["severity"],
-                metric=a["metric"],
-                feature=a.get("feature", ""),
-                value=a.get("value", 0.0),
-                threshold=a.get("threshold", 0.0),
-                message=a["message"],
-                status="Open",
-            )
-        )
+        if db.query(MonitoringAlertEntry).filter_by(deployment_id=deployment_id, metric=a["metric"],
+                                                    feature=a.get("feature", ""), status="Open").first():
+            continue
+        db.add(MonitoringAlertEntry(id=f"alt_{uuid.uuid4().hex[:8]}", deployment_id=deployment_id, severity=a["severity"], metric=a["metric"], feature=a.get("feature", ""), value=a.get("value", 0.0), threshold=a.get("threshold", 0.0), message=a["message"], status="Open"))
         created += 1
     db.commit()
+
+    # Sync real monitoring snapshot metrics & log artifact back into MLflow run when linked
+    run_id = (res.get("mlflow") or {}).get("run_id")
+    if run_id:
+        try:
+            client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
+            try:
+                client.log_metric(run_id, "monitoring_prediction_volume", float(res["metrics"]["prediction_volume"]))
+                if res["metrics"]["p95_latency_ms"] is not None:
+                    client.log_metric(run_id, "monitoring_p95_latency_ms", float(res["metrics"]["p95_latency_ms"]))
+                if res["metrics"]["max_psi"] is not None:
+                    client.log_metric(run_id, "monitoring_max_psi", float(res["metrics"]["max_psi"]))
+            except Exception:
+                pass
+            log_file = ARTIFACTS_DIR / f"monitoring_{run_id[:8]}.log"
+            log_lines = [
+                f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}] Drift check status={res['drift']['status']}",
+                f"Prediction volume={res['metrics']['prediction_volume']} Success={res['metrics']['success_rate']}% P95={res['metrics']['p95_latency_ms']}ms",
+                f"Max PSI={res['metrics']['max_psi']} Alerts created={created}",
+            ]
+            for f in res["drift"].get("features", []):
+                log_lines.append(f"  - {f['feature']} ({f['type']}): PSI={f['psi']} KS={f['ks']} JS={f['js']} Status={f['status']}")
+            log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            client.log_artifact(run_id, str(log_file), artifact_path="logs")
+        except Exception:
+            pass
     return {"status": res["drift"]["status"], "new_alerts": created, "drift": res["drift"]}
 
 
@@ -1522,99 +1442,1132 @@ def ack_alert(alert_id: str, db: Session = Depends(get_db)):
     return {"id": alert_id, "status": "Acknowledged"}
 
 
-# ---------- MCP Traces & Direct Tool Invocation ----------
+# ---------- Context-Aware Tool Execution (honestly labelled deterministic_analysis) ----------
+
+@app.get(f"{settings.api_prefix}/mcp/tools")
+def list_mcp_tools():
+    llm_st = get_llm_status()
+    return {
+        "llm": llm_st,
+        "tools": [
+            {"name": "resolve_training_goal", "module": "model_configuration", "mode": "deterministic", "requires_job": False, "description": "Resolve a prediction request to a dataset column."},
+            {"name": "analyze_dataset_metadata", "module": "data_profiling", "mode": "deterministic", "requires_job": False, "description": "Profile rows, missingness, duplicates, skewness, and transparent quality score."},
+            {"name": "detect_data_leakage", "module": "correlation_analysis", "mode": "deterministic", "requires_job": False, "description": "Compute associations, high-correlation pairs, VIF scores, and leakage risks."},
+            {"name": "recommend_preprocessing_and_algorithms", "module": "preprocessing", "mode": "deterministic", "requires_job": False, "description": "Generate deterministic preprocessing and algorithm recommendations."},
+            {"name": "recommend_validation_strategy", "module": "training_configuration", "mode": "deterministic", "requires_job": False, "description": "Recommend CV strategy, folds, and split ratios from actual dataset properties."},
+            {"name": "auto_select_training_parameters", "module": "training_configuration", "mode": "deterministic", "requires_job": False, "description": "Automatically select algorithms, batching, split, CV, regularization, Optuna & timeout."},
+            {"name": "diagnose_overfitting", "module": "model_diagnostics", "mode": "deterministic", "requires_job": True, "description": "Diagnose overfitting/underfitting strictly for the selected training job."},
+            {"name": "compare_models_and_select_champion", "module": "model_evaluation", "mode": "deterministic", "requires_job": True, "description": "Rank candidates using balanced priority (R² minus generalization gap penalty)."},
+            {"name": "recommend_regularization_plan", "module": "model_improvement", "mode": "deterministic", "requires_job": True, "description": "Propose L2, max_depth, and min_samples_leaf settings from measured gap."},
+            {"name": "llm_explain_and_advise", "module": "ai_copilot", "mode": llm_st["provider"] if llm_st["configured"] else "unconfigured", "requires_job": False, "description": f"Live AI advisor via {llm_st['provider']}:{llm_st['model']} (metadata & metrics only)." if llm_st["configured"] else "Configure API_KEY in .env to enable live LLM advice."},
+        ],
+    }
+
 
 @app.get(f"{settings.api_prefix}/mcp/traces")
 def get_mcp_traces(db: Session = Depends(get_db)):
     logs = db.query(McpExecutionLog).order_by(McpExecutionLog.created_at.desc()).limit(50).all()
-    return {
-        "traces": [
-            {
-                "id": l.id,
-                "executionId": l.id,
-                "timestamp": l.created_at.strftime("%H:%M:%S") if l.created_at else "",
-                "toolName": l.tool_name,
-                "module": l.module,
-                "executionMode": l.execution_mode,
-                "status": l.status,
-                "latencyMs": l.latency_ms,
-                "summary": l.summary,
-            }
-            for l in logs
-        ]
-    }
+    return {"traces": [{"id": l.id, "executionId": l.id, "timestamp": l.created_at.strftime("%H:%M:%S") if l.created_at else "", "toolName": l.tool_name, "module": l.module, "executionMode": l.execution_mode, "status": l.status, "latencyMs": l.latency_ms, "summary": l.summary} for l in logs]}
 
 
 @app.post(f"{settings.api_prefix}/mcp/invoke")
 def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
-    df = _load_df_from_connection(db, "conn-local-testing", "main", "sales_customers")
     t0 = time.perf_counter()
-    if req.tool_name == "detect_data_leakage":
-        report = profile_dataframe(df, target_column=req.arguments.get("target_column", "tenure_months"), excluded_columns=req.arguments.get("excluded_columns", []))
-        result = {"leakage_findings": report["leakage_findings"], "target_associations": report["target_associations"]}
-        module = "correlation_analysis"
-        summary = f"Detected {len(report['leakage_findings'])} leakage findings on sales_customers"
-    elif req.tool_name == "analyze_dataset_metadata":
-        report = profile_dataframe(df, target_column=req.arguments.get("target_column", "tenure_months"))
-        result = {"rows": report["rows"], "columns": report["columns"], "duplicates": report["duplicates"], "missing_cells": report["missing_cells"], "quality_score": report["quality_score"]}
-        module = "model_configuration"
-        summary = f"Profiled {report['rows']}x{report['columns']} · Quality {report['quality_score']['total']}/100"
-    elif req.tool_name == "diagnose_overfitting":
-        latest = db.query(TrainingRunRecord).order_by(TrainingRunRecord.created_at.desc()).first()
-        if not latest:
-            result = {"message": "No training run logged yet."}
-            summary = "No training run found for diagnosis"
-        else:
-            gap = latest.generalization_gap
-            result = {
-                "best_model": latest.best_model,
-                "best_r2": latest.best_r2,
-                "generalization_gap": gap,
-                "diagnosis": "Possible Overfitting" if gap > 0.15 else "Healthy / Acceptable Gap",
-            }
-            summary = f"{latest.best_model} gap={gap:.2f} -> {result['diagnosis']}"
-        module = "model_diagnostics"
-    else:
-        raise HTTPException(status_code=404, detail=f"Unknown tool: {req.tool_name}")
+    args = req.arguments
+    exec_mode = "deterministic_analysis"
+    try:
+        if req.tool_name == "resolve_training_goal":
+            columns = args.get("selected_columns") or []
+            goal = str(args.get("goal", "")).strip()
+            if not goal or not columns:
+                raise HTTPException(400, "Select a dataset and describe the outcome to predict.")
+            def normalize(value):
+                return " " + re.sub(r"[\W_]+", " ", value.casefold()).strip() + " "
+            matches = [c for c in columns if normalize(c) in normalize(goal)]
+            if not matches:
+                matches = [c for c in columns if any(len(w) >= 4 and normalize(c).strip().startswith(w)
+                                                     for w in normalize(goal).split())]
+            if len(matches) != 1 and get_llm_status()["configured"]:
+                try:
+                    advice = ask_llm_with_context(
+                        "Return only the exact target column for this prediction request, or UNKNOWN if ambiguous: " + goal,
+                        {"columns": columns})
+                    answer = advice["answer"].strip().strip("~'\" ")
+                    matches = [c for c in columns if c.casefold() == answer.casefold()]
+                    exec_mode = advice["model"]
+                except Exception:
+                    matches = []
+            if len(matches) != 1:
+                raise HTTPException(400, "Which column should I predict? Choose one of: " + ", ".join(columns))
+            result = {"target": matches[0]}
+            module = "model_configuration"
+            summary = "Prediction target: " + matches[0]
+        elif req.tool_name in ("analyze_dataset_metadata", "detect_data_leakage", "recommend_preprocessing_and_algorithms", "recommend_validation_strategy"):
+            conn_id = args.get("connection_id")
+            tbl = args.get("table_name")
+            target = args.get("target_column")
+            if not conn_id or not tbl or not target:
+                raise HTTPException(status_code=400, detail="connection_id, table_name, and target_column are required.")
+            df = _load_df_from_connection(db, conn_id, args.get("schema_name", "main"), tbl, args.get("selected_columns") or None)
+            report = profile_dataframe(df, target_column=target, corr_method=args.get("corr_method", "pearson"), excluded_columns=args.get("excluded_columns") or [])
+            if req.tool_name == "analyze_dataset_metadata":
+                _audit(db, "profile_completed", "dataset", conn_id, json.dumps({"table": tbl, "target": target, "report": report}, default=str))
+                result = {"rows": report["rows"], "columns": report["columns"], "duplicates": report["duplicates"], "missing_cells": report["missing_cells"], "quality_score": report["quality_score"]}
+                module = "model_configuration"
+                summary = f"Profiled {tbl} ({report['rows']}x{report['columns']}) · Quality {report['quality_score']['total']}/100"
+            elif req.tool_name == "detect_data_leakage":
+                result = {"leakage_findings": report["leakage_findings"], "target_associations": report["target_associations"], "high_correlation_pairs": report["high_correlation_pairs"], "vif_scores": report["vif_scores"]}
+                module = "correlation_analysis"
+                summary = f"{tbl}.{target}: {len(report['leakage_findings'])} leakage findings, {len(report['high_correlation_pairs'])} high-corr pairs"
+            elif req.tool_name == "recommend_validation_strategy":
+                n_rows = len(df)
+                has_date = any("date" in c.lower() or "time" in c.lower() for c in df.columns)
+                target_is_cat = target in df.columns and (df[target].dtype == object or df[target].nunique() <= 10)
+                strategy = "timeseries_cv" if has_date else "stratified_kfold" if target_is_cat else "kfold"
+                folds = 3 if n_rows < 150 else 5 if n_rows < 10000 else 10
+                reason = "Detected date/time column." if has_date else "Discrete target classes detected." if target_is_cat else "Continuous numeric target detected."
+                result = {"rows": n_rows, "recommended_strategy": strategy, "recommended_cv_folds": folds, "recommended_split": {"train_pct": 70, "val_pct": 15, "test_pct": 15}, "reason": reason}
+                module = "training_configuration"
+                summary = f"Recommended {strategy} ({folds}-fold) for {tbl} ({n_rows} rows)"
+            else:
+                result = {"source": "deterministic_rule", "recommendations": generate_rule_recommendations(profile_report=report)}
+                module = "preprocessing"
+                summary = f"Generated {len(result['recommendations'])} preprocessing recommendations for {tbl}"
+        elif req.tool_name == "auto_select_training_parameters":
+            conn_id, tbl, target = args.get("connection_id"), args.get("table_name"), args.get("target_column")
+            if not conn_id or not tbl or not target:
+                raise HTTPException(status_code=400, detail="connection_id, table_name, and target_column are required.")
+            df = _load_df_from_connection(db, conn_id, args.get("schema_name", "main"), tbl)
+            if target not in df or df[target].nunique() < 2:
+                raise HTTPException(400, "Choose a target with at least two distinct values.")
+            n_rows, n_cols = int(len(df)), int(len(df.columns))
+            has_date = any("date" in c.lower() or "time" in c.lower() for c in df.columns)
+            target_is_cat = target in df.columns and (df[target].dtype == object or df[target].nunique() <= 10)
+            strategy = "timeseries_cv" if has_date else "stratified_kfold" if target_is_cat else "kfold"
+            cv_folds = 3 if (n_rows < 150 or n_rows >= 50000) else 5
+            split = {"train_pct": 70, "val_pct": 15, "test_pct": 15} if n_rows >= 200 else {"train_pct": 65, "val_pct": 20, "test_pct": 15}
+            if n_rows >= 50000:
+                batch_enabled, batch_size, max_batches = True, 10000, 0
+                algos, depth, min_leaf, l2, subsample = ["ridge", "decision_tree", "random_forest", "gradient_boosting"], 5, 10, 5.0, 0.8
+                optuna_enabled, optuna_trials, timeout_sec = False, 6, 300
+            elif n_rows >= 5000:
+                batch_enabled, batch_size, max_batches = True, 2000, 0
+                algos, depth, min_leaf, l2, subsample = ["ridge", "decision_tree", "random_forest", "gradient_boosting"], 6, 5, 3.0, 0.85
+                optuna_enabled, optuna_trials, timeout_sec = True, 6, 240
+            elif n_rows >= 500:
+                batch_enabled, batch_size, max_batches = False, 5000, 5
+                algos, depth, min_leaf, l2, subsample = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"], 5, 5, 3.0, 0.85
+                optuna_enabled, optuna_trials, timeout_sec = True, 8, 180
+            else:
+                batch_enabled, batch_size, max_batches = False, 5000, 5
+                algos, depth, min_leaf, l2, subsample = ["linear_regression", "ridge", "lasso", "decision_tree"], 4, 4, 5.0, 0.9
+                optuna_enabled, optuna_trials, timeout_sec = True, 10, 120
 
-    latency_ms = max(1, round((time.perf_counter() - t0) * 1000))
-    exec_id = f"exec_{uuid.uuid4().hex[:8]}"
-    db.add(
-        McpExecutionLog(
-            id=exec_id,
-            tool_name=req.tool_name,
-            module=module,
-            execution_mode="direct_backend_service",
-            status="completed",
-            latency_ms=latency_ms,
-            arguments_json=json.dumps(req.arguments),
-            summary=summary,
-        )
-    )
+            reasons = [
+                f"{n_rows:,} rows × {n_cols} cols → {'batch-wise enabled' if batch_enabled else 'single-pass'} (batch_size={batch_size:,}).",
+                f"Validation '{strategy}' ({cv_folds}-fold, {split['train_pct']}/{split['val_pct']}/{split['test_pct']}).",
+                f"Regularization: depth={depth}, min_leaf={min_leaf}, L2={l2}, subsample={subsample}.",
+                f"Optuna {'enabled (' + str(optuna_trials) + ' trials)' if optuna_enabled else 'disabled for 50k+ speed'}.",
+            ]
+            if args.get("training_job_id"):
+                prev = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == args["training_job_id"]).first()
+                if prev and float(prev.generalization_gap or 0) >= 0.18:
+                    depth, min_leaf, l2 = max(3, depth - 2), max(min_leaf, 10), max(l2, 10.0)
+                    reasons.append(f"Tightened regularization from prior gap={prev.generalization_gap:.2f}.")
+
+            result = {
+                "source": "deterministic_rule",
+                "rows": n_rows,
+                "classification": bool(not pd.api.types.is_numeric_dtype(df[target]) or df[target].nunique() == 2),
+                "parameters": {
+                    "algorithms": algos,
+                    "split_strategy": strategy,
+                    "cv_folds": cv_folds,
+                    "train_pct": split["train_pct"],
+                    "val_pct": split["val_pct"],
+                    "test_pct": split["test_pct"],
+                    "batch_enabled": batch_enabled,
+                    "batch_size": batch_size,
+                    "max_batches": max_batches,
+                    "tree_max_depth": depth,
+                    "tree_min_samples_leaf": min_leaf,
+                    "reg_l2_lambda": l2,
+                    "tree_subsample": subsample,
+                    "optuna_enabled": optuna_enabled,
+                    "optuna_trials": optuna_trials,
+                    "timeout_sec": timeout_sec,
+                    "optimization_metric": "r2",
+                },
+                "reasons": reasons,
+            }
+            module = "training_configuration"
+            summary = f"Auto-selected training params for {tbl} ({n_rows:,} rows): batch={batch_enabled}({batch_size}), depth={depth}, optuna={optuna_enabled}"
+        elif req.tool_name in ("diagnose_overfitting", "compare_models_and_select_champion", "recommend_regularization_plan"):
+            job_id = args.get("training_job_id")
+            if not job_id:
+                raise HTTPException(status_code=400, detail="training_job_id is required (no globally latest run fallback).")
+            job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == job_id).first()
+            if not job:
+                raise HTTPException(status_code=404, detail=f"Training job '{job_id}' not found.")
+            models = json.loads(job.payload_json).get("models", [])
+            if req.tool_name == "diagnose_overfitting":
+                model_run_id = args.get("model_run_id")
+                m = next((x for x in models if model_run_id and x.get("runId") == model_run_id), None) or next((x for x in models if not x.get("isBaseline")), None)
+                if not m:
+                    raise HTTPException(status_code=404, detail="No model found in training job.")
+                result = {"training_job_id": job_id, "model_name": m["name"], "model_run_id": m["runId"], "train_r2": m["trainR2"], "cv_r2": m["r2"], "gap": m["generalizationGap"], "health": m["health"], "explanation": m["healthExplanation"]}
+                module = "model_diagnostics"
+                summary = f"Job {job_id} · {m['name']} gap={m['generalizationGap']:.2f} ({m['health']})"
+            elif req.tool_name == "compare_models_and_select_champion":
+                cands = [x for x in models if not x.get("isBaseline")]
+                priority = args.get("priority", "balanced")
+                ranked = sorted(cands, key=lambda x: (x.get("r2", -999) - 0.25 * max(0.0, x.get("generalizationGap", 0))) if priority == "balanced" else x.get("r2", -999), reverse=True)
+                top = ranked[0] if ranked else None
+                if not top:
+                    raise HTTPException(status_code=404, detail="No candidate models found.")
+                result = {"training_job_id": job_id, "priority": priority, "recommended_champion": {"name": top["name"], "r2": top["r2"], "rmse": top["rmse"], "gap": top["generalizationGap"], "health": top["health"]}, "ranking": [{"rank": i + 1, "name": x["name"], "r2": x["r2"], "rmse": x["rmse"], "gap": x["generalizationGap"]} for i, x in enumerate(ranked)]}
+                module = "model_evaluation"
+                summary = f"Ranked {len(ranked)} candidates ({priority}) -> top: {top['name']} (R² {top['r2']:.3f})"
+            else:
+                cands = [x for x in models if not x.get("isBaseline")]
+                top = sorted(cands, key=lambda x: x.get("r2", -999), reverse=True)[0] if cands else None
+                if not top:
+                    raise HTTPException(status_code=404, detail="No candidate models found.")
+                gap, val_r2 = float(top["generalizationGap"]), float(top["r2"])
+                plan = {"preset": "strong", "reg_l2_lambda": 12.0, "tree_max_depth": 4, "tree_min_samples_leaf": 10} if gap >= 0.2 else {"preset": "none", "reg_l2_lambda": 0.5, "tree_max_depth": 10, "tree_min_samples_leaf": 2} if val_r2 < 0.25 and gap < 0.08 else {"preset": "moderate", "reg_l2_lambda": 3.0, "tree_max_depth": 6, "tree_min_samples_leaf": 5}
+                result = {"training_job_id": job_id, "based_on_model": top["name"], "measured_val_r2": val_r2, "measured_gap": gap, "recommended_plan": plan}
+                module = "model_improvement"
+                summary = f"Recommended '{plan['preset']}' regularization (L2={plan['reg_l2_lambda']}, depth={plan['tree_max_depth']})"
+        elif req.tool_name == "llm_explain_and_advise":
+            conn_id, tbl, target = args.get("connection_id"), args.get("table_name"), args.get("target_column")
+            if not conn_id or not tbl or not target:
+                raise HTTPException(status_code=400, detail="connection_id, table_name, and target_column are required.")
+            df = _load_df_from_connection(db, conn_id, args.get("schema_name", "main"), tbl)
+            report = profile_dataframe(df, target_column=target)
+            models = []
+            if args.get("training_job_id"):
+                j = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == args["training_job_id"]).first()
+                if j:
+                    models = [{"name": m["name"], "cv_r2": m["r2"], "rmse": m["rmse"], "gap": m["generalizationGap"], "health": m["health"]} for m in json.loads(j.payload_json).get("models", [])[:5]]
+            q = args.get("question") or "Summarize dataset quality, leakage risks, and next steps to improve model performance."
+            llm_out = ask_llm_with_context(q, {"table": tbl, "target": target, "rows": report["rows"], "quality_score": report["quality_score"], "leakage_findings": report["leakage_findings"], "models": models})
+            exec_mode = llm_out["model"]
+            result = llm_out
+            module = "ai_copilot"
+            summary = f"Live LLM advice via {llm_out['model']} ({llm_out['latency_ms']} ms)"
+        else:
+            raise HTTPException(status_code=404, detail=f"Unknown tool: {req.tool_name}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    lat = max(1, round((time.perf_counter() - t0) * 1000))
+    exec_id = f"{'llm' if req.tool_name == 'llm_explain_and_advise' else 'det'}_{uuid.uuid4().hex[:8]}"
+    db.add(McpExecutionLog(id=exec_id, tool_name=req.tool_name, module=module, execution_mode=exec_mode, status="completed", latency_ms=lat, arguments_json=json.dumps(args), summary=summary))
     db.commit()
-    return {
-        "execution_id": exec_id,
-        "execution_mode": "direct_backend_service",
-        "tool_name": req.tool_name,
-        "latency_ms": latency_ms,
-        "result": result,
-    }
+    return {"summary": summary, "execution_id": exec_id, "execution_mode": exec_mode, "tool_name": req.tool_name, "latency_ms": lat, "result": result}
 
 
 @app.get(f"{settings.api_prefix}/audit-logs")
 def get_audit_logs(db: Session = Depends(get_db)):
     rows = db.query(AuditLogEntry).order_by(AuditLogEntry.created_at.desc()).limit(50).all()
+    return {"logs": [{"id": r.id, "action": r.action, "entityType": r.entity_type, "entityId": r.entity_id, "details": r.details, "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else ""} for r in rows]}
+
+
+class AssociationRulesRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    selected_columns: list[str] = Field(default_factory=list)
+    excluded_columns: list[str] = Field(default_factory=list)
+    min_support: float = Field(0.05, ge=0.01, le=0.9)
+    min_confidence: float = Field(0.35, ge=0.05, le=1.0)
+    min_lift: float = Field(1.05, ge=0.5, le=20.0)
+    max_rules: int = Field(40, ge=5, le=200)
+
+
+@app.get(f"{settings.api_prefix}/automl/capabilities")
+def get_automl_capabilities():
     return {
-        "logs": [
-            {
-                "id": r.id,
-                "actor": r.actor,
-                "action": r.action,
-                "entityType": r.entity_type,
-                "entityId": r.entity_id,
-                "details": r.details,
-                "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M UTC") if r.created_at else "",
-            }
-            for r in rows
-        ]
+        "library_versions": get_library_versions(),
+        "regression": list(SUPPORTED_SKLEARN_REGRESSORS.keys()),
+        "classification": list(SUPPORTED_CLASSIFIERS.keys()),
+        "clustering": list(SUPPORTED_CLUSTERERS.keys()),
+        "anomaly_detection": list(SUPPORTED_ANOMALY_MODELS.keys()),
+        "association_rules": ["apriori"],
+        "serving_mode": settings.serving_deployment_mode,
+        "mlflow_pyfunc_enabled": True,
+        "immutable_snapshots_enabled": True,
+        "holdout_separated_from_serving": True,
     }
+
+
+class ClassificationRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    target_column: str
+    selected_columns: list[str] = Field(default_factory=list)
+    excluded_columns: list[str] = Field(default_factory=list)
+    algorithms: list[str] = Field(default_factory=lambda: ["logistic_regression", "decision_tree", "random_forest", "gradient_boosting"])
+    cv_folds: int = Field(5, ge=2, le=10)
+    test_size: float = Field(0.2, ge=0.1, le=0.4)
+    random_seed: int = 42
+
+
+@app.post(f"{settings.api_prefix}/automl/classification/train")
+def train_classification_endpoint(req: ClassificationRequest, db: Session = Depends(get_db)):
+    try:
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        res = train_classification_suite(
+            df,
+            target_column=req.target_column,
+            selected_columns=req.selected_columns or None,
+            excluded_columns=req.excluded_columns,
+            algorithms=req.algorithms,
+            cv_folds=req.cv_folds,
+            test_size=req.test_size,
+            random_seed=req.random_seed,
+            mlflow_tracking_uri=settings.mlflow_tracking_uri,
+            mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_classification_{req.table_name}",
+        )
+        _audit(db, "classification_trained", "dataset", req.table_name, f"target={req.target_column}, winner={res['models'][0]['name']}")
+        db.commit()
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class ClusteringRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    selected_columns: list[str] = Field(default_factory=list)
+    excluded_columns: list[str] = Field(default_factory=list)
+    algorithms: list[str] = Field(default_factory=lambda: ["kmeans", "minibatch_kmeans", "gmm", "agglomerative", "dbscan"])
+    n_clusters: int = Field(3, ge=2, le=20)
+    random_seed: int = 42
+
+
+@app.post(f"{settings.api_prefix}/automl/clustering/run")
+def run_clustering_endpoint(req: ClusteringRequest, db: Session = Depends(get_db)):
+    try:
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        res = train_clustering_suite(
+            df,
+            selected_columns=req.selected_columns or None,
+            excluded_columns=req.excluded_columns,
+            algorithms=req.algorithms,
+            n_clusters=req.n_clusters,
+            random_seed=req.random_seed,
+        )
+        _audit(db, "clustering_completed", "dataset", req.table_name, f"k={req.n_clusters}, models={len(res['models'])}")
+        db.commit()
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class AnomalyRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    selected_columns: list[str] = Field(default_factory=list)
+    excluded_columns: list[str] = Field(default_factory=list)
+    algorithms: list[str] = Field(default_factory=lambda: ["isolation_forest", "lof", "one_class_svm"])
+    contamination: float = Field(0.05, ge=0.005, le=0.45)
+    random_seed: int = 42
+
+
+@app.post(f"{settings.api_prefix}/automl/anomaly/run")
+def run_anomaly_endpoint(req: AnomalyRequest, db: Session = Depends(get_db)):
+    try:
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        res = train_anomaly_suite(
+            df,
+            selected_columns=req.selected_columns or None,
+            excluded_columns=req.excluded_columns,
+            algorithms=req.algorithms,
+            contamination=req.contamination,
+            random_seed=req.random_seed,
+        )
+        _audit(db, "anomaly_detection_completed", "dataset", req.table_name, f"contamination={req.contamination}")
+        db.commit()
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post(f"{settings.api_prefix}/automl/association-rules")
+def run_association_rules(req: AssociationRulesRequest, db: Session = Depends(get_db)):
+    try:
+        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        cols = [c for c in (req.selected_columns or list(df.columns)) if c in df.columns and c not in req.excluded_columns]
+        res = mine_association_rules(
+            df,
+            selected_columns=cols,
+            min_support=req.min_support,
+            min_confidence=req.min_confidence,
+            min_lift=req.min_lift,
+            max_rules=req.max_rules,
+            mlflow_tracking_uri=settings.mlflow_tracking_uri,
+            mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_association_{req.table_name}",
+            dataset_name=req.table_name,
+            artifact_dir=ARTIFACTS_DIR / f"assoc_{uuid.uuid4().hex[:8]}",
+        )
+        _audit(db, "association_rules_mined", "dataset", req.table_name, f"{res['rules_count']} rules mined via Apriori")
+        db.commit()
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _git_cmd(args: list[str]) -> str:
+    import subprocess
+    proc = subprocess.run(["git", *args], cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=10)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "git command failed")
+    return proc.stdout.strip()
+
+
+@app.get(f"{settings.api_prefix}/registry/git-status")
+def get_git_status():
+    try:
+        branch = _git_cmd(["rev-parse", "--abbrev-ref", "HEAD"])
+        commit = _git_cmd(["rev-parse", "--short", "HEAD"])
+        remote = _git_cmd(["remote", "get-url", "origin"])
+        return {"available": True, "branch": branch, "commit": commit, "remote": remote}
+    except Exception as exc:
+        return {"available": False, "error": str(exc), "branch": "", "commit": "", "remote": ""}
+
+
+class ExportGithubRequest(BaseModel):
+    registered_model_id: str | None = None
+    training_job_id: str | None = None
+    commit_and_push: bool = False
+    commit_message: str = ""
+
+
+@app.post(f"{settings.api_prefix}/registry/export-github")
+def export_model_to_github(req: ExportGithubRequest, db: Session = Depends(get_db)):
+    export_dir = ROOT_DIR / "models" / "exported"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    git_info = get_git_status()
+
+    card: dict[str, Any] = {
+        "exported_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "platform": "ProvAI AutoML",
+        "git_branch": git_info.get("branch", ""),
+        "git_commit": git_info.get("commit", ""),
+        "github_remote": git_info.get("remote", ""),
+    }
+    run_id = ""
+    file_slug = "latest_model"
+
+    if req.registered_model_id:
+        rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == req.registered_model_id).first()
+        if not rm:
+            raise HTTPException(status_code=404, detail="Registered model not found.")
+        run_id = rm.run_id
+        file_slug = f"{re.sub(r'[^a-zA-Z0-9_]+', '_', rm.name)}_{rm.version}"
+        card.update({"model_name": rm.name, "model_version": rm.version, "alias": rm.alias, "experiment_id": rm.experiment_id, "run_id": rm.run_id, "algorithm": rm.algorithm, "dataset_version": rm.dataset_version})
+    elif req.training_job_id:
+        job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
+        if not job:
+            raise HTTPException(status_code=404, detail="Training job not found.")
+        run_id = job.parent_run_id
+        file_slug = f"{re.sub(r'[^a-zA-Z0-9_]+', '_', job.table_name)}_{job.id}"
+        card.update({"job_id": job.id, "table_name": job.table_name, "best_model": job.best_model, "best_r2": job.best_r2, "best_rmse": job.best_rmse, "experiment_id": job.experiment_id, "run_id": job.parent_run_id})
+    else:
+        raise HTTPException(status_code=400, detail="Provide registered_model_id or training_job_id.")
+
+    if run_id:
+        try:
+            client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
+            r = client.get_run(run_id)
+            card["mlflow_metrics"] = {k: round(float(v), 4) for k, v in r.data.metrics.items() if not k.startswith("system/")}
+            card["mlflow_params"] = dict(r.data.params)
+            if git_info.get("available"):
+                try:
+                    client.set_tag(run_id, "mlflow.source.git.commit", git_info["commit"])
+                    client.set_tag(run_id, "mlflow.source.git.branch", git_info["branch"])
+                    client.set_tag(run_id, "mlflow.source.git.repoURL", git_info["remote"])
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    out_path = export_dir / f"{file_slug}.json"
+    out_path.write_text(json.dumps(card, indent=2), encoding="utf-8")
+    rel_path = f"models/exported/{file_slug}.json"
+
+    pushed = False
+    push_note = "Model card exported cleanly (no secrets included). Run the command below or enable Commit & Push to publish."
+    if req.commit_and_push and git_info.get("available"):
+        msg = (req.commit_message or f"Export MLflow model card {file_slug}").replace('"', "")
+        try:
+            _git_cmd(["add", rel_path])
+            _git_cmd(["commit", "-m", msg])
+            _git_cmd(["push", "origin", git_info["branch"] or "main"])
+            pushed = True
+            push_note = f"Committed and pushed ONLY {rel_path} to origin/{git_info['branch']}."
+        except Exception as exc:
+            push_note = f"Exported {rel_path}, but git push reported: {exc}"
+
+    _audit(db, "mlflow_github_export", "model_card", file_slug, f"pushed={pushed} path={rel_path}")
+    db.commit()
+    return {
+        "file_path": rel_path,
+        "git": git_info,
+        "pushed": pushed,
+        "message": push_note,
+        "command": f'git add {rel_path}; git commit -m "Export MLflow model card {file_slug}"; git push origin {git_info.get("branch") or "main"}',
+        "card": card,
+    }
+
+
+# ---------- Real Validation, Preprocessing Preview & ProvAI Conversational Suggestion ----------
+
+def _slog(stage: str, level: str, message: str) -> dict[str, str]:
+    return {
+        "ts": datetime.utcnow().strftime("%H:%M:%S"),
+        "stage": stage,
+        "level": level,
+        "message": message,
+    }
+
+
+class ValidateDatasetRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    selected_columns: list[str] = Field(default_factory=list)
+    target_column: str | None = None
+    excluded_columns: list[str] = Field(default_factory=list)
+    ml_category: str = "regression"
+    corr_method: str = "pearson"
+    corr_threshold: float = 0.85
+
+
+@app.post(f"{settings.api_prefix}/automl/validate")
+def validate_dataset(req: ValidateDatasetRequest, db: Session = Depends(get_db)):
+    t0 = time.perf_counter()
+    logs: list[dict[str, str]] = []
+    checks: list[dict[str, Any]] = []
+    logs.append(_slog("Validation", "INFO", f"Starting real validation on '{req.schema_name}.{req.table_name}' (conn={req.connection_id})"))
+    try:
+        df = _load_df_from_connection(
+            db, req.connection_id, req.schema_name, req.table_name,
+            req.selected_columns or None,
+        )
+    except Exception as exc:
+        logs.append(_slog("Validation", "ERR", f"Failed to load dataset: {exc}"))
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    n_rows, n_cols = int(df.shape[0]), int(df.shape[1])
+    logs.append(_slog("Validation", "OK", f"Loaded {n_rows:,} rows × {n_cols} columns from source."))
+    checks.append({
+        "id": "access",
+        "title": "Dataset accessibility",
+        "detail": f"Loaded '{req.table_name}' with {n_rows:,} rows and {n_cols} columns.",
+        "status": "Pass" if n_rows > 0 else "Blocking",
+    })
+    if n_rows == 0:
+        logs.append(_slog("Validation", "ERR", "Dataset is empty (0 rows)."))
+        return {"checks": checks, "logs": logs, "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)), "report": None, "drift": None}
+
+    target = req.target_column if req.target_column and req.target_column in df.columns else None
+    logs.append(_slog("Validation", "INFO", f"Running statistical profiling (corr={req.corr_method}, threshold={req.corr_threshold})..."))
+    report = profile_dataframe(
+        df,
+        target_column=target or "",
+        corr_method=req.corr_method,
+        excluded_columns=req.excluded_columns,
+        corr_threshold=req.corr_threshold,
+    )
+    qs = report.get("quality_score", {})
+    logs.append(_slog("Validation", "OK", f"Profile complete · Quality score {qs.get('total', 0)}/100 · Missing cells: {report['missing_cells']:,} · Duplicates: {report['duplicates']:,}"))
+
+    if req.ml_category in ("clustering", "anomaly_detection", "association_rules"):
+        checks.append({
+            "id": "target",
+            "title": "Unsupervised target check",
+            "detail": f"No target column required for {req.ml_category.replace('_', ' ')}.",
+            "status": "Pass",
+        })
+        logs.append(_slog("Validation", "INFO", f"Unsupervised mode ({req.ml_category}): skipping target requirement."))
+    elif not target:
+        checks.append({
+            "id": "target",
+            "title": "Target column availability",
+            "detail": "No target column assigned yet. Select target (Y) in Step 4 (Features).",
+            "status": "Warning",
+        })
+        logs.append(_slog("Validation", "WARN", "No target column selected yet — assign Y in Features step."))
+    else:
+        t_miss = int(df[target].isna().sum())
+        t_miss_pct = round((t_miss / max(1, n_rows)) * 100.0, 2)
+        t_uniq = int(df[target].nunique(dropna=True))
+        t_is_num = bool(pd.api.types.is_numeric_dtype(df[target]))
+        checks.append({
+            "id": "target",
+            "title": "Target availability",
+            "detail": f"Target '{target}' has {t_miss:,} missing values ({t_miss_pct}%).",
+            "status": "Warning" if t_miss > 0 else "Pass",
+        })
+        logs.append(_slog("Validation", "WARN" if t_miss > 0 else "OK", f"Target '{target}': dtype={df[target].dtype}, unique={t_uniq:,}, missing={t_miss:,} ({t_miss_pct}%)."))
+        if req.ml_category == "regression" and (not t_is_num or t_uniq <= 2):
+            checks.append({
+                "id": "target_type",
+                "title": "Target matches ML type",
+                "detail": f"'{target}' appears categorical/binary ({t_uniq} unique), while task is Regression. Consider Classification.",
+                "status": "Warning",
+            })
+            logs.append(_slog("Validation", "WARN", f"Target mismatch: '{target}' looks discrete/binary ({t_uniq} unique) for Regression."))
+        elif req.ml_category == "classification" and t_is_num and t_uniq > 25:
+            checks.append({
+                "id": "target_type",
+                "title": "Target matches ML type",
+                "detail": f"'{target}' has {t_uniq:,} numeric unique values, while task is Classification. Consider Regression.",
+                "status": "Warning",
+            })
+            logs.append(_slog("Validation", "WARN", f"Target mismatch: '{target}' has {t_uniq:,} numeric values for Classification."))
+        else:
+            checks.append({
+                "id": "target_type",
+                "title": "Target matches ML type",
+                "detail": f"'{target}' ({df[target].dtype}, {t_uniq:,} unique) fits {req.ml_category}.",
+                "status": "Pass",
+            })
+            logs.append(_slog("Validation", "OK", f"Target '{target}' matches ML category '{req.ml_category}'."))
+
+    checks.append({
+        "id": "sample_size",
+        "title": "Sample size",
+        "detail": f"{n_rows:,} rows loaded ({'sufficient for cross-validation' if n_rows >= 100 else 'recommend >= 100 rows for stable CV'}).",
+        "status": "Warning" if n_rows < 50 else "Pass",
+    })
+    dup_cnt = int(report["duplicates"])
+    checks.append({
+        "id": "duplicates",
+        "title": "Duplicate records",
+        "detail": f"{dup_cnt:,} exact duplicate rows detected ({round((dup_cnt / max(1, n_rows)) * 100, 2)}%)." if dup_cnt > 0 else "No exact duplicate rows detected.",
+        "status": "Warning" if dup_cnt > 0 else "Pass",
+    })
+    if dup_cnt > 0:
+        logs.append(_slog("Validation", "WARN", f"Detected {dup_cnt:,} duplicate rows."))
+
+    const_cnt = int(report["constant_columns"])
+    if const_cnt > 0:
+        const_names = [c["name"] for c in report["column_profiles"] if c.get("unique_count", 0) <= 1]
+        checks.append({
+            "id": "constant_cols",
+            "title": "Constant columns",
+            "detail": f"{const_cnt} constant column(s): {', '.join(const_names[:6])}. Safe to exclude.",
+            "status": "Warning",
+        })
+        logs.append(_slog("Validation", "WARN", f"Constant column(s) found: {', '.join(const_names[:6])}"))
+
+    sensitive = [
+        c["name"] for c in report["column_profiles"]
+        if any(k in c["name"].lower() for k in ("email", "phone", "ssn", "password", "full_name", "first_name", "last_name", "address", "token", "secret"))
+        and c["name"] not in req.excluded_columns
+    ]
+    if sensitive:
+        checks.append({
+            "id": "sensitive",
+            "title": "Sensitive / PII column review",
+            "detail": f"Potential PII not yet excluded: {', '.join(sensitive[:6])}.",
+            "status": "Warning",
+        })
+        logs.append(_slog("Validation", "WARN", f"PII review flagged: {', '.join(sensitive[:6])}"))
+
+    id_cols = [
+        c["name"] for c in report["column_profiles"]
+        if c.get("is_identifier_like") and c["name"] not in req.excluded_columns and c["name"] != target
+    ]
+    if id_cols:
+        checks.append({
+            "id": "id_leakage",
+            "title": "Identifier leakage check",
+            "detail": f"Identifier-like column(s) still included: {', '.join(id_cols[:6])}.",
+            "status": "Warning",
+        })
+        logs.append(_slog("Validation", "WARN", f"Identifier-like column(s) included: {', '.join(id_cols[:6])}"))
+
+    for lf in (report.get("leakage_findings") or [])[:4]:
+        logs.append(_slog("Validation", "WARN" if lf.get("severity") == "High" else "INFO", f"Leakage check: {lf.get('message')}"))
+
+    # Real half-split internal PSI drift check
+    drift_summary = None
+    feat_cols = [c for c in df.columns if c != target and c not in req.excluded_columns][:12]
+    if n_rows >= 20 and feat_cols:
+        logs.append(_slog("Validation", "INFO", f"Computing internal half-split PSI drift across {len(feat_cols)} feature(s)..."))
+        mid = n_rows // 2
+        drift_summary = compute_drift_report(df.iloc[:mid], df.iloc[mid:], feat_cols)
+        drifted = [f["feature"] for f in drift_summary.get("features", []) if f.get("status") == "Drift Detected"]
+        if drifted:
+            checks.append({
+                "id": "drift",
+                "title": "Internal data drift (first half vs second half)",
+                "detail": f"Shift detected in: {', '.join(drifted[:6])}.",
+                "status": "Warning",
+            })
+            logs.append(_slog("Validation", "WARN", f"Internal PSI shift detected in: {', '.join(drifted[:6])}"))
+        else:
+            checks.append({
+                "id": "drift",
+                "title": "Internal data drift (first half vs second half)",
+                "detail": "No significant distribution shift between earlier and later rows.",
+                "status": "Pass",
+            })
+            logs.append(_slog("Validation", "OK", "Internal PSI drift check passed — distributions look consistent."))
+
+    dur_ms = max(1, round((time.perf_counter() - t0) * 1000))
+    pass_n = sum(1 for c in checks if c["status"] == "Pass")
+    warn_n = sum(1 for c in checks if c["status"] == "Warning")
+    blk_n = sum(1 for c in checks if c["status"] == "Blocking")
+    logs.append(_slog("Validation", "OK" if blk_n == 0 else "ERR", f"Validation finished in {dur_ms} ms — {pass_n} pass, {warn_n} warn, {blk_n} blocking."))
+
+    _audit(db, "validation_completed", "dataset", req.connection_id, json.dumps({"table": req.table_name, "pass": pass_n, "warn": warn_n, "blocking": blk_n}))
+    db.commit()
+    return {
+        "checks": checks,
+        "report": report,
+        "drift": drift_summary,
+        "duration_ms": dur_ms,
+        "logs": logs,
+    }
+
+
+class PreprocessPreviewRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    selected_columns: list[str] = Field(default_factory=list)
+    target_column: str | None = None
+    excluded_columns: list[str] = Field(default_factory=list)
+    global_prep: dict[str, Any] = Field(default_factory=dict)
+    feature_eng: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post(f"{settings.api_prefix}/automl/preprocess/preview")
+def preprocess_preview(req: PreprocessPreviewRequest, db: Session = Depends(get_db)):
+    t0 = time.perf_counter()
+    logs: list[dict[str, str]] = []
+    logs.append(_slog("Preprocessing", "INFO", f"Starting real preprocessing preview on '{req.schema_name}.{req.table_name}'..."))
+    try:
+        raw = _load_df_from_connection(
+            db, req.connection_id, req.schema_name, req.table_name,
+            req.selected_columns or None,
+        )
+    except Exception as exc:
+        logs.append(_slog("Preprocessing", "ERR", f"Failed to load dataset: {exc}"))
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Bound preview strictly on giant tables for instant UI feedback while still real
+    sampled = False
+    if len(raw) > 50000:
+        df = raw.sample(n=50000, random_state=42).copy()
+        sampled = True
+        logs.append(_slog("Preprocessing", "INFO", f"Loaded {len(raw):,} rows; running exact preview on 50,000-row sample."))
+    else:
+        df = raw.copy()
+
+    excluded = [c for c in req.excluded_columns if c in df.columns and c != req.target_column]
+    before_rows, before_cols = int(len(raw)), int(raw.shape[1])
+    before_missing = int(df.isna().sum().sum())
+    before_dups = int(df.duplicated().sum())
+
+    logs.append(_slog("Preprocessing", "INFO", f"Raw input: {len(df):,} rows × {df.shape[1]} cols · {before_missing:,} missing cells · {before_dups:,} duplicates."))
+
+    # 1. Exclude selected columns
+    dropped_features: list[str] = []
+    if excluded:
+        df = df.drop(columns=excluded, errors="ignore")
+        dropped_features.extend(excluded)
+        logs.append(_slog("Preprocessing", "OK", f"Excluded {len(excluded)} column(s): {', '.join(excluded[:8])}"))
+
+    gp = req.global_prep or {}
+    fe = req.feature_eng or {}
+
+    # 2. Duplicate removal if enabled
+    if gp.get("removeDuplicates", False) and before_dups > 0:
+        df = df.drop_duplicates()
+        logs.append(_slog("Preprocessing", "OK", f"Removed {before_dups:,} duplicate row(s)."))
+
+    feature_cols = [c for c in df.columns if c != req.target_column]
+    num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
+    cat_cols = [c for c in feature_cols if c not in num_cols]
+
+    # 3. Missing value imputation
+    num_imp = str(gp.get("numericImputation", "median"))
+    cat_imp = str(gp.get("categoricalImputation", "mode"))
+    imputed_num_cells = 0
+    for c in num_cols:
+        miss = int(df[c].isna().sum())
+        if miss > 0 and num_imp != "none":
+            if num_imp == "mean":
+                fill_val = float(df[c].mean())
+            elif num_imp == "constant":
+                fill_val = 0.0
+            else:
+                fill_val = float(df[c].median())
+            df[c] = df[c].fillna(fill_val)
+            imputed_num_cells += miss
+    if imputed_num_cells:
+        logs.append(_slog("Preprocessing", "OK", f"Numeric imputation ({num_imp}): filled {imputed_num_cells:,} missing cell(s)."))
+    elif num_cols:
+        logs.append(_slog("Preprocessing", "INFO", f"Numeric imputation ({num_imp}): 0 missing numeric cells."))
+
+    imputed_cat_cells = 0
+    for c in cat_cols:
+        miss = int(df[c].isna().sum())
+        if miss > 0 and cat_imp != "none":
+            if cat_imp == "constant":
+                fill_val = "Unknown"
+            else:
+                modes = df[c].mode(dropna=True)
+                fill_val = str(modes.iloc[0]) if len(modes) else "Unknown"
+            df[c] = df[c].fillna(fill_val)
+            imputed_cat_cells += miss
+    if imputed_cat_cells:
+        logs.append(_slog("Preprocessing", "OK", f"Categorical imputation ({cat_imp}): filled {imputed_cat_cells:,} missing cell(s)."))
+
+    # 4. Outlier detection & capping preview
+    outlier_method = str(gp.get("outlierHandling", "keep"))
+    capped_values = 0
+    if outlier_method in ("cap", "winsorize", "iqr_cap", "zscore_cap", "trim"):
+        for c in num_cols:
+            s = pd.to_numeric(df[c], errors="coerce")
+            q1, q3 = s.quantile(0.25), s.quantile(0.75)
+            iqr = q3 - q1
+            if pd.notna(iqr) and iqr > 0:
+                lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+                cnt = int(((s < lo) | (s > hi)).sum())
+                if cnt > 0:
+                    df[c] = s.clip(lo, hi)
+                    capped_values += cnt
+        logs.append(_slog("Preprocessing", "OK", f"Outlier treatment ({outlier_method}): capped {capped_values:,} extreme value(s)."))
+    else:
+        logs.append(_slog("Preprocessing", "INFO", f"Outlier policy '{outlier_method}': original numeric values preserved."))
+
+    # 5. Feature engineering
+    created_features: list[str] = []
+    if fe.get("domainDerivedEnabled") and fe.get("domainDerivedMethod") == "missing_count":
+        df["__row_missing_count"] = raw.loc[df.index, feature_cols].isna().sum(axis=1)
+        created_features.append("__row_missing_count")
+        logs.append(_slog("Preprocessing", "OK", "Created derived feature '__row_missing_count'."))
+    elif fe.get("domainDerivedEnabled") and fe.get("domainDerivedMethod") == "row_stats" and len(num_cols) >= 2:
+        df["__num_row_mean"] = df[num_cols].mean(axis=1)
+        df["__num_row_std"] = df[num_cols].std(axis=1).fillna(0.0)
+        created_features.extend(["__num_row_mean", "__num_row_std"])
+        logs.append(_slog("Preprocessing", "OK", "Created derived features '__num_row_mean' and '__num_row_std'."))
+
+    if fe.get("numericalTransformsEnabled") and fe.get("numericalTransformsMethod") not in ("none", "", None):
+        method = str(fe.get("numericalTransformsMethod"))
+        t_cnt = 0
+        for c in num_cols[:6]:
+            s = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+            if method == "log1p" and (s >= 0).all():
+                df[f"{c}_log1p"] = np.log1p(s)
+                created_features.append(f"{c}_log1p")
+                t_cnt += 1
+            elif method == "sqrt" and (s >= 0).all():
+                df[f"{c}_sqrt"] = np.sqrt(s)
+                created_features.append(f"{c}_sqrt")
+                t_cnt += 1
+            elif method == "power_sq":
+                df[f"{c}_sq"] = s ** 2
+                created_features.append(f"{c}_sq")
+                t_cnt += 1
+        logs.append(_slog("Preprocessing", "OK", f"Numerical transform ({method}): created {t_cnt} transformed feature(s)."))
+
+    if fe.get("featureInteractionsEnabled") and fe.get("featureInteractionsMethod") not in ("none", "", None) and len(num_cols) >= 2:
+        a, b = num_cols[0], num_cols[1]
+        df[f"{a}_x_{b}"] = df[a] * df[b]
+        created_features.append(f"{a}_x_{b}")
+        logs.append(_slog("Preprocessing", "OK", f"Feature interaction ({fe.get('featureInteractionsMethod')}): added '{a}_x_{b}'."))
+
+    if fe.get("dateExtractionEnabled") and fe.get("dateExtractionMethod") not in ("none", "", None):
+        dt_added = 0
+        for c in cat_cols:
+            sample = df[c].dropna().astype(str).head(25)
+            if len(sample) >= 5 and sample.str.match(r"^\d{4}-\d{2}-\d{2}").mean() > 0.7:
+                parsed = pd.to_datetime(df[c], errors="coerce")
+                df[f"{c}_year"] = parsed.dt.year
+                df[f"{c}_month"] = parsed.dt.month
+                created_features.extend([f"{c}_year", f"{c}_month"])
+                dt_added += 2
+        if dt_added:
+            logs.append(_slog("Preprocessing", "OK", f"Date extraction: generated {dt_added} calendar column(s)."))
+
+    # 6. Encoding expansion estimate (actual column count)
+    enc_mode = str(gp.get("categoricalEncoding", "onehot"))
+    encoded_cols_added = 0
+    if cat_cols and enc_mode == "onehot":
+        for c in cat_cols:
+            n_u = int(df[c].nunique(dropna=True))
+            if n_u <= 25:
+                encoded_cols_added += max(0, n_u - 1)
+            else:
+                logs.append(_slog("Preprocessing", "INFO", f"High cardinality '{c}' ({n_u} values) will use frequency encoding automatically."))
+        logs.append(_slog("Preprocessing", "OK", f"Categorical encoding ({enc_mode}): estimated +{encoded_cols_added} encoded column(s) during fit."))
+    elif cat_cols:
+        logs.append(_slog("Preprocessing", "INFO", f"Categorical encoding set to '{enc_mode}' for {len(cat_cols)} categorical column(s)."))
+
+    # 7. Scaling note
+    scaling = str(gp.get("scaling", "standard"))
+    logs.append(_slog("Preprocessing", "INFO", f"Numeric scaling ({scaling}) will be fitted strictly inside each training fold (zero leakage)."))
+
+    # 8. Feature selection check
+    if fe.get("featureSelectionEnabled") and fe.get("featureSelectionMethod") == "variance":
+        low_var = [c for c in num_cols if df[c].std(ddof=0) <= 1e-9]
+        if low_var:
+            dropped_features.extend(low_var)
+            logs.append(_slog("Preprocessing", "WARN", f"Variance filter would drop {len(low_var)} constant column(s): {', '.join(low_var[:5])}"))
+
+    after_missing = int(df.isna().sum().sum())
+    after_cols = int(df.shape[1]) + encoded_cols_added
+    dur_ms = max(1, round((time.perf_counter() - t0) * 1000))
+    logs.append(_slog("Preprocessing", "OK", f"Preview ready in {dur_ms} ms — {before_missing:,} → {after_missing:,} missing cells · ~{after_cols} model features."))
+
+    return {
+        "sampled_for_preview": sampled,
+        "duration_ms": dur_ms,
+        "before": {
+            "rows": before_rows,
+            "columns": before_cols,
+            "missing_cells": before_missing,
+            "duplicates": before_dups,
+        },
+        "after": {
+            "rows": int(len(df)),
+            "columns": after_cols,
+            "missing_cells": after_missing,
+            "imputed_cells": imputed_num_cells + imputed_cat_cells,
+            "outliers_capped": capped_values,
+            "encoded_expansion": encoded_cols_added,
+        },
+        "created_features": created_features,
+        "dropped_features": dropped_features,
+        "logs": logs,
+    }
+
+
+class ProvAIChatRequest(BaseModel):
+    connection_id: str
+    schema_name: str = "main"
+    table_name: str
+    selected_columns: list[str] = Field(default_factory=list)
+    target_column: str | None = None
+    excluded_columns: list[str] = Field(default_factory=list)
+    training_job_id: str | None = None
+    question: str
+
+
+@app.post(f"{settings.api_prefix}/provai/chat")
+def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
+    t0 = time.perf_counter()
+    logs: list[dict[str, str]] = []
+    q = req.question.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="Please enter a question or description.")
+
+    logs.append(_slog("ProvAI Suggestion", "INFO", f"Received prompt: \"{q[:100]}\""))
+    try:
+        df = _load_df_from_connection(
+            db, req.connection_id, req.schema_name, req.table_name,
+            req.selected_columns or None,
+        )
+    except Exception as exc:
+        logs.append(_slog("ProvAI Suggestion", "ERR", f"Could not load dataset '{req.table_name}': {exc}"))
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    n_rows, n_cols = int(len(df)), int(df.shape[1])
+    logs.append(_slog("ProvAI Suggestion", "OK", f"Loaded '{req.table_name}' ({n_rows:,} rows × {n_cols} cols)."))
+
+    # Infer target strictly from columns that ACTUALLY exist in df:
+    # 1) Longest matching column name mentioned in user text
+    # 2) Valid explicit target_column passed in request
+    # 3) Last non-ID numeric column (or last non-ID column if none numeric)
+    q_low = q.lower()
+    inferred_target = ""
+    target_source = ""
+    for col in sorted(df.columns, key=len, reverse=True):
+        cl = col.lower()
+        if len(cl) >= 2 and (cl in q_low or cl.replace("_", " ") in q_low):
+            inferred_target = col
+            target_source = "matched from your question"
+            break
+    if not inferred_target and req.target_column and req.target_column in df.columns:
+        inferred_target = req.target_column
+        target_source = "selected target column"
+    if not inferred_target:
+        non_id = [c for c in df.columns if not re.search(r"(^id$|_id$|uuid|email|phone|ssn|password)", c.lower())]
+        num_non_id = [c for c in non_id if pd.api.types.is_numeric_dtype(df[c])]
+        if num_non_id:
+            inferred_target = num_non_id[-1]
+            target_source = "defaulted to last numeric non-ID column"
+        else:
+            inferred_target = non_id[-1] if non_id else df.columns[-1]
+            target_source = "defaulted to last non-ID column"
+    logs.append(_slog("ProvAI Suggestion", "INFO", f"Target column: '{inferred_target}' ({target_source})."))
+
+    report = profile_dataframe(df, target_column=inferred_target, excluded_columns=req.excluded_columns)
+    logs.append(_slog("ProvAI Suggestion", "OK", f"Profiled data · Quality {report['quality_score']['total']}/100 · Missing cells: {report['missing_cells']:,} · Leakage alerts: {len(report['leakage_findings'])}."))
+
+    # Detect IDs / PII to exclude automatically in suggestion
+    auto_exclude = [
+        c["name"] for c in report["column_profiles"]
+        if c["name"] != inferred_target and (
+            c.get("is_identifier_like")
+            or any(k in c["name"].lower() for k in ("email", "phone", "ssn", "password", "token", "secret"))
+            or c.get("unique_count", 0) <= 1
+        )
+    ]
+    merged_exclude = list(dict.fromkeys([*req.excluded_columns, *auto_exclude]))
+    if auto_exclude:
+        logs.append(_slog("ProvAI Suggestion", "WARN", f"Suggest excluding {len(auto_exclude)} ID/PII/constant col(s): {', '.join(auto_exclude[:6])}."))
+
+    # Detect problem type from text + target dtype
+    t_series = df[inferred_target]
+    t_is_num = bool(pd.api.types.is_numeric_dtype(t_series))
+    t_uniq = int(t_series.nunique(dropna=True))
+
+    if re.search(r"\b(anomal|outlier|unusual|fraud)\b", q_low) and not re.search(r"\bpredict\b", q_low):
+        problem_type = "anomaly_detection"
+        paradigm = "unsupervised"
+        algos = ["isolation_forest", "lof", "one_class_svm"]
+        reason = f"Your request focuses on spotting unusual records across {n_rows:,} rows."
+    elif re.search(r"\b(cluster|segment|group)\b", q_low):
+        problem_type = "clustering"
+        paradigm = "unsupervised"
+        algos = ["kmeans", "minibatch_kmeans", "gmm"]
+        reason = f"Your request describes grouping similar rows without needing a target label."
+    elif re.search(r"\b(association|basket|co-occur|apriori)\b", q_low):
+        problem_type = "association_rules"
+        paradigm = "unsupervised"
+        algos = ["apriori"]
+        reason = "Your request asks for frequently co-occurring items/values (Apriori rules)."
+    elif re.search(r"\b(classif|churn|yes/no|binary|category|label)\b", q_low) or (not t_is_num or t_uniq <= 2):
+        problem_type = "classification"
+        paradigm = "supervised"
+        algos = ["logistic_regression", "random_forest", "gradient_boosting"]
+        reason = f"Target '{inferred_target}' is categorical/binary ({t_uniq} unique values) across {n_rows:,} rows."
+    else:
+        problem_type = "regression"
+        paradigm = "supervised"
+        if n_rows >= 50000:
+            algos = ["ridge", "decision_tree", "random_forest", "gradient_boosting"]
+        elif n_rows >= 500:
+            algos = ["linear_regression", "ridge", "decision_tree", "random_forest", "gradient_boosting"]
+        else:
+            algos = ["linear_regression", "ridge", "lasso", "decision_tree"]
+        reason = f"Target '{inferred_target}' is continuous numeric ({t_uniq:,} unique values) across {n_rows:,} rows."
+
+    batch_enabled = bool(n_rows >= 5000)
+    batch_size = 10000 if n_rows >= 50000 else (2000 if n_rows >= 5000 else 5000)
+    cv_folds = 3 if n_rows >= 50000 else 4
+    optuna_enabled = bool(problem_type == "regression" and n_rows < 50000)
+    optuna_trials = 6 if n_rows >= 5000 else 8
+    logs.append(_slog("ProvAI Suggestion", "OK", f"Recommended {problem_type} ({', '.join(algos)}) · batch={batch_enabled} · cv={cv_folds}-fold."))
+
+    # Optional context from an existing training job
+    prev_models: list[dict[str, Any]] = []
+    if req.training_job_id:
+        job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
+        if job:
+            prev_models = [
+                {"name": m.get("name"), "r2": m.get("r2"), "rmse": m.get("rmse"), "gap": m.get("generalizationGap"), "health": m.get("health")}
+                for m in json.loads(job.payload_json).get("models", [])[:5]
+            ]
+
+    # Answer the user's question FIRST using live LLM (metadata only!) with honest deterministic fallback
+    llm_status = get_llm_status()
+    answer = ""
+    source = "deterministic_rule"
+    model_label = "provai-deterministic"
+    if llm_status["configured"]:
+        try:
+            logs.append(_slog("ProvAI Suggestion", "INFO", f"Asking live assistant ({llm_status['provider']}:{llm_status['model']}) using metadata only..."))
+            llm_res = ask_llm_with_context(
+                f"{q}\n\nRespond clearly in 2-4 concise sentences answering the user's question first, then briefly confirm why {problem_type} with {', '.join(algos[:3])} fits.",
+                {
+                    "table": req.table_name,
+                    "rows": n_rows,
+                    "columns": n_cols,
+                    "target_column": inferred_target,
+                    "quality_score": report["quality_score"],
+                    "missing_cells": report["missing_cells"],
+                    "duplicates": report["duplicates"],
+                    "top_associations": report["target_associations"][:5],
+                    "leakage_findings": report["leakage_findings"][:4],
+                    "suggested_problem_type": problem_type,
+                    "suggested_algorithms": algos,
+                    "previous_models": prev_models,
+                },
+            )
+            answer = llm_res["answer"]
+            source = llm_res["model"]
+            model_label = llm_res["model"]
+            logs.append(_slog("ProvAI Suggestion", "OK", f"Answer generated via {model_label} in {llm_res['latency_ms']} ms."))
+        except Exception as exc:
+            logs.append(_slog("ProvAI Suggestion", "WARN", f"Live LLM unavailable ({exc}); using deterministic answer."))
+
+    if not answer:
+        top_assoc = report["target_associations"][:3]
+        assoc_str = ", ".join(f"{a['feature']} ({a['score']:.2f})" for a in top_assoc) if top_assoc else "no strong associations computed"
+        leak_str = f"{len(report['leakage_findings'])} potential leakage alert(s) found." if report["leakage_findings"] else "No high-risk leakage alerts found."
+        answer = (
+            f"Based on '{req.table_name}' ({n_rows:,} rows × {n_cols} columns, quality score {report['quality_score']['total']}/100, "
+            f"{report['missing_cells']:,} missing cells): top associations with '{inferred_target}' are {assoc_str}. {leak_str} "
+            f"For your goal, I suggest {problem_type.replace('_', ' ')} using {', '.join(algos)}."
+        )
+
+    suggestion = {
+        "paradigm": paradigm,
+        "problem_type": problem_type,
+        "target_column": "" if paradigm == "unsupervised" else inferred_target,
+        "excluded_columns": merged_exclude,
+        "recommended_algorithms": algos,
+        "reason": reason,
+        "train_pct": 70,
+        "val_pct": 15,
+        "test_pct": 15,
+        "cv_folds": cv_folds,
+        "batch_enabled": batch_enabled,
+        "batch_size": batch_size,
+        "optuna_enabled": optuna_enabled,
+        "optuna_trials": optuna_trials,
+        "quality_score": report["quality_score"]["total"],
+        "rows": n_rows,
+        "columns": n_cols,
+        "leakage_count": len(report["leakage_findings"]),
+    }
+
+    lat_ms = max(1, round((time.perf_counter() - t0) * 1000))
+    exec_id = f"sug_{uuid.uuid4().hex[:8]}"
+    db.add(McpExecutionLog(
+        id=exec_id,
+        tool_name="provai_suggestion_chat",
+        module="provai_suggestion",
+        execution_mode=model_label,
+        status="completed",
+        latency_ms=lat_ms,
+        arguments_json=json.dumps({"table": req.table_name, "target": inferred_target, "question": q[:200]}),
+        summary=f"Answered prompt & suggested {problem_type} ({', '.join(algos[:3])}) for {req.table_name}",
+    ))
+    db.commit()
+
+    return {
+        "execution_id": exec_id,
+        "answer": answer,
+        "source": source,
+        "model": model_label,
+        "latency_ms": lat_ms,
+        "suggestion": suggestion,
+        "logs": logs,
+    }
+

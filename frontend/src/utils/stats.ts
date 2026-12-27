@@ -446,3 +446,73 @@ export function calculateDataQualityScore(params: {
     readiness: Math.round(readiness),
   };
 }
+
+export interface HalfSplitDriftItem {
+  column: string;
+  kind: 'numeric' | 'categorical';
+  psi: number;
+  status: 'Healthy' | 'Warning' | 'Critical';
+  firstHalfN: number;
+  secondHalfN: number;
+}
+
+/**
+ * Computes real Population Stability Index (PSI) between the first half (older rows)
+ * and second half (newer rows) of the active dataset for each input column.
+ */
+export function computeHalfSplitPSI(rows: DatasetRow[], excludeCols: string[] = []): HalfSplitDriftItem[] {
+  if (rows.length < 16) return [];
+  const mid = Math.floor(rows.length / 2);
+  const first = rows.slice(0, mid);
+  const second = rows.slice(mid);
+  const schema = inferSchemaFromRows(rows);
+  const eps = 1e-4;
+  const results: HalfSplitDriftItem[] = [];
+
+  for (const col of schema) {
+    if (excludeCols.includes(col.name) || col.isPrimaryKey) continue;
+    let psi = 0;
+    let n1 = 0;
+    let n2 = 0;
+    if (col.kind === 'numeric') {
+      const a = first.map((r) => Number(r[col.name])).filter((v) => Number.isFinite(v));
+      const b = second.map((r) => Number(r[col.name])).filter((v) => Number.isFinite(v));
+      n1 = a.length;
+      n2 = b.length;
+      if (n1 < 5 || n2 < 5) continue;
+      const sorted = [...a].sort((x, y) => x - y);
+      const edges = [0, 0.2, 0.4, 0.6, 0.8, 1].map((p) => quantile(sorted, p));
+      for (let i = 0; i < 5; i++) {
+        const lo = edges[i];
+        const hi = edges[i + 1];
+        const c1 = a.filter((v) => (i === 4 ? v >= lo && v <= hi : v >= lo && v < hi)).length;
+        const c2 = b.filter((v) => (i === 4 ? v >= lo && v <= hi : v >= lo && v < hi)).length;
+        const p1 = Math.max(eps, c1 / n1);
+        const p2 = Math.max(eps, c2 / n2);
+        psi += (p2 - p1) * Math.log(p2 / p1);
+      }
+    } else {
+      const a = first.map((r) => r[col.name]).filter((v) => v !== null && v !== undefined && v !== '').map(String);
+      const b = second.map((r) => r[col.name]).filter((v) => v !== null && v !== undefined && v !== '').map(String);
+      n1 = a.length;
+      n2 = b.length;
+      if (n1 < 5 || n2 < 5) continue;
+      const cats = Array.from(new Set([...a, ...b])).slice(0, 30);
+      for (const k of cats) {
+        const p1 = Math.max(eps, a.filter((v) => v === k).length / n1);
+        const p2 = Math.max(eps, b.filter((v) => v === k).length / n2);
+        psi += (p2 - p1) * Math.log(p2 / p1);
+      }
+    }
+    const cleanPsi = Math.max(0, Number(psi.toFixed(4)));
+    results.push({
+      column: col.name,
+      kind: col.kind,
+      psi: cleanPsi,
+      status: cleanPsi >= 0.25 ? 'Critical' : cleanPsi >= 0.1 ? 'Warning' : 'Healthy',
+      firstHalfN: n1,
+      secondHalfN: n2,
+    });
+  }
+  return results.sort((x, y) => y.psi - x.psi);
+}

@@ -22,7 +22,7 @@ import {
   PerformanceInspectTab,
   RunDetailsInspectTab,
 } from './ModelInspectTabs';
-import { cn } from '../../utils/cn';
+import { TrainedModelsTableV2 } from './TrainedModelsTableV2';
 
 export function ModelIntelligenceStep({
   onGoToLifecycle,
@@ -43,6 +43,8 @@ export function ModelIntelligenceStep({
     trainingElapsedMs,
     selectedSchema,
     selectedTable,
+    datasetRows,
+    valPct,
     targetColumn,
     mlCategory,
     setSelectedModelId,
@@ -56,6 +58,8 @@ export function ModelIntelligenceStep({
     isTraining,
     executeRealTraining,
   } = useAutoMLStore();
+
+  const holdoutApprox = Math.max(1, Math.round((datasetRows.length * (valPct || 15)) / 100));
 
   const [healthFilter, setHealthFilter] = useState<'all' | 'overfit' | 'healthy'>('all');
 
@@ -142,17 +146,17 @@ export function ModelIntelligenceStep({
         </div>
       </Card>
 
-      {/* Leaderboard Controls + Table */}
-      <Card className="overflow-hidden">
-        <div className="px-3.5 py-2.5 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 bg-slate-50/50">
-          <div className="text-[11.5px] text-[#64748B]">
-            All candidates use the same dataset version & CV folds. Final holdout test set stays locked until Champion approval.
+      {/* Leaderboard Controls + Trained Models Table V2 */}
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div className="text-[12px] text-[#64748B]">
+            All candidates use the same dataset version &amp; CV folds. Final holdout test set stays locked until Champion approval.
           </div>
           <div className="flex items-center gap-2">
             <select
               value={rankingMetric}
               onChange={(e) => setRankingMetric(e.target.value as typeof rankingMetric)}
-              className="px-2 py-1 border rounded-[6px] text-[11.5px] bg-white"
+              className="px-2.5 py-1.5 border border-[#E2E8F0] rounded-[7px] text-[12px] bg-white"
             >
               <option value="r2">Rank by Validation R²</option>
               <option value="rmse">Rank by RMSE (lower better)</option>
@@ -162,7 +166,7 @@ export function ModelIntelligenceStep({
             <select
               value={healthFilter}
               onChange={(e) => setHealthFilter(e.target.value as typeof healthFilter)}
-              className="px-2 py-1 border rounded-[6px] text-[11.5px] bg-white"
+              className="px-2.5 py-1.5 border border-[#E2E8F0] rounded-[7px] text-[12px] bg-white"
             >
               <option value="all">All health states</option>
               <option value="overfit">Flagged (Overfit / Weak)</option>
@@ -171,84 +175,15 @@ export function ModelIntelligenceStep({
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-[12px]">
-            <thead>
-              <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">
-                <th className="px-3 py-2.5">#</th>
-                <th className="px-3 py-2.5">Model</th>
-                <th className="px-2.5 py-2.5 text-right">Val R²</th>
-                <th className="px-2.5 py-2.5 text-right">RMSE</th>
-                <th className="px-2.5 py-2.5 text-right">MAE</th>
-                <th className="px-2.5 py-2.5 text-right">Train R²</th>
-                <th className="px-2.5 py-2.5 text-right">Eval R²</th>
-                <th className="px-2.5 py-2.5 text-right">Gap</th>
-                <th className="px-2.5 py-2.5 text-right">CV Std</th>
-                <th className="px-2.5 py-2.5">Model Health</th>
-                <th className="px-2.5 py-2.5">Status</th>
-                <th className="px-3 py-2.5 text-right">Time</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sortedModels.map((m, idx) => {
-                const isSelected = m.id === selectedModel.id;
-                const isChamp = championModelId === m.id;
-                return (
-                  <tr
-                    key={m.id}
-                    onClick={() => setSelectedModelId(m.id)}
-                    className={cn(
-                      'border-b last:border-b-0 border-slate-100 cursor-pointer transition-colors',
-                      isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50',
-                      m.isBaseline && 'bg-slate-50/60'
-                    )}
-                  >
-                    <td className="px-3 py-2.5 font-mono font-semibold text-slate-500">{idx + 1}</td>
-                    <td className="px-3 py-2.5">
-                      <div className="flex items-center gap-1.5 font-semibold text-[#0F172A]">
-                        {isChamp && <Trophy className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
-                        <span>{m.name}</span>
-                        {m.isBaseline && <Badge tone="slate">Baseline</Badge>}
-                      </div>
-                      <div className="font-mono text-[10px] text-slate-400">{m.runId}</div>
-                    </td>
-                    <td className={cn('px-2.5 py-2.5 text-right font-mono font-bold tabular-nums', m.r2 < 0 ? 'text-red-600' : 'text-[#2563EB]')}>
-                      {m.r2.toFixed(3)}
-                    </td>
-                    <td className="px-2.5 py-2.5 text-right font-mono tabular-nums">{m.rmse.toFixed(2)}</td>
-                    <td className="px-2.5 py-2.5 text-right font-mono tabular-nums">{m.mae.toFixed(2)}</td>
-                    <td className="px-2.5 py-2.5 text-right font-mono tabular-nums text-slate-600">{m.trainR2.toFixed(2)}</td>
-                    <td className="px-2.5 py-2.5 text-right font-mono tabular-nums text-slate-600">{m.evalR2.toFixed(2)}</td>
-                    <td className={cn('px-2.5 py-2.5 text-right font-mono font-semibold tabular-nums', m.generalizationGap > 0.2 ? 'text-red-600' : 'text-emerald-700')}>
-                      {m.generalizationGap.toFixed(2)}
-                    </td>
-                    <td className="px-2.5 py-2.5 text-right font-mono tabular-nums text-slate-500">±{m.cvStd.toFixed(3)}</td>
-                    <td className="px-2.5 py-2.5">
-                      <Badge
-                        tone={
-                          m.health === 'Healthy Generalization'
-                            ? 'green'
-                            : m.health === 'Below Baseline'
-                              ? 'red'
-                              : 'amber'
-                        }
-                      >
-                        {m.health}
-                      </Badge>
-                    </td>
-                    <td className="px-2.5 py-2.5">
-                      <Badge tone={isChamp ? 'green' : m.approvalStatus === 'Rejected' ? 'red' : 'slate'}>
-                        {isChamp ? 'Champion' : m.approvalStatus}
-                      </Badge>
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono text-slate-500 tabular-nums">{m.durationMs} ms</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </Card>
+        <TrainedModelsTableV2
+          models={sortedModels}
+          selectedModelId={selectedModel.id}
+          championModelId={championModelId}
+          titleLabel={`TRAINED MODELS — ${mlCategory.replace('_', ' ').toUpperCase()}${datasetRows.length > 0 ? ` (VALIDATION ~${holdoutApprox} ROWS)` : ''}`}
+          onSelectModel={setSelectedModelId}
+          onNominateChampion={nominateChampion}
+        />
+      </div>
 
       {/* Dynamic Model Inspection Workspace */}
       <div className="space-y-3">

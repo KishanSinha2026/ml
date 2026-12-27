@@ -78,7 +78,8 @@ export type MLCategory =
   | 'forecasting'
   | 'clustering'
   | 'anomaly_detection'
-  | 'recommendation';
+  | 'recommendation'
+  | 'association_rules';
 
 export type ColumnRole =
   | 'Feature'
@@ -128,6 +129,33 @@ export interface ColumnPrepConfig {
   aiRecommendation: string;
   expectedImpact: string;
   accepted: boolean;
+}
+
+export type NumericTransformFeOption = 'none' | 'log1p' | 'sqrt' | 'power_sq' | 'yeo_johnson';
+export type InteractionFeOption = 'none' | 'products' | 'ratios' | 'poly2';
+export type DateFeOption = 'none' | 'ymd' | 'weekday' | 'full_calendar';
+export type FeatureSelectionFeOption = 'none' | 'variance' | 'correlation_filter' | 'mutual_info' | 'select_k_best';
+export type DomainFeOption = 'none' | 'missing_count' | 'row_stats' | 'custom_ratio';
+
+export interface FeatureEngineeringSettings {
+  numericalTransformsEnabled: boolean;
+  numericalTransformsMethod: NumericTransformFeOption;
+  featureInteractionsEnabled: boolean;
+  featureInteractionsMethod: InteractionFeOption;
+  dateExtractionEnabled: boolean;
+  dateExtractionMethod: DateFeOption;
+  featureSelectionEnabled: boolean;
+  featureSelectionMethod: FeatureSelectionFeOption;
+  domainDerivedEnabled: boolean;
+  domainDerivedMethod: DomainFeOption;
+}
+
+export interface GlobalPreprocessingSettings {
+  numericImputation: 'median' | 'mean' | 'constant' | 'none';
+  categoricalImputation: 'mode' | 'constant' | 'none';
+  categoricalEncoding: 'onehot' | 'ordinal' | 'frequency' | 'none';
+  scaling: 'standard' | 'minmax' | 'robust' | 'maxabs' | 'none';
+  outlierHandling: 'keep' | 'cap' | 'winsorize' | 'trim';
 }
 
 export interface EngineeredFeature {

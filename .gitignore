@@ -1,0 +1,32 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+data/.fernet.key
+data/.secret.key
+
+# Python cache & virtualenvs
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Local runtime DBs, snapshots & MLflow artifacts
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/artifacts/
+data/snapshots/
+mlruns/
+
+# Frontend build output & deps
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log

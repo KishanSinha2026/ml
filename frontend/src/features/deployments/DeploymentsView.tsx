@@ -6,21 +6,36 @@ import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { DeploymentRecord } from '../../types/automl';
 
 export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
-  const { deployments, registeredModels, backendConnected, refreshDeployments, refreshMonitoring } =
+  const { deployments, registeredModels, datasetRows, backendConnected, refreshDeployments, refreshMonitoring } =
     useAutoMLStore();
 
   const [testDep, setTestDep] = useState<DeploymentRecord | null>(null);
-  const [payloadText, setPayloadText] = useState(
-    JSON.stringify(
-      { age: 39, region: 'North', contract_type: 'One Year', monthly_charges: 82.5, support_tickets: 2, churned: 'No' },
-      null,
-      2
-    )
-  );
+  const [payloadText, setPayloadText] = useState('{}');
   const [testOutput, setTestOutput] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const buildPayloadForDeployment = (dep: DeploymentRecord) => {
+    const schemaCols = (dep as DeploymentRecord & { inputSchema?: string[] }).inputSchema || [];
+    const sampleRow = datasetRows[0] || {};
+    const sample: Record<string, unknown> = {};
+    for (const col of schemaCols) {
+      if (col in sampleRow && sampleRow[col] !== null && sampleRow[col] !== undefined) {
+        sample[col] = sampleRow[col];
+      } else {
+        const lower = col.toLowerCase();
+        if (lower.includes('date') || lower.includes('time')) {
+          sample[col] = '05-02-2010';
+        } else if (/(region|type|name|city|state|category|neighborhood|churned|flag_str)/.test(lower)) {
+          sample[col] = 'value';
+        } else {
+          sample[col] = 0;
+        }
+      }
+    }
+    return JSON.stringify(sample, null, 2);
+  };
 
   const handleDeployNew = async () => {
     const model = registeredModels[0];
@@ -139,7 +154,16 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                <Button variant="secondary" size="xs" onClick={() => { setTestDep(dep); setTestOutput(null); setTestError(null); }}>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => {
+                    setTestDep(dep);
+                    setPayloadText(buildPayloadForDeployment(dep));
+                    setTestOutput(null);
+                    setTestError(null);
+                  }}
+                >
                   <Send className="w-3 h-3" /> Test Live Endpoint
                 </Button>
                 {dep.status !== 'Running' ? (
@@ -164,12 +188,26 @@ export function DeploymentsView({ embedded = false }: { embedded?: boolean }) {
         subtitle={testDep?.endpointUrl}
       >
         <div className="space-y-3">
+          {((testDep as (DeploymentRecord & { inputSchema?: string[] }) | null)?.inputSchema?.length ?? 0) > 0 && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Required Input Features
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {((testDep as DeploymentRecord & { inputSchema?: string[] }).inputSchema || []).map((col) => (
+                  <span key={col} className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[11px] text-slate-700">
+                    {col}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           <div>
-            <label className="block text-[11.5px] font-semibold mb-1">JSON Input Payload (validated against fitted schema)</label>
+            <label className="block text-[11.5px] font-semibold mb-1">JSON Input Payload (auto-generated from model schema)</label>
             <textarea
               value={payloadText}
               onChange={(e) => setPayloadText(e.target.value)}
-              rows={8}
+              rows={9}
               className="w-full p-2.5 bg-slate-950 text-blue-100 font-mono text-[11.5px] rounded-[8px]"
             />
           </div>

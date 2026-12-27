@@ -82,7 +82,7 @@ export function RecommendationCard({
           <div className="flex items-center justify-between text-[10.5px] text-slate-500 pt-0.5">
             <span className="inline-flex items-center gap-1 font-mono">
               <Cpu className="w-3 h-3 text-blue-500" />
-              MCP: {rec.mcpTool}
+              ProvAI Suggestion: {rec.mcpTool}
             </span>
             {rec.estimatedCost && <span>Cost: {rec.estimatedCost}</span>}
           </div>
@@ -141,7 +141,7 @@ export function PersistentRecommendationPanel({
           <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
           <span>
             {mcpNote ||
-              'Suggestions come from deterministic checks + MCP orchestration. Every recommendation requires human review.'}
+              'Suggestions come from deterministic checks + ProvAI Suggestion engine. Every recommendation requires human review.'}
           </span>
         </div>
       </div>

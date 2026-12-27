@@ -1,52 +1,97 @@
 import React, { useEffect, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
-  LayoutDashboard,
-  FolderKanban,
-  Database,
+  LayoutGrid,
+  Compass,
   FlaskConical,
-  Cpu,
-  PackageCheck,
-  Rocket,
-  Activity,
-  Server,
-  Settings,
+  Package,
+  Download,
+  ChevronDown,
+  ChevronRight,
+  Menu,
   Bell,
   HelpCircle,
-  ChevronRight,
   Sparkles,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Building2,
   CheckCircle2,
+  Server,
 } from 'lucide-react';
 import { useAutoMLStore } from '../stores/useAutoMLStore';
-import { Badge, Button, Drawer, DemoBadge } from '../components/ui/primitives';
+import { Badge, Button, Drawer } from '../components/ui/primitives';
+import { McpAssistantDrawer } from '../components/McpAssistantDrawer';
 import { cn } from '../utils/cn';
 
-const NAV_ITEMS = [
-  { to: '/', label: 'Overview', icon: LayoutDashboard },
-  { to: '/projects', label: 'AutoML Projects', icon: FolderKanban },
-  { to: '/data-assets', label: 'Data Assets', icon: Database },
-  { to: '/experiments', label: 'Experiments', icon: FlaskConical },
-  { to: '/training-jobs', label: 'Training Jobs', icon: Cpu },
-  { to: '/registry', label: 'Model Registry', icon: PackageCheck },
-  { to: '/deployments', label: 'Deployments', icon: Rocket },
-  { to: '/monitoring', label: 'Monitoring', icon: Activity },
-  { to: '/compute', label: 'Compute', icon: Server },
-  { to: '/settings', label: 'Settings', icon: Settings },
+interface NavGroup {
+  id: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  items: Array<{ to: string; label: string }>;
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    id: 'discover',
+    label: 'Discover',
+    icon: Compass,
+    items: [
+      { to: '/industries', label: 'Explore industries' },
+      { to: '/generic-models', label: 'Generic models' },
+      { to: '/data-assets', label: 'Available data assets' },
+    ],
+  },
+  {
+    id: 'build',
+    label: 'Build',
+    icon: FlaskConical,
+    items: [
+      { to: '/create', label: 'Create experiment' },
+      { to: '/projects', label: 'All experiments' },
+      { to: '/training-jobs', label: 'Training jobs' },
+      { to: '/experiments', label: 'Model comparison' },
+    ],
+  },
+  {
+    id: 'registry',
+    label: 'Registry',
+    icon: Package,
+    items: [
+      { to: '/registry', label: 'Registered models' },
+    ],
+  },
+  {
+    id: 'deploy',
+    label: 'Deploy',
+    icon: Download,
+    items: [
+      { to: '/deployments', label: 'Deployments' },
+      { to: '/monitoring', label: 'Monitoring' },
+    ],
+  },
+  {
+    id: 'system',
+    label: 'System',
+    icon: Server,
+    items: [
+      { to: '/compute', label: 'Compute' },
+      { to: '/settings', label: 'Settings' },
+    ],
+  },
 ];
 
 export function AppLayout({ children }: { children: React.ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
+    discover: true,
+    build: true,
+    registry: true,
+    deploy: true,
+    system: false,
+  });
   const [helpOpen, setHelpOpen] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
 
   const {
-    organization,
-    setOrganization,
-    projectName,
+    modelName,
     mcpTraces,
     aiDrawerOpen,
     setAiDrawerOpen,
@@ -62,147 +107,199 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
 
   const openAlerts = alerts.filter((a) => a.status === 'Open').length;
 
-  const routeLabel = (() => {
-    if (location.pathname.startsWith('/workspace')) return 'AutoML Studio';
-    const found = NAV_ITEMS.find((n) => (n.to === '/' ? location.pathname === '/' : location.pathname.startsWith(n.to)));
-    return found?.label ?? 'Overview';
+  const toggleGroup = (id: string) =>
+    setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  const breadcrumbs = (() => {
+    const p = location.pathname;
+    if (p === '/') return ['AutoML Studio', 'Overview'];
+    if (p.startsWith('/workspace')) return ['AutoML Studio', 'Build', 'Create experiment', modelName || 'Experiment'];
+    if (p.startsWith('/create')) return ['AutoML Studio', 'Build', 'Create experiment'];
+    if (p.startsWith('/projects')) return ['AutoML Studio', 'Build', 'All experiments'];
+    if (p.startsWith('/industries')) return ['AutoML Studio', 'Discover', 'Explore industries'];
+    if (p.startsWith('/generic-models')) return ['AutoML Studio', 'Discover', 'Generic models'];
+    if (p.startsWith('/data-assets')) return ['AutoML Studio', 'Discover', 'Available data assets'];
+    if (p.startsWith('/training-jobs')) return ['AutoML Studio', 'Build', 'Training jobs'];
+    if (p.startsWith('/experiments')) return ['AutoML Studio', 'Build', 'Model comparison'];
+    if (p.startsWith('/registry')) return ['AutoML Studio', 'Registry', 'Registered models'];
+    if (p.startsWith('/deployments')) return ['AutoML Studio', 'Deploy', 'Deployments'];
+    if (p.startsWith('/monitoring')) return ['AutoML Studio', 'Deploy', 'Monitoring'];
+    if (p.startsWith('/compute')) return ['AutoML Studio', 'System', 'Compute'];
+    if (p.startsWith('/settings')) return ['AutoML Studio', 'System', 'Settings'];
+    return ['AutoML Studio'];
   })();
 
   return (
     <div className="min-h-screen flex bg-[#F8FAFC] text-[#0F172A]">
-      {/* Dark Enterprise Sidebar (#0F172A) */}
+      {/* Crisp Light AutoML Studio V2 Sidebar */}
       <aside
         className={cn(
-          'bg-[#0F172A] text-slate-300 flex flex-col shrink-0 sticky top-0 h-screen transition-all duration-150 border-r border-slate-800 z-30',
-          collapsed ? 'w-[60px]' : 'w-[228px]'
+          'bg-white text-[#334155] flex flex-col shrink-0 sticky top-0 h-screen transition-all duration-150 border-r border-[#E2E8F0] z-30',
+          collapsed ? 'w-[58px]' : 'w-[228px]'
         )}
       >
-        <div className="h-[52px] flex items-center justify-between px-3 border-b border-slate-800/80">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 rounded-[7px] bg-[#2563EB] text-white flex items-center justify-center font-bold text-[13px] shrink-0">
-              P
-            </div>
-            {!collapsed && (
-              <div className="min-w-0">
-                <div className="text-[13.5px] font-semibold text-white leading-none truncate">ProvAI AutoML</div>
-                <div className="text-[10px] text-slate-400 mt-0.5 truncate">Enterprise ML Platform</div>
-              </div>
-            )}
-          </div>
+        <div className="h-[52px] flex items-center justify-between px-4 border-b border-[#E2E8F0]">
+          {!collapsed && (
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="text-[15px] font-bold text-[#0F172A] tracking-tight truncate"
+            >
+              AutoML Studio
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setCollapsed((c) => !c)}
-            className="p-1 text-slate-400 hover:text-white rounded"
+            className="p-1.5 text-slate-500 hover:text-[#0F172A] hover:bg-slate-100 rounded-[6px] mx-auto sm:mx-0"
             title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
-            {collapsed ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
+            <Menu className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Primary CTA to jump straight to active AutoML studio */}
-        <div className="p-2.5">
-          <button
-            type="button"
-            onClick={() => navigate('/workspace')}
-            className={cn(
-              'w-full flex items-center justify-center gap-2 bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[12px] font-medium rounded-[7px] py-2 px-2.5 transition-colors',
-              collapsed && 'px-0'
-            )}
-            title="Open AutoML Workspace"
+        <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-1 scrollbar-thin">
+          <NavLink
+            to="/"
+            end
+            className={({ isActive }) =>
+              cn(
+                'flex items-center gap-2.5 px-2.5 py-2 rounded-[7px] text-[13px] font-medium transition-colors',
+                isActive
+                  ? 'bg-[#EEF2FF] text-[#2563EB]'
+                  : 'text-[#334155] hover:bg-slate-100 hover:text-[#0F172A]',
+                collapsed && 'justify-center px-0'
+              )
+            }
+            title="Overview"
           >
-            <Sparkles className="w-3.5 h-3.5 shrink-0" />
-            {!collapsed && <span>Open AutoML Studio</span>}
-          </button>
-        </div>
+            <LayoutGrid className="w-4 h-4 shrink-0" />
+            {!collapsed && <span>Overview</span>}
+          </NavLink>
 
-        <nav className="flex-1 overflow-y-auto px-2 py-1 space-y-0.5 scrollbar-thin">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            return (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                end={item.to === '/'}
-                className={({ isActive }) =>
-                  cn(
-                    'flex items-center gap-2.5 px-2.5 py-2 rounded-[7px] text-[12.5px] font-medium transition-colors',
-                    isActive
-                      ? 'bg-[#1E293B] text-white'
-                      : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60',
-                    collapsed && 'justify-center px-0'
-                  )
-                }
-                title={item.label}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                {!collapsed && <span className="truncate">{item.label}</span>}
-                {!collapsed && item.label === 'Monitoring' && openAlerts > 0 && (
-                  <span className="ml-auto px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-semibold">
-                    {openAlerts}
-                  </span>
-                )}
-              </NavLink>
-            );
-          })}
+          <div className="pt-1 space-y-1">
+            {NAV_GROUPS.map((group) => {
+              const Icon = group.icon;
+              const isOpen = !!openGroups[group.id];
+              return (
+                <div key={group.id}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (collapsed) {
+                        navigate(group.items[0].to);
+                      } else {
+                        toggleGroup(group.id);
+                      }
+                    }}
+                    className={cn(
+                      'w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[7px] text-[13px] font-semibold text-[#0F172A] hover:bg-slate-100 transition-colors',
+                      collapsed && 'justify-center px-0'
+                    )}
+                    title={group.label}
+                  >
+                    <Icon className="w-4 h-4 shrink-0 text-[#334155]" />
+                    {!collapsed && (
+                      <>
+                        <span className="flex-1 text-left truncate">{group.label}</span>
+                        {isOpen ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                        )}
+                      </>
+                    )}
+                  </button>
+
+                  {!collapsed && isOpen && (
+                    <div className="mt-0.5 space-y-0.5 pl-6 pr-1">
+                      {group.items.map((item) => (
+                        <NavLink
+                          key={item.to}
+                          to={item.to}
+                          className={({ isActive }) =>
+                            cn(
+                              'flex items-center justify-between px-2.5 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-colors',
+                              isActive
+                                ? 'bg-[#EEF2FF] text-[#2563EB]'
+                                : 'text-[#475569] hover:bg-slate-100 hover:text-[#0F172A]'
+                            )
+                          }
+                        >
+                          <span className="truncate">{item.label}</span>
+                          {item.label === 'Monitoring' && openAlerts > 0 && (
+                            <span className="px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                              {openAlerts}
+                            </span>
+                          )}
+                        </NavLink>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </nav>
 
-        <div className="p-2.5 border-t border-slate-800/80">
+        <div className="p-3 border-t border-[#E2E8F0]">
           {!collapsed ? (
-            <div className="flex items-center gap-2.5 px-2 py-1.5 rounded-[7px] bg-slate-800/50">
-              <div className="w-7 h-7 rounded-full bg-blue-600 text-white text-[11px] font-semibold flex items-center justify-center shrink-0">
-                PS
-              </div>
-              <div className="min-w-0">
-                <div className="text-[12px] font-medium text-white truncate">Prateek Sharma</div>
-                <div className="text-[10.5px] text-slate-400 truncate">Principal ML Lead</div>
-              </div>
+            <div className="flex items-center gap-2 text-[11px]">
+              <span
+                className={cn(
+                  'w-2 h-2 rounded-full shrink-0',
+                  backendConnected ? 'bg-[#16A34A]' : 'bg-[#DC2626]'
+                )}
+              />
+              <span className="text-[#64748B] truncate">
+                {backendConnected
+                  ? `API Live · ${backendHealth?.mlflow?.available ? 'MLflow Connected' : 'Local Engine'}`
+                  : 'Backend Offline'}
+              </span>
             </div>
           ) : (
-            <div className="w-7 h-7 mx-auto rounded-full bg-blue-600 text-white text-[11px] font-semibold flex items-center justify-center">
-              PS
-            </div>
+            <div
+              className={cn(
+                'w-2.5 h-2.5 rounded-full mx-auto',
+                backendConnected ? 'bg-[#16A34A]' : 'bg-[#DC2626]'
+              )}
+              title={backendConnected ? 'Backend Connected' : 'Backend Offline'}
+            />
           )}
         </div>
       </aside>
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Global Header */}
-        <header className="h-[52px] bg-white border-b border-[#E2E8F0] px-4 flex items-center justify-between gap-3 sticky top-0 z-20">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex items-center gap-1.5 text-[12px] text-[#64748B] shrink-0">
-              <Building2 className="w-3.5 h-3.5 text-slate-400" />
-              <select
-                value={organization}
-                onChange={(e) => setOrganization(e.target.value)}
-                className="bg-transparent font-medium text-[#0F172A] focus:outline-none cursor-pointer max-w-[190px] truncate"
-              >
-                <option>Acme Enterprise Analytics</option>
-                <option>FinServ Risk Group</option>
-                <option>Retail Growth Labs</option>
-              </select>
-            </div>
-            <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" />
-            <button
-              type="button"
-              onClick={() => navigate('/projects')}
-              className="text-[12px] font-medium text-[#0F172A] hover:text-[#2563EB] truncate max-w-[200px]"
-            >
-              {projectName}
-            </button>
-            <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" />
-            <span className="text-[12px] text-[#64748B] truncate">{routeLabel}</span>
+        {/* Global Breadcrumb Header */}
+        <header className="h-[52px] bg-white border-b border-[#E2E8F0] px-5 flex items-center justify-between gap-3 sticky top-0 z-20">
+          <div className="flex items-center gap-1.5 min-w-0 text-[12.5px]">
+            {breadcrumbs.map((crumb, idx) => (
+              <React.Fragment key={`${crumb}-${idx}`}>
+                {idx > 0 && <span className="text-slate-300 px-0.5">/</span>}
+                <span
+                  className={cn(
+                    'truncate',
+                    idx === breadcrumbs.length - 1
+                      ? 'font-semibold text-[#0F172A]'
+                      : 'text-[#64748B]'
+                  )}
+                >
+                  {crumb}
+                </span>
+              </React.Fragment>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
             {backendConnected ? (
               <Badge tone="green">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                Live Backend · {backendHealth?.mlflow?.available ? 'MLflow Ready' : 'Sklearn Ready'}
+                Live Backend{backendHealth?.mlflow?.available ? ' · MLflow' : ''}
               </Badge>
             ) : (
-              <DemoBadge />
+              <Badge tone="red">Backend Offline</Badge>
             )}
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
             <Button
               variant="outline"
               size="xs"
@@ -210,7 +307,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
               className="gap-1"
             >
               <Sparkles className="w-3 h-3" />
-              MCP Trace ({mcpTraces.length})
+              ProvAI Suggestion ({mcpTraces.length})
             </Button>
             <button
               type="button"
@@ -227,72 +324,46 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => setHelpOpen(true)}
               className="p-1.5 rounded-[7px] text-[#64748B] hover:bg-slate-100 hover:text-[#0F172A]"
-              title="Architecture & Demo Mode Help"
+              title="Platform Guide"
             >
               <HelpCircle className="w-4 h-4" />
             </button>
+            <span className="hidden md:inline text-[12px] text-[#64748B] pl-1 border-l border-[#E2E8F0]">
+              Workspace Operator
+            </span>
           </div>
         </header>
 
-        <main className="flex-1 min-w-0">{children}</main>
+        <main className="flex-1 min-w-0 flex flex-col">{children}</main>
       </div>
 
-      {/* MCP Tool Execution Trace Drawer */}
-      <Drawer
-        open={aiDrawerOpen}
-        onClose={() => setAiDrawerOpen(false)}
-        title="MCP Orchestration & Tool Trace"
-        subtitle="Steps 1–2 use REST APIs · Steps 3–9 invoke deterministic Python services via MCP"
-        width="w-[460px]"
-      >
-        <div className="space-y-2.5">
-          <div className="bg-blue-50/70 border border-blue-200 rounded-[8px] p-2.5 text-[11.5px] text-blue-900">
-            <strong>Security Guardrail:</strong> No raw enterprise rows or database credentials are transmitted to external LLMs. Only approved metadata, aggregates, and typed tool schemas cross the MCP boundary.
-          </div>
-          {mcpTraces.map((tr) => (
-            <div key={tr.id} className="border border-[#E2E8F0] rounded-[8px] p-2.5 bg-white">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-[11.5px] font-semibold text-[#0F172A]">{tr.toolName}</span>
-                <div className="flex items-center gap-1.5">
-                  <Badge tone={tr.status === 'warning' ? 'amber' : tr.status === 'running' ? 'blue' : 'green'}>
-                    {tr.status}
-                  </Badge>
-                  <span className="text-[10.5px] text-slate-500 tabular-nums">{tr.latencyMs} ms</span>
-                </div>
-              </div>
-              <p className="text-[11.5px] text-[#64748B] mt-1">{tr.summary}</p>
-              <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mt-1.5">
-                <span>module: {tr.module}</span>
-                <span>{tr.executionId} · {tr.timestamp}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-      </Drawer>
+      {/* Interactive MCP Tools & Live Groq/Grok AI Copilot Drawer */}
+      <McpAssistantDrawer open={aiDrawerOpen} onClose={() => setAiDrawerOpen(false)} />
 
       {/* Help Drawer */}
       <Drawer
         open={helpOpen}
         onClose={() => setHelpOpen(false)}
-        title="ProvAI AutoML — Phase 1 Guide"
-        subtitle="Interactive UI Prototype with Synthetic Demo Data"
+        title="ProvAI AutoML Studio Guide"
+        subtitle="9-Step CSV-First Enterprise AutoML Workflow"
       >
         <div className="space-y-3 text-[12.5px] text-slate-700">
           <p>
-            This Phase 1 build implements the complete 9-stage enterprise AutoML workflow grouped into <strong>5 Workspaces</strong>:
+            Follow the 9-step experiment wizard powered by live FastAPI, MLflow, Optuna, and Groq LLM services:
           </p>
-          <ul className="space-y-1.5 pl-4 list-disc">
-            <li><strong>Data Setup (Steps 1–3):</strong> Database Connectors (REST), Schema & Table Explorer + Join Builder (REST), and Model Configuration (MCP).</li>
-            <li><strong>Data Intelligence (Step 4):</strong> Unified EDA, Correlation Heatmap + VIF + Leakage Detection, Preprocessing, and Feature Engineering.</li>
-            <li><strong>Training Studio (Steps 5–6):</strong> Quick/Guided/Advanced config, Split visual, Optuna tuning, and live runner simulation.</li>
-            <li><strong>Model Intelligence (Step 7):</strong> Interactive Leaderboard, Model Health (Underfitting/Overfitting), Bias–Variance, Explainability, Improvement Engine, and Champion Selection.</li>
-            <li><strong>Model Lifecycle (Steps 8–9):</strong> MLflow-style Registry & Approvals, REST/Batch Deployments, and Evidently-style Drift Monitoring.</li>
-          </ul>
-          <div className="bg-amber-50 border border-amber-200 rounded-[8px] p-2.5 text-[12px] text-amber-900">
-            <strong>Transparency Notice:</strong> EDA distributions, correlation matrices, VIF scores, and preprocessing previews are dynamically computed in-browser from a deterministic 600-row synthetic <code>sales.customers</code> dataset. Initial leaderboard metrics reflect the explicitly supplied demonstration figures.
-          </div>
-          <div className="flex items-center gap-2 text-emerald-700 text-[12px] font-medium">
-            <CheckCircle2 className="w-4 h-4" /> All selections persist immediately in session state.
+          <ol className="space-y-1.5 pl-4 list-decimal">
+            <li><strong>Details:</strong> Name your experiment, project, ML category, and tags.</li>
+            <li><strong>Source:</strong> Upload a CSV file directly into the database (or pick an existing uploaded table).</li>
+            <li><strong>Validation:</strong> Inspect real quality checks, distributions, correlations, half-split PSI data drift, and column flags.</li>
+            <li><strong>Features:</strong> Assign target (Y), input features (X), or Skip after validating your data.</li>
+            <li><strong>Preprocessing:</strong> Configure numeric/categorical imputation, encoding, scaling, outlier handling, and feature engineering options with dropdown selectors.</li>
+            <li><strong>Training:</strong> Select algorithms, split/CV ratios, regularization, Optuna trials, and run live training.</li>
+            <li><strong>Evaluation:</strong> Inspect leaderboard, Model Health, Bias–Variance, Explainability, Improvement Plan, and Champion selection.</li>
+            <li><strong>Governance:</strong> Register & promote versions in the live MLflow Model Registry.</li>
+            <li><strong>Review:</strong> Review final configuration, holdout evaluation, and launch deployment/monitoring.</li>
+          </ol>
+          <div className="flex items-center gap-2 text-emerald-700 text-[12px] font-medium pt-2">
+            <CheckCircle2 className="w-4 h-4" /> Zero fake metrics or silent mock fallbacks.
           </div>
         </div>
       </Drawer>

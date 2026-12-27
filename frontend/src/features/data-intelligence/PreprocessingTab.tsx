@@ -16,6 +16,7 @@ export function PreprocessingTab() {
   const {
     datasetRows,
     mlCategory,
+    targetColumn,
     prepConfigs,
     removeDuplicates,
     imbalanceMethod,
@@ -38,7 +39,7 @@ export function PreprocessingTab() {
     let rowsAffected = removeDuplicates ? 3 : 0;
 
     for (const meta of schemaCols) {
-      if (meta.name === 'tenure_months') continue;
+      if (meta.name === targetColumn) continue;
       const cfg = prepConfigs[meta.name];
       const miss = datasetRows.filter((r) => r[meta.name] === null || r[meta.name] === undefined).length;
       missingBefore += miss;
@@ -69,7 +70,7 @@ export function PreprocessingTab() {
     }
 
     const activeRawCols = schemaCols.filter(
-      (c) => c.name !== 'tenure_months' && !excludedColumns.includes(c.name)
+      (c) => c.name !== targetColumn && !excludedColumns.includes(c.name)
     ).length;
 
     return {

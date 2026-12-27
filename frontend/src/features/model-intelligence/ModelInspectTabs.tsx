@@ -20,7 +20,6 @@ import { Badge, Button, Card, DemoBadge, InfoBanner, MetricTile } from '../../co
 import { RecommendationCard } from '../../components/RecommendationPanel';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { ModelCandidateResult } from '../../types/automl';
-import { DEMO_DATASET_ROWS } from '../../services/mockDataset';
 import { cn, formatNumber } from '../../utils/cn';
 
 export function PerformanceInspectTab({ model }: { model: ModelCandidateResult }) {
@@ -374,9 +373,12 @@ export function ExplainabilityInspectTab({ model }: { model: ModelCandidateResul
     }))
     .sort((a, b) => b.val - a.val);
 
-  const sampleRow = DEMO_DATASET_ROWS[rowIdx] || DEMO_DATASET_ROWS[0];
-  const actual = Number(sampleRow.tenure_months ?? 30);
-  const predicted = model.isBaseline ? 30.0 : Number((actual - 4.2 + (rowIdx % 5) * 1.8).toFixed(1));
+  const { datasetRows, targetColumn } = useAutoMLStore();
+  const realPts = model.predictionPoints || [];
+  const samplePt = realPts[Math.min(rowIdx, Math.max(0, realPts.length - 1))];
+  const sampleRow = datasetRows[rowIdx] || datasetRows[0] || {};
+  const actual = samplePt ? samplePt.actual : (targetColumn ? Number(sampleRow[targetColumn] ?? NaN) : NaN);
+  const predicted = samplePt ? samplePt.predicted : NaN;
 
   return (
     <div className="space-y-4">
@@ -445,8 +447,8 @@ export function ExplainabilityInspectTab({ model }: { model: ModelCandidateResul
                 onChange={(e) => setRowIdx(Number(e.target.value))}
                 className="px-2 py-1 border rounded text-[11px] font-mono bg-white"
               >
-                {[0, 4, 9, 15, 22].map((i) => (
-                  <option key={i} value={i}>Row #{i + 1} ({String(DEMO_DATASET_ROWS[i]?.customer_id)})</option>
+                {(model.predictionPoints?.length ? model.predictionPoints.slice(0, 8) : datasetRows.slice(0, 5)).map((_, i) => (
+                  <option key={i} value={i}>Row #{i + 1}</option>
                 ))}
               </select>
             </div>
@@ -454,26 +456,27 @@ export function ExplainabilityInspectTab({ model }: { model: ModelCandidateResul
             <div className="grid grid-cols-3 gap-2 text-center">
               <div className="bg-slate-50 border rounded-[7px] p-2">
                 <div className="text-[10px] text-slate-500">Actual</div>
-                <div className="font-mono font-bold text-[15px]">{actual}</div>
+                <div className="font-mono font-bold text-[15px]">{Number.isFinite(actual) ? actual.toFixed(2) : '—'}</div>
               </div>
               <div className="bg-blue-50 border border-blue-200 rounded-[7px] p-2">
                 <div className="text-[10px] text-blue-700">Predicted</div>
-                <div className="font-mono font-bold text-[15px] text-blue-700">{predicted}</div>
+                <div className="font-mono font-bold text-[15px] text-blue-700">{Number.isFinite(predicted) ? predicted.toFixed(2) : '—'}</div>
               </div>
               <div className="bg-amber-50 border border-amber-200 rounded-[7px] p-2">
                 <div className="text-[10px] text-amber-800">Error</div>
-                <div className="font-mono font-bold text-[15px] text-amber-800">{(actual - predicted).toFixed(1)}</div>
+                <div className="font-mono font-bold text-[15px] text-amber-800">{Number.isFinite(actual) && Number.isFinite(predicted) ? (actual - predicted).toFixed(2) : '—'}</div>
               </div>
             </div>
 
             <div className="space-y-1.5 text-[11.5px] border-t border-slate-100 pt-2">
               {Object.entries(sampleRow)
-                .filter(([k]) => k !== 'tenure_months')
+                .filter(([k]) => k !== targetColumn)
+                .slice(0, 10)
                 .map(([k, v]) => (
                   <div key={k} className="flex justify-between font-mono">
                     <span className="text-slate-500">{k}</span>
                     <span className="font-medium text-[#0F172A]">
-                      {k === 'customer_id' ? 'CUST-•••••' : v === null ? 'NULL' : String(v)}
+                      {v === null || v === undefined ? 'NULL' : String(v)}
                     </span>
                   </div>
                 ))}
@@ -489,8 +492,7 @@ export function ExplainabilityInspectTab({ model }: { model: ModelCandidateResul
 }
 
 export function DiagnosticsInspectTab({ model }: { model: ModelCandidateResult }) {
-  const { biasVarianceIterations, setBiasVarianceIterations } = useAutoMLStore();
-  const [running, setRunning] = useState(false);
+  const { biasVarianceIterations, setBiasVarianceIterations, backendConnected, executeRealTraining, isTraining } = useAutoMLStore();
 
   const retrainSpread = (model.retrainSpread || []).map((item) => ({
     iter: item.iter,
@@ -499,8 +501,9 @@ export function DiagnosticsInspectTab({ model }: { model: ModelCandidateResult }
   }));
 
   const rerunBV = () => {
-    setRunning(true);
-    setTimeout(() => setRunning(false), 500);
+    if (backendConnected) {
+      executeRealTraining(`Bias-Variance Re-analysis (${biasVarianceIterations} retrains)`);
+    }
   };
 
   return (
@@ -520,8 +523,8 @@ export function DiagnosticsInspectTab({ model }: { model: ModelCandidateResult }
             onChange={(e) => setBiasVarianceIterations(Number(e.target.value))}
             className="w-14 px-2 py-1 border rounded-[6px] font-mono text-center"
           />
-          <Button variant="secondary" size="xs" onClick={rerunBV}>
-            <RefreshCw className={cn('w-3 h-3', running && 'animate-spin')} /> Run Analysis
+          <Button variant="secondary" size="xs" disabled={!backendConnected || isTraining} onClick={rerunBV}>
+            <RefreshCw className={cn('w-3 h-3', isTraining && 'animate-spin')} /> Run Analysis
           </Button>
         </div>
       </Card>

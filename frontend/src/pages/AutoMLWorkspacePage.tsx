@@ -1,136 +1,300 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { api } from '../services/apiClient';
+import { TrainingChat } from './TrainingChat';
 import { useNavigate } from 'react-router-dom';
-import { Save, X, Check, ChevronRight } from 'lucide-react';
+import { Check, AlertTriangle } from 'lucide-react';
 import { Badge, Button, TabsBar } from '../components/ui/primitives';
 import { useAutoMLStore } from '../stores/useAutoMLStore';
 import type { WorkflowStageId, WorkspaceId } from '../types/automl';
-import { DataConnectorStep } from '../features/connections/DataConnectorStep';
-import { SchemaTableStep } from '../features/datasets/SchemaTableStep';
-import { ModelConfigStep } from '../features/automl/ModelConfigStep';
-import { DataIntelligenceStep } from '../features/data-intelligence/DataIntelligenceStep';
+import { DetailsStepV2 } from '../features/wizard/DetailsStepV2';
+import { UploadCsvSourceStepV2 } from '../features/wizard/UploadCsvSourceStepV2';
+import { ValidationStepV2 } from '../features/wizard/ValidationStepV2';
+import { FeaturesStepV2 } from '../features/wizard/FeaturesStepV2';
+import { PreprocessingStepV2 } from '../features/wizard/PreprocessingStepV2';
+import { ReviewStepV2 } from '../features/wizard/ReviewStepV2';
 import { TrainingConfigStep } from '../features/training/TrainingConfigStep';
 import { ModelTrainingStep } from '../features/training/ModelTrainingStep';
 import { ModelIntelligenceStep } from '../features/model-intelligence/ModelIntelligenceStep';
 import { ModelRegistryView } from '../features/registry/ModelRegistryView';
-import { DeploymentsView } from '../features/deployments/DeploymentsView';
-import { MonitoringView } from '../features/monitoring/MonitoringView';
 import { cn } from '../utils/cn';
+import { inferSchemaFromRows } from '../utils/stats';
 
-const WORKSPACES: Array<{ id: WorkspaceId; label: string; stages: WorkflowStageId[]; defaultStage: WorkflowStageId }> = [
-  { id: 'data-setup', label: '1. Data Setup', stages: [1, 2, 3], defaultStage: 1 },
-  { id: 'data-intelligence', label: '2. Data Intelligence', stages: [4], defaultStage: 4 },
-  { id: 'training-studio', label: '3. Training Studio', stages: [5, 6], defaultStage: 5 },
-  { id: 'model-intelligence', label: '4. Model Intelligence', stages: [7], defaultStage: 7 },
-  { id: 'model-lifecycle', label: '5. Model Lifecycle', stages: [8, 9], defaultStage: 8 },
+const STAGES: Array<{ id: WorkflowStageId; label: string; workspace: WorkspaceId }> = [
+  { id: 1, label: 'Details', workspace: 'data-setup' },
+  { id: 2, label: 'Source', workspace: 'data-setup' },
+  { id: 3, label: 'Validation', workspace: 'data-intelligence' },
+  { id: 4, label: 'Features', workspace: 'data-intelligence' },
+  { id: 5, label: 'Preprocessing', workspace: 'data-intelligence' },
+  { id: 6, label: 'Training', workspace: 'training-studio' },
+  { id: 7, label: 'Evaluation', workspace: 'model-intelligence' },
+  { id: 8, label: 'Governance', workspace: 'model-lifecycle' },
+  { id: 9, label: 'Review', workspace: 'model-lifecycle' },
 ];
 
-const STAGES: Array<{ id: WorkflowStageId; label: string; workspace: WorkspaceId; mode: 'REST' | 'MCP' }> = [
-  { id: 1, label: 'Data Connector', workspace: 'data-setup', mode: 'REST' },
-  { id: 2, label: 'Schema & Table', workspace: 'data-setup', mode: 'REST' },
-  { id: 3, label: 'Model Config', workspace: 'data-setup', mode: 'MCP' },
-  { id: 4, label: 'Data Intelligence', workspace: 'data-intelligence', mode: 'MCP' },
-  { id: 5, label: 'Training Config', workspace: 'training-studio', mode: 'MCP' },
-  { id: 6, label: 'Model Training', workspace: 'training-studio', mode: 'MCP' },
-  { id: 7, label: 'Model Intelligence', workspace: 'model-intelligence', mode: 'MCP' },
-  { id: 8, label: 'Registry & Deploy', workspace: 'model-lifecycle', mode: 'MCP' },
-  { id: 9, label: 'Monitoring', workspace: 'model-lifecycle', mode: 'MCP' },
-];
+const METRIC_LABELS: Record<string, string> = {
+  r2: 'R²',
+  rmse: 'RMSE',
+  mae: 'MAE',
+  neg_mse: 'Neg MSE',
+};
 
 export function AutoMLWorkspacePage() {
   const navigate = useNavigate();
   const {
-    projectName,
-    selectedSchema,
+    modelName,
     selectedTable,
-    datasetVersion,
+    datasetRows,
     mlCategory,
+    paradigm,
     targetColumn,
+    excludedColumns,
+    selectedAlgorithms,
+    optimizationMetric,
+    computeProfile,
+    customCpus,
+    customMemoryGb,
     workflowStatus,
     draftSavedAt,
     activeStage,
+    isTraining,
+    trainingRunComplete,
     setWorkspaceAndStage,
     saveDraft,
-    connections,
-    selectedConnectionId,
     backendConnected,
     executeRealTraining,
   } = useAutoMLStore();
 
-  const [lifecycleTab, setLifecycleTab] = useState<'registry' | 'deployments'>('registry');
-  const conn = connections.find((c) => c.id === selectedConnectionId) || connections[0];
+  const [trainingSubTab, setTrainingSubTab] = useState<'configure' | 'runner'>('configure');
+
+  const [chat, setChat] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [logFilter, setLogFilter] = useState<'all' | 'Validation' | 'Preprocessing' | 'Training' | 'Evaluation'>('all');
+  const {
+    trainingLogs,
+    stepLogs,
+    addStepLogs,
+    clearStepLogs,
+    lastTrainError,
+    activeJobId,
+    activeJobStatus,
+    leaderboardModels,
+    finalTestMetrics,
+  } = useAutoMLStore();
+
+  const log = (message: string, stageOverride?: string, level: 'INFO' | 'OK' | 'WARN' | 'ERR' = 'INFO') => {
+    addStepLogs([{ stage: stageOverride || STAGES[activeStage - 1].label, level, message }]);
+  };
+
+  // Automatically log real Evaluation summary when leaderboard loads
+  useEffect(() => {
+    if (leaderboardModels.length > 0 && activeStage === 7) {
+      const top = leaderboardModels.find((m) => !m.isBaseline) || leaderboardModels[0];
+      if (top) {
+        addStepLogs([
+          {
+            stage: 'Evaluation',
+            level: 'OK',
+            message: `Evaluated ${leaderboardModels.length} model(s) — top candidate: ${top.name} (CV R² ${top.r2.toFixed(3)}, RMSE ${top.rmse.toFixed(2)}, Gap ${top.generalizationGap.toFixed(2)}, Health: ${top.health}).`,
+          },
+        ]);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeStage, leaderboardModels.length]);
+
+  useEffect(() => {
+    if (finalTestMetrics) {
+      addStepLogs([
+        {
+          stage: 'Evaluation',
+          level: 'OK',
+          message: `Locked holdout evaluation complete (${finalTestMetrics.n_rows ?? '?'} rows): R² ${finalTestMetrics.r2.toFixed(3)}, RMSE ${finalTestMetrics.rmse.toFixed(2)}, MAE ${finalTestMetrics.mae.toFixed(2)}.`,
+        },
+      ]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [finalTestMetrics?.r2, finalTestMetrics?.rmse]);
+
+  // Combine stepLogs + real trainingLogs into a unified right-side stream
+  const unifiedLogs = useMemo(() => {
+    const trainEntries = trainingLogs.map((line, i) => {
+      const m = line.match(/^\[(\d{2}:\d{2}:\d{2})\]\s*(?:\[([^\]]+)\]\s*)?(.*)$/);
+      return {
+        id: `train-${i}`,
+        ts: m ? m[1] : '',
+        stage: 'Training',
+        level: /fail|error|cancel/i.test(line) ? 'ERR' : /warn|timeout/i.test(line) ? 'WARN' : /complete|done|best|champion|saved/i.test(line) ? 'OK' : 'INFO',
+        message: m ? `${m[2] ? `[${m[2]}] ` : ''}${m[3]}` : line,
+      };
+    });
+    const all = [...stepLogs, ...trainEntries];
+    if (logFilter === 'all') return all;
+    return all.filter((l) => l.stage.toLowerCase().includes(logFilter.toLowerCase()));
+  }, [stepLogs, trainingLogs, logFilter]);
+
+  useEffect(() => useAutoMLStore.subscribe((now, before) => {
+    if (now.selectedTable !== before.selectedTable && now.selectedTable) {
+      now.addStepLogs([{ stage: 'Source', level: 'OK', message: `Dataset selected: ${now.selectedTable} (${now.datasetRows.length} rows)` }]);
+    }
+    if (now.targetColumn !== before.targetColumn && now.targetColumn) {
+      now.addStepLogs([{ stage: 'Features', level: 'INFO', message: `Target (Y) set to: ${now.targetColumn}` }]);
+    }
+    if (now.selectedAlgorithms.join() !== before.selectedAlgorithms.join()) {
+      now.addStepLogs([{ stage: 'Training', level: 'INFO', message: `Candidate models: ${now.selectedAlgorithms.join(', ')}` }]);
+    }
+  }), []);
+
+  const inferredCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
+  const inputFeatureCount = useMemo(
+    () =>
+      inferredCols.filter(
+        (c) => c.name !== targetColumn && !excludedColumns.includes(c.name)
+      ).length,
+    [inferredCols, targetColumn, excludedColumns]
+  );
+
+  // Readiness blockers & warnings derived strictly from real state
+  const readiness = useMemo(() => {
+    const blockers: string[] = [];
+    const warnings: string[] = [];
+    if (datasetRows.length === 0) blockers.push('Upload a CSV dataset in Step 2 (Source)');
+    if (paradigm === 'supervised' && datasetRows.length > 0 && !targetColumn) {
+      blockers.push('Select a target column (Y) in Step 4 (Features)');
+    }
+    if (datasetRows.length > 0 && inputFeatureCount === 0) {
+      blockers.push('Select at least 1 input feature (X) in Step 4');
+    }
+    if (datasetRows.length > 0 && datasetRows.length < 50) {
+      warnings.push('Small dataset (< 50 rows)');
+    }
+    const sensitiveOpen = inferredCols.filter(
+      (c) =>
+        /(email|phone|ssn|password|full_name|first_name|last_name|address|token|secret)/.test(c.name.toLowerCase()) &&
+        !excludedColumns.includes(c.name)
+    );
+    if (sensitiveOpen.length > 0) {
+      warnings.push(`Review sensitive column(s): ${sensitiveOpen.map((c) => c.name).join(', ')}`);
+    }
+    return { blockers, warnings };
+  }, [datasetRows.length, paradigm, targetColumn, inputFeatureCount, inferredCols, excludedColumns]);
 
   const goStage = (stageId: WorkflowStageId) => {
     const st = STAGES.find((s) => s.id === stageId)!;
     setWorkspaceAndStage(st.workspace, stageId);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const activeStageMeta = STAGES.find((s) => s.id === activeStage) || STAGES[0];
+  const approve = async () => {
+    if (busy || isTraining) return;
+    if (activeStage === 6 && (!activeJobId || activeJobStatus !== 'completed')) {
+      log('Start training and wait for this run to complete.', 'Training', 'WARN');
+      return;
+    }
+    const state = useAutoMLStore.getState();
+    const args = { connection_id: state.selectedConnectionId, schema_name: state.selectedSchema,
+      table_name: selectedTable, selected_columns: state.selectedDatasetColumns, target_column: targetColumn,
+      excluded_columns: excludedColumns, training_job_id: activeJobId };
+    const tools: Partial<Record<WorkflowStageId, string[]>> = {
+      2: ['analyze_dataset_metadata'], 3: ['recommend_validation_strategy'],
+      4: ['detect_data_leakage', 'recommend_preprocessing_and_algorithms'],
+      5: ['auto_select_training_parameters'], 6: ['compare_models_and_select_champion'],
+      7: ['diagnose_overfitting'],
+    };
+    const stageName = STAGES[activeStage - 1].label;
+    setBusy(true);
+    try {
+      // Real backend preprocessing preview logs right before moving from Step 5 → Step 6
+      if (activeStage === 5 && backendConnected && selectedTable) {
+        log('Running real preprocessing dry-run before Training...', 'Preprocessing', 'INFO');
+        const prepRes = await api.previewPreprocessing({
+          connection_id: state.selectedConnectionId,
+          schema_name: state.selectedSchema,
+          table_name: selectedTable,
+          selected_columns: state.selectedDatasetColumns,
+          target_column: targetColumn || undefined,
+          excluded_columns: excludedColumns,
+          global_prep: { ...state.globalPrep, removeDuplicates: state.removeDuplicates } as unknown as Record<string, unknown>,
+          feature_eng: state.featureEng as unknown as Record<string, unknown>,
+        });
+        addStepLogs(prepRes.logs);
+      }
+      for (const tool of tools[activeStage] || []) {
+        log('Running ProvAI Suggestion · ' + tool.replaceAll('_', ' '), stageName, 'INFO');
+        const response = await api.invokeTool(tool, args);
+        log(response.summary, stageName, 'OK');
+        const detail = response.result as { recommendations?: { title: string }[]; leakage_findings?: { message: string }[] };
+        detail.leakage_findings?.slice(0, 5).forEach(item => log(item.message, stageName, 'WARN'));
+        detail.recommendations?.slice(0, 5).forEach(item => log(item.title, stageName, 'INFO'));
+        if (activeStage === 5) {
+          const { parameters: p } = response.result as { parameters: {
+            algorithms: typeof selectedAlgorithms; cv_folds: number; tree_max_depth: number;
+            tree_min_samples_leaf: number; reg_l2_lambda: number; tree_subsample: number } };
+          useAutoMLStore.setState({ selectedAlgorithms: p.algorithms, cvFolds: p.cv_folds,
+            treeMaxDepth: p.tree_max_depth, treeMinSamplesLeaf: p.tree_min_samples_leaf,
+            regL2Lambda: p.reg_l2_lambda, treeSubsample: p.tree_subsample });
+          setTrainingSubTab('configure');
+        }
+      }
+      log('Approved · ' + stageName, stageName, 'OK');
+      goStage((activeStage + 1) as WorkflowStageId);
+      void state.refreshMcpTraces();
+    } catch (error) {
+      log('Error · ' + (error instanceof Error ? error.message : String(error)), stageName, 'ERR');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const computeText =
+    computeProfile === 'small'
+      ? '2 vCPU · 4 GB'
+      : computeProfile === 'medium'
+        ? '4 vCPU · 8 GB'
+        : computeProfile === 'large'
+          ? '8 vCPU · 32 GB'
+          : `${customCpus} vCPU · ${customMemoryGb} GB`;
+
+  const stepBlocker =
+    activeStage === 2 && datasetRows.length === 0
+      ? 'Upload or select a CSV dataset to continue'
+      : activeStage === 4 && readiness.blockers.length > 0
+        ? readiness.blockers[0]
+        : null;
 
   return (
-    <div className="flex flex-col min-h-full">
-      {/* Always-visible Sticky AutoML Workspace Header */}
-      <div className="bg-white border-b border-[#E2E8F0] px-4 py-2.5 sticky top-[52px] z-10 shadow-subtle">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 max-w-[1520px] mx-auto">
+    <div className="flex-1 flex flex-col min-h-0">
+      <div className="flex gap-2 px-6 pt-4 max-w-[1520px] mx-auto w-full">
+        <Button disabled={busy || isTraining} variant={chat ? 'secondary' : 'primary'} onClick={() => setChat(false)}>Start</Button>
+        <Button disabled={busy || isTraining} variant={chat ? 'primary' : 'secondary'} onClick={() => setChat(true)}>Chat</Button>
+        <span className="self-center text-sm text-slate-600">{chat ? 'Chat · Answer, ProvAI Suggestion & One-Click Training' : 'ProvAI Suggestion · Review each step before continuing'}</span>
+      </div>
+      {chat ? <TrainingChat busy={busy} setBusy={setBusy} onOpenEvaluation={() => { setChat(false); goStage(7); }} /> : <>
+      {/* Top Wizard Title & Stepper Header */}
+      <div className="bg-[#F8FAFC] px-6 pt-5 pb-3 max-w-[1520px] mx-auto w-full space-y-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-[14.5px] font-semibold text-[#0F172A] truncate">{projectName}</h1>
-              <Badge tone="blue">{workflowStatus}</Badge>
-              <Badge tone="slate">{activeStageMeta.mode} API</Badge>
+              <h1 className="text-[20px] font-bold text-[#0F172A] tracking-tight truncate">
+                {modelName || 'Untitled Experiment'}
+              </h1>
+              {draftSavedAt && <Badge tone="green">Saved</Badge>}
+              <Badge tone={workflowStatus === 'Evaluated' || workflowStatus === 'Champion Selected' ? 'green' : 'amber'}>
+                {workflowStatus}
+              </Badge>
             </div>
-            <div className="flex items-center gap-1.5 flex-wrap text-[11.5px] text-[#64748B] mt-0.5">
-              <span className="capitalize font-medium text-slate-700">{conn?.engine ?? 'disconnected'}</span>
-              <ChevronRight className="w-3 h-3 text-slate-300" />
-              <span className="font-mono text-slate-700">{selectedSchema}</span>
-              <ChevronRight className="w-3 h-3 text-slate-300" />
-              <span className="font-mono text-slate-700">{selectedTable}</span>
-              <span className="text-slate-300">·</span>
-              <span className="font-mono">{datasetVersion}</span>
-              <span className="text-slate-300">·</span>
-              <span className="tabular-nums">600 rows | 8 columns | <span className="capitalize font-medium text-slate-700">{mlCategory.replace('_', ' ')}</span></span>
-              <span className="text-slate-300">·</span>
-              <span>Target: <code className="font-mono font-semibold text-[#0F172A]">{targetColumn || 'None'}</code></span>
+            <div className="text-[12px] text-[#64748B] mt-0.5 truncate">
+              {selectedTable ? `${selectedTable}` : 'No dataset yet'} · <span className="capitalize">{mlCategory.replace('_', ' ')}</span>
+              {targetColumn ? ` › ${targetColumn}` : ''}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {draftSavedAt && (
-              <span className="text-[11px] text-slate-400 hidden sm:inline">Saved {draftSavedAt}</span>
-            )}
-            <Button variant="secondary" size="xs" onClick={saveDraft}>
-              <Save className="w-3 h-3" /> Save Draft
-            </Button>
-            <Button variant="ghost" size="xs" onClick={() => navigate('/')}>
-              <X className="w-3 h-3" /> Cancel
-            </Button>
-          </div>
+          <Button variant="secondary" size="sm" onClick={() => navigate('/')}>
+            Cancel
+          </Button>
         </div>
 
-        {/* 5 Workspaces Bar */}
-        <div className="max-w-[1520px] mx-auto mt-2.5 flex items-center gap-1.5 overflow-x-auto pb-0.5">
-          {WORKSPACES.map((ws) => {
-            const isWsActive = ws.stages.includes(activeStage);
-            return (
-              <button
-                key={ws.id}
-                type="button"
-                onClick={() => goStage(ws.defaultStage)}
-                className={cn(
-                  'px-2.5 py-1 rounded-[7px] text-[11.5px] font-medium whitespace-nowrap transition-colors border',
-                  isWsActive
-                    ? 'bg-[#0F172A] text-white border-[#0F172A]'
-                    : 'bg-slate-50 text-[#64748B] border-[#E2E8F0] hover:text-[#0F172A] hover:bg-white'
-                )}
-              >
-                {ws.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Horizontal Numbered Stepper (directly honoring the clean uploaded screenshot design!) */}
-      <div className="px-4 pt-3.5 max-w-[1520px] mx-auto w-full">
-        <div className="bg-white border border-[#E2E8F0] rounded-[10px] px-3 py-2 flex items-center gap-1 overflow-x-auto scrollbar-thin">
+        {/* Clean 9-step horizontal pill stepper matching AutoML Studio V2 screenshots */}
+        <div className="bg-white border border-[#E2E8F0] rounded-[12px] px-4 py-2.5 flex items-center gap-1 overflow-x-auto scrollbar-thin shadow-subtle">
           {STAGES.map((st, idx) => {
             const isCurrent = st.id === activeStage;
             const isDone = st.id < activeStage;
@@ -138,28 +302,28 @@ export function AutoMLWorkspacePage() {
               <div key={st.id} className="flex items-center shrink-0">
                 <button
                   type="button"
+                  disabled={busy || isTraining || st.id > activeStage}
                   onClick={() => goStage(st.id)}
                   className={cn(
-                    'flex items-center gap-1.5 px-2 py-1 rounded-[7px] transition-colors',
-                    isCurrent && 'bg-blue-50/70',
+                    'flex items-center gap-2 px-2 py-1 rounded-[8px] transition-colors',
                     !isCurrent && 'hover:bg-slate-50'
                   )}
                 >
                   <span
                     className={cn(
-                      'w-5 h-5 rounded-full text-[10.5px] font-bold flex items-center justify-center shrink-0',
+                      'w-6 h-6 rounded-full text-[11.5px] font-semibold flex items-center justify-center shrink-0 transition-colors',
                       isCurrent
                         ? 'bg-[#2563EB] text-white'
                         : isDone
-                          ? 'bg-[#16A34A] text-white'
-                          : 'bg-slate-100 text-slate-500 border border-slate-300'
+                          ? 'bg-blue-50 text-[#2563EB] border border-blue-200'
+                          : 'bg-slate-100 text-[#64748B] border border-slate-200'
                     )}
                   >
-                    {isDone ? <Check className="w-3 h-3" /> : st.id}
+                    {isDone ? <Check className="w-3.5 h-3.5" /> : st.id}
                   </span>
                   <span
                     className={cn(
-                      'text-[12px] whitespace-nowrap',
+                      'text-[12.5px] whitespace-nowrap',
                       isCurrent ? 'font-semibold text-[#0F172A]' : 'text-[#64748B]'
                     )}
                   >
@@ -167,7 +331,7 @@ export function AutoMLWorkspacePage() {
                   </span>
                 </button>
                 {idx < STAGES.length - 1 && (
-                  <div className={cn('w-4 h-[1px] mx-0.5', isDone ? 'bg-emerald-300' : 'bg-slate-200')} />
+                  <div className="w-6 lg:w-9 h-[1px] bg-slate-200 mx-1 shrink-0" />
                 )}
               </div>
             );
@@ -175,52 +339,239 @@ export function AutoMLWorkspacePage() {
         </div>
       </div>
 
-      {/* Active Stage Workspace */}
-      <div className="p-4 max-w-[1520px] mx-auto w-full flex-1">
-        {activeStage === 1 && <DataConnectorStep onContinue={() => goStage(2)} />}
-        {activeStage === 2 && <SchemaTableStep onContinue={() => goStage(3)} />}
-        {activeStage === 3 && <ModelConfigStep onContinue={() => goStage(4)} />}
-        {activeStage === 4 && <DataIntelligenceStep onContinue={() => goStage(5)} />}
-        {activeStage === 5 && (
-          <TrainingConfigStep
-            onStartTraining={() => {
-              goStage(6);
-              if (backendConnected) {
-                executeRealTraining('Real Training Studio Run');
-              }
-            }}
-          />
-        )}
-        {activeStage === 6 && <ModelTrainingStep onViewLeaderboard={() => goStage(7)} />}
-        {activeStage === 7 && (
-          <ModelIntelligenceStep
-            onGoToLifecycle={() => goStage(8)}
-            onGoToExperiments={() => navigate('/experiments')}
-          />
-        )}
-        {activeStage === 8 && (
-          <div className="space-y-4">
-            <div className="bg-white border border-[#E2E8F0] rounded-[10px] px-3 pt-1">
-              <TabsBar
-                active={lifecycleTab}
-                onChange={setLifecycleTab}
-                tabs={[
-                  { id: 'registry', label: 'Model Registration & Approvals' },
-                  { id: 'deployments', label: 'Deployment Endpoints' },
-                ]}
-              />
+      {/* Main Content + Right EXPERIMENT SUMMARY Card */}
+      <div className="flex-1 px-6 pb-20 max-w-[1520px] mx-auto w-full grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        <div inert={busy} className="xl:col-span-9 min-w-0">
+          {activeStage === 1 && <DetailsStepV2 />}
+          {activeStage === 2 && <UploadCsvSourceStepV2 />}
+          {activeStage === 3 && <ValidationStepV2 />}
+          {activeStage === 4 && <FeaturesStepV2 />}
+          {activeStage === 5 && <PreprocessingStepV2 />}
+          {activeStage === 6 && (
+            <div className="space-y-4">
+              <div className="bg-white border border-[#E2E8F0] rounded-[12px] px-4 pt-1">
+                <TabsBar
+                  active={isTraining ? 'runner' : trainingSubTab}
+                  onChange={setTrainingSubTab}
+                  tabs={[
+                    { id: 'configure', label: 'Training Configuration' },
+                    {
+                      id: 'runner',
+                      label: isTraining
+                        ? 'Live Training Run (Running)'
+                        : trainingRunComplete
+                          ? 'Latest Training Run'
+                          : 'Live Runner',
+                    },
+                  ]}
+                />
+              </div>
+              {(!isTraining && trainingSubTab === 'configure') ? (
+                <TrainingConfigStep
+                  onStartTraining={() => {
+                    setTrainingSubTab('runner');
+                    if (backendConnected) {
+                      executeRealTraining(`${modelName || selectedTable} Run`);
+                    }
+                  }}
+                />
+              ) : (
+                <ModelTrainingStep onViewLeaderboard={approve} />
+              )}
             </div>
-            {lifecycleTab === 'registry' ? (
-              <ModelRegistryView embedded />
+          )}
+          {activeStage === 7 && (
+            <ModelIntelligenceStep
+              onGoToLifecycle={() => goStage(8)}
+              onGoToExperiments={() => navigate('/experiments')}
+            />
+          )}
+          {activeStage === 8 && <ModelRegistryView embedded />}
+          {activeStage === 9 && <ReviewStepV2 />}
+        </div>
+
+        {/* Sticky Right-hand LIVE LOGS + EXPERIMENT SUMMARY Panel */}
+        <aside className="xl:col-span-3 xl:sticky xl:top-[68px] space-y-3">
+          <div className="bg-[#0F172A] text-slate-100 border border-slate-800 rounded-[12px] overflow-hidden shadow-subtle">
+            <div className="px-3.5 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className={cn('w-2 h-2 rounded-full shrink-0', (busy || isTraining) ? 'bg-emerald-400 animate-pulse' : 'bg-blue-400')} />
+                <h2 className="font-semibold text-[12px] tracking-wide uppercase truncate">Live Logs · {unifiedLogs.length}</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => clearStepLogs()}
+                className="text-[10.5px] text-slate-400 hover:text-white transition-colors shrink-0"
+              >
+                Clear
+              </button>
+            </div>
+            <div className="px-2.5 py-1.5 border-b border-slate-800 flex items-center gap-1 overflow-x-auto scrollbar-thin">
+              {(['all', 'Validation', 'Preprocessing', 'Training', 'Evaluation'] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setLogFilter(f)}
+                  className={cn(
+                    'px-2 py-0.5 rounded-[5px] text-[10.5px] font-medium whitespace-nowrap transition-colors',
+                    logFilter === f ? 'bg-[#2563EB] text-white' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                  )}
+                >
+                  {f === 'all' ? 'All' : f === 'Preprocessing' ? 'Prep' : f === 'Validation' ? 'Val' : f === 'Evaluation' ? 'Eval' : 'Train'}
+                </button>
+              ))}
+            </div>
+            <div aria-live="polite" className="p-3 max-h-[300px] overflow-y-auto space-y-1.5 font-mono text-[11px] leading-relaxed">
+              {lastTrainError && (
+                <div className="text-red-300 bg-red-950/60 border border-red-800/60 rounded px-2 py-1 break-words">
+                  [ERR] {lastTrainError}
+                </div>
+              )}
+              {unifiedLogs.length === 0 ? (
+                <p className="text-slate-400 text-[11px]">
+                  Real backend logs for Validation, Preprocessing, Training, and Evaluation will stream here live.
+                </p>
+              ) : (
+                [...unifiedLogs].reverse().slice(0, 120).map((entry) => (
+                  <div key={entry.id} className="break-words flex items-start gap-1.5">
+                    {entry.ts && <span className="text-slate-500 shrink-0">{entry.ts}</span>}
+                    <span
+                      className={cn(
+                        'shrink-0 font-semibold',
+                        entry.level === 'OK' ? 'text-emerald-400' : entry.level === 'WARN' ? 'text-amber-400' : entry.level === 'ERR' ? 'text-red-400' : 'text-sky-400'
+                      )}
+                    >
+                      [{entry.stage === 'Preprocessing' ? 'PREP' : entry.stage === 'Validation' ? 'VAL' : entry.stage === 'Evaluation' ? 'EVAL' : entry.stage === 'Training' ? 'TRN' : entry.stage.slice(0, 4).toUpperCase()}]
+                    </span>
+                    <span className={entry.level === 'ERR' ? 'text-red-300' : entry.level === 'WARN' ? 'text-amber-200' : 'text-slate-200'}>
+                      {entry.message}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+          <div className="bg-white border border-[#E2E8F0] rounded-[12px] p-5 space-y-4 shadow-subtle">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[#0F172A]">
+              Experiment Summary
+            </div>
+
+            <div className="space-y-2.5 text-[12.5px]">
+              <div className="flex justify-between gap-2">
+                <span className="text-[#64748B]">ML category</span>
+                <span className="font-semibold text-[#0F172A] capitalize">{mlCategory.replace('_', ' ')}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#64748B]">Paradigm</span>
+                <span className="font-semibold text-[#0F172A] capitalize">{paradigm}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#64748B]">Data source</span>
+                <span className="font-semibold text-[#0F172A] font-mono truncate max-w-[140px]">
+                  {datasetRows.length > 0 ? selectedTable : 'Not selected'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#64748B]">Rows × Cols</span>
+                <span className="font-semibold text-[#0F172A] tabular-nums">
+                  {datasetRows.length > 0 ? `${datasetRows.length} × ${inferredCols.length}` : '—'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#64748B]">Target</span>
+                <span className="font-semibold text-[#0F172A] font-mono truncate max-w-[140px]">
+                  {targetColumn || 'Not set'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#64748B]">Input features</span>
+                <span className="font-semibold text-[#0F172A] tabular-nums">{inputFeatureCount}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#64748B]">Candidates</span>
+                <span className="font-semibold text-[#0F172A] tabular-nums">
+                  {selectedAlgorithms.length} algorithms
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#64748B]">Primary metric</span>
+                <span className="font-semibold text-[#0F172A]">
+                  {METRIC_LABELS[optimizationMetric] || optimizationMetric}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#64748B]">Compute</span>
+                <span className="font-semibold text-[#0F172A] text-right">{computeText}</span>
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 space-y-2">
+              <div className="text-[11.5px] font-medium text-[#64748B]">Readiness</div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <Badge tone={readiness.blockers.length > 0 ? 'red' : 'green'}>
+                  {readiness.blockers.length} blocked
+                </Badge>
+                <Badge tone={readiness.warnings.length > 0 ? 'amber' : 'green'}>
+                  {readiness.warnings.length} warnings
+                </Badge>
+              </div>
+              {readiness.blockers.length > 0 && (
+                <p className="text-[11px] text-red-700 leading-snug">{readiness.blockers[0]}</p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => navigate('/create')}
+              className="w-full py-2 rounded-[8px] border border-red-200 text-[#DC2626] text-[12.5px] font-semibold hover:bg-red-50 transition-colors"
+            >
+              Discard experiment
+            </button>
+          </div>
+        </aside>
+      </div>
+
+      {/* Sticky Bottom Wizard Footer Bar matching screenshots */}
+      <footer className="sticky bottom-0 z-20 bg-white border-t border-[#E2E8F0] px-6 py-3">
+        <div className="max-w-[1520px] mx-auto flex flex-wrap items-center justify-between gap-3">
+          <Button
+            variant="secondary"
+            disabled={busy || isTraining || activeStage === 1}
+            onClick={() => goStage((activeStage - 1) as WorkflowStageId)}
+          >
+            Previous
+          </Button>
+
+          <div className="flex items-center gap-3 flex-wrap justify-end">
+            {stepBlocker && (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-[7px] bg-red-50 border border-red-200 text-[#DC2626] text-[12px] font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                {stepBlocker}
+              </span>
+            )}
+            <span className="text-[12px] text-[#64748B]">
+              {draftSavedAt ? `Saved at ${draftSavedAt}` : 'All changes local until saved'}
+            </span>
+            <Button variant="secondary" onClick={saveDraft}>
+              Save draft
+            </Button>
+            {activeStage < 9 ? (
+              <Button
+                variant="primary"
+                disabled={busy || isTraining || !!stepBlocker || (activeStage === 6 && (!activeJobId || activeJobStatus !== 'completed'))}
+                onClick={approve}
+              >
+                {busy ? 'Processing...' : 'Approve & continue'}
+              </Button>
             ) : (
-              <DeploymentsView embedded />
+              <Button variant="primary" onClick={() => navigate('/deployments')}>
+                Go to Deployments
+              </Button>
             )}
           </div>
-        )}
-        {activeStage === 9 && (
-          <MonitoringView embedded onTriggerRetrain={() => goStage(5)} />
-        )}
-      </div>
+        </div>
+      </footer>
+      </>}
     </div>
   );
 }

@@ -1,6 +1,8 @@
-import { Lock, Play, Cpu, Sparkles, Check, Shield, Shuffle } from 'lucide-react';
+import { useState } from 'react';
+import { Lock, Play, Cpu, Sparkles, Check, Shield, Shuffle, Loader2 } from 'lucide-react';
 import { Badge, Button, Card, InfoBanner } from '../../components/ui/primitives';
 import { ALGORITHM_CATALOG } from '../../services/mockCatalog';
+import { api } from '../../services/apiClient';
 import { useAutoMLStore } from '../../stores/useAutoMLStore';
 import type { ComputeProfileId, SplitStrategy } from '../../types/automl';
 import { cn } from '../../utils/cn';
@@ -15,6 +17,14 @@ const COMPUTE_PROFILES: Array<{ id: ComputeProfileId; label: string; cpus: strin
 export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () => void }) {
   const {
     mlCategory,
+    datasetRows,
+    selectedConnectionId,
+    selectedSchema,
+    selectedTable,
+    targetColumn,
+    backendConnected,
+    backendHealth,
+    lastTrainError,
     trainingMode,
     selectedAlgorithms,
     algoParams,
@@ -29,6 +39,9 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
     randomSeed,
     earlyStopping,
     timeoutSec,
+    batchEnabled,
+    batchSize,
+    maxBatches,
     computeProfile,
     customCpus,
     customMemoryGb,
@@ -44,20 +57,261 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
     shuffleSplit,
     dataNoiseStd,
     dataSeed,
+    experimentRuns,
     setTrainingSettings,
     toggleAlgorithm,
     updateAlgoParam,
     setRegularization,
     applyRegularizationPreset,
     regenerateDataset,
+    refreshMcpTraces,
   } = useAutoMLStore();
 
+  const [mcpSplitLoading, setMcpSplitLoading] = useState(false);
+  const [mcpSplitNote, setMcpSplitNote] = useState<string | null>(null);
+  const [mcpAutoLoading, setMcpAutoLoading] = useState(false);
+  const [mcpAutoSummary, setMcpAutoSummary] = useState<{ rows: number; reasons: string[] } | null>(null);
+  const [minSupport, setMinSupport] = useState(0.05);
+  const [minConfidence, setMinConfidence] = useState(0.35);
+  const [minLift, setMinLift] = useState(1.05);
+  const [assocBusy, setAssocBusy] = useState(false);
+  const [assocError, setAssocError] = useState<string | null>(null);
+  const [assocResult, setAssocResult] = useState<{
+    transactions: number;
+    rules_count: number;
+    duration_ms: number;
+    mlflow_logged: boolean;
+    experiment_id: string;
+    run_id: string;
+    rules: Array<{ antecedent: string[]; consequent: string[]; support: number; confidence: number; lift: number; count: number }>;
+  } | null>(null);
+
+  const handleRunAssociation = async () => {
+    setAssocBusy(true);
+    setAssocError(null);
+    try {
+      const res = await api.runAssociationRules({
+        connection_id: selectedConnectionId,
+        schema_name: selectedSchema,
+        table_name: selectedTable,
+        selected_columns: Object.keys(datasetRows[0] || {}),
+        excluded_columns: [],
+        min_support: minSupport,
+        min_confidence: minConfidence,
+        min_lift: minLift,
+      });
+      setAssocResult(res);
+    } catch (err) {
+      setAssocError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAssocBusy(false);
+    }
+  };
+
   const algorithms = ALGORITHM_CATALOG.filter((a) => a.category === mlCategory);
-  const totalRows = 600;
+  const supportedList = backendHealth?.supported_algorithms ?? [
+    'linear_regression',
+    'ridge',
+    'lasso',
+    'elastic_net',
+    'decision_tree',
+    'random_forest',
+    'gradient_boosting',
+  ];
+  const activeSupportedSelected = selectedAlgorithms.filter((id) => supportedList.includes(id));
+  const totalRows = datasetRows.length;
   const trainRows = Math.round((totalRows * trainPct) / 100);
   const valRows = Math.round((totalRows * valPct) / 100);
-  const testRows = totalRows - trainRows - valRows;
-  const totalRuns = (selectedAlgorithms.length + 1) * (splitStrategy.includes('cv') || splitStrategy.includes('kfold') ? cvFolds : 1);
+  const testRows = Math.max(0, totalRows - trainRows - valRows);
+  const usesCv = splitStrategy.includes('cv') || splitStrategy.includes('kfold');
+  const totalRuns = (selectedAlgorithms.length + 1) * (usesCv ? cvFolds : 1);
+  const totalOptunaFits = optunaEnabled ? selectedAlgorithms.length * optunaTrials : 0;
+  const baselineLabel =
+    mlCategory === 'classification'
+      ? 'Majority Class'
+      : mlCategory === 'forecasting'
+        ? 'Naive Forecast'
+        : mlCategory === 'clustering' || mlCategory === 'anomaly_detection'
+          ? 'No target baseline'
+          : 'Mean Regressor';
+
+  const handleRecommendSplit = async () => {
+    if (!backendConnected || !selectedTable || !targetColumn) return;
+    setMcpSplitLoading(true);
+    setMcpSplitNote(null);
+    try {
+      const res = await api.invokeTool('recommend_validation_strategy', {
+        connection_id: selectedConnectionId,
+        schema_name: selectedSchema,
+        table_name: selectedTable,
+        target_column: targetColumn,
+      });
+      const r = res.result as {
+        recommended_strategy: SplitStrategy;
+        recommended_cv_folds: number;
+        recommended_split: { train_pct: number; val_pct: number; test_pct: number };
+        reason: string;
+      };
+      setTrainingSettings({
+        splitStrategy: r.recommended_strategy,
+        cvFolds: r.recommended_cv_folds,
+        trainPct: r.recommended_split.train_pct,
+        valPct: r.recommended_split.val_pct,
+        testPct: r.recommended_split.test_pct,
+      });
+      setMcpSplitNote(`ProvAI Suggestion applied ${r.recommended_strategy} (${r.recommended_cv_folds}-fold): ${r.reason}`);
+      await refreshMcpTraces();
+    } catch (err) {
+      setMcpSplitNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMcpSplitLoading(false);
+    }
+  };
+
+  const handleMcpAutoConfigure = async () => {
+    if (!backendConnected || !selectedTable || !targetColumn) return;
+    setMcpAutoLoading(true);
+    setMcpAutoSummary(null);
+    try {
+      const res = await api.invokeTool('auto_select_training_parameters', {
+        connection_id: selectedConnectionId,
+        schema_name: selectedSchema,
+        table_name: selectedTable,
+        target_column: targetColumn,
+        training_job_id: experimentRuns[0]?.id || undefined,
+      });
+      const r = res.result as {
+        rows: number;
+        parameters: {
+          algorithms: string[];
+          split_strategy: SplitStrategy;
+          cv_folds: number;
+          train_pct: number;
+          val_pct: number;
+          test_pct: number;
+          batch_enabled: boolean;
+          batch_size: number;
+          max_batches: number;
+          tree_max_depth: number;
+          tree_min_samples_leaf: number;
+          reg_l2_lambda: number;
+          tree_subsample: number;
+          optuna_enabled: boolean;
+          optuna_trials: number;
+          timeout_sec: number;
+          optimization_metric: 'r2' | 'rmse' | 'mae' | 'neg_mse';
+        };
+        reasons: string[];
+      };
+      const p = r.parameters;
+      setTrainingSettings({
+        splitStrategy: p.split_strategy,
+        cvFolds: p.cv_folds,
+        trainPct: p.train_pct,
+        valPct: p.val_pct,
+        testPct: p.test_pct,
+        batchEnabled: p.batch_enabled,
+        batchSize: p.batch_size,
+        maxBatches: p.max_batches,
+        optunaEnabled: p.optuna_enabled,
+        optunaTrials: p.optuna_trials,
+        timeoutSec: p.timeout_sec,
+        optimizationMetric: p.optimization_metric,
+      });
+      setRegularization({
+        regPreset: 'custom',
+        treeMaxDepth: p.tree_max_depth,
+        treeMinSamplesLeaf: p.tree_min_samples_leaf,
+        regL2Lambda: p.reg_l2_lambda,
+        treeSubsample: p.tree_subsample,
+      });
+      useAutoMLStore.setState({ selectedAlgorithms: p.algorithms as typeof selectedAlgorithms });
+      setMcpAutoSummary({ rows: r.rows, reasons: r.reasons });
+      await refreshMcpTraces();
+    } catch (err) {
+      setMcpSplitNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMcpAutoLoading(false);
+    }
+  };
+
+  if (mlCategory === 'association_rules') {
+    return (
+      <div className="space-y-4">
+        <Card className="p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[16px] font-semibold text-[#0F172A]">Association Rules Mining (Apriori — Unsupervised)</h2>
+              <p className="text-[12.5px] text-[#64748B]">
+                Discovers co-occurring column values across <strong>{selectedTable || 'dataset'}</strong> (no target column required) and logs rules + metrics to MLflow.
+              </p>
+            </div>
+            <Button variant="primary" disabled={!backendConnected || assocBusy} onClick={handleRunAssociation}>
+              {assocBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+              {assocBusy ? 'Mining Rules...' : 'Run Association Rules'}
+            </Button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12.5px]">
+            <div>
+              <label className="block text-[11.5px] font-semibold text-[#475569] mb-1">Min Support</label>
+              <input type="number" step={0.01} min={0.01} max={0.9} value={minSupport} onChange={(e) => setMinSupport(Number(e.target.value))} className="w-full px-3 py-1.5 border rounded-[7px] font-mono" />
+            </div>
+            <div>
+              <label className="block text-[11.5px] font-semibold text-[#475569] mb-1">Min Confidence</label>
+              <input type="number" step={0.05} min={0.05} max={1.0} value={minConfidence} onChange={(e) => setMinConfidence(Number(e.target.value))} className="w-full px-3 py-1.5 border rounded-[7px] font-mono" />
+            </div>
+            <div>
+              <label className="block text-[11.5px] font-semibold text-[#475569] mb-1">Min Lift</label>
+              <input type="number" step={0.05} min={0.5} max={20.0} value={minLift} onChange={(e) => setMinLift(Number(e.target.value))} className="w-full px-3 py-1.5 border rounded-[7px] font-mono" />
+            </div>
+          </div>
+
+          {assocError && <InfoBanner tone="red">{assocError}</InfoBanner>}
+          {assocResult && (
+            <InfoBanner tone="green">
+              Mined <strong>{assocResult.rules_count}</strong> rules across <strong>{assocResult.transactions}</strong> transactions in {assocResult.duration_ms} ms
+              {assocResult.mlflow_logged ? ` · Logged to MLflow (Exp ${assocResult.experiment_id}, Run ${assocResult.run_id.slice(0, 10)})` : ''}.
+            </InfoBanner>
+          )}
+        </Card>
+
+        {assocResult && assocResult.rules.length > 0 && (
+          <Card className="overflow-hidden">
+            <div className="px-5 py-3 border-b border-[#E2E8F0] text-[13.5px] font-semibold text-[#0F172A]">
+              Discovered Rules (ranked by Lift)
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-[12.5px]">
+                <thead>
+                  <tr className="bg-slate-50 border-b text-[11px] uppercase text-slate-500 font-semibold">
+                    <th className="px-4 py-2.5">If (Antecedent)</th>
+                    <th className="px-3 py-2.5">Then (Consequent)</th>
+                    <th className="px-3 py-2.5 text-right">Support</th>
+                    <th className="px-3 py-2.5 text-right">Confidence</th>
+                    <th className="px-3 py-2.5 text-right">Lift</th>
+                    <th className="px-4 py-2.5 text-right">Count</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {assocResult.rules.map((r, i) => (
+                    <tr key={i} className="border-b last:border-b-0 border-slate-100">
+                      <td className="px-4 py-2.5 font-mono text-[12px] text-[#0F172A]">{r.antecedent.join(' ∧ ')}</td>
+                      <td className="px-3 py-2.5 font-mono text-[12px] text-[#2563EB] font-semibold">→ {r.consequent.join(' ∧ ')}</td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">{r.support.toFixed(3)}</td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">{(r.confidence * 100).toFixed(1)}%</td>
+                      <td className="px-3 py-2.5 text-right font-mono font-bold text-[#16A34A] tabular-nums">{r.lift.toFixed(2)}×</td>
+                      <td className="px-4 py-2.5 text-right font-mono text-[#64748B] tabular-nums">{r.count}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -88,11 +342,33 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
               </button>
             ))}
           </div>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!backendConnected || mcpAutoLoading || !targetColumn}
+            onClick={handleMcpAutoConfigure}
+          >
+            {mcpAutoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+            Auto-Select (ProvAI Suggestion)
+          </Button>
           <Button variant="primary" onClick={onStartTraining}>
             <Play className="w-3.5 h-3.5" /> Start Training Run
           </Button>
         </div>
       </div>
+
+      {mcpAutoSummary && (
+        <InfoBanner tone="green" className="space-y-1">
+          <div className="font-semibold">
+            ProvAI Suggestion Auto-Selected Training Parameters (for {mcpAutoSummary.rows.toLocaleString()} rows — review or adjust anytime before training):
+          </div>
+          <ul className="list-disc pl-5 text-[11.5px] space-y-0.5">
+            {mcpAutoSummary.reasons.map((rs, i) => (
+              <li key={i}>{rs}</li>
+            ))}
+          </ul>
+        </InfoBanner>
+      )}
 
       {/* Quick AutoML Banner */}
       {trainingMode === 'quick' && (
@@ -100,7 +376,7 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
           <div className="flex items-center gap-2 mb-3">
             <Sparkles className="w-4 h-4 text-[#2563EB]" />
             <h3 className="text-[13.5px] font-semibold">Quick AutoML Defaults</h3>
-            <Badge tone="blue">MCP Recommended</Badge>
+            <Badge tone="blue">ProvAI Suggestion</Badge>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
@@ -137,33 +413,51 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
         </Card>
       )}
 
+      {lastTrainError && (
+        <InfoBanner tone="red">
+          <strong>Training could not start:</strong> {lastTrainError}
+        </InfoBanner>
+      )}
+
       {/* Algorithm Selection Grid */}
       <div className="space-y-2.5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between flex-wrap gap-2">
           <h3 className="text-[13.5px] font-semibold text-[#0F172A]">
-            Candidate Algorithms ({mlCategory.replace('_', ' ')}) · {selectedAlgorithms.length} selected + Mean Baseline
+            Candidate Algorithms ({mlCategory.replace('_', ' ')}) · {activeSupportedSelected.length} selected + Mean Baseline
           </h3>
           <Badge tone="green">Automatic Baseline Included</Badge>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
           {algorithms.map((algo) => {
-            const selected = selectedAlgorithms.includes(algo.id);
+            const isSupported = supportedList.includes(algo.id);
+            const selected = isSupported && selectedAlgorithms.includes(algo.id);
             const params = algoParams[algo.id] || algo.defaultParams;
             return (
               <Card
                 key={algo.id}
-                onClick={() => toggleAlgorithm(algo.id)}
+                onClick={() => {
+                  if (isSupported) toggleAlgorithm(algo.id);
+                }}
                 className={cn(
-                  'p-3.5 cursor-pointer transition-all relative',
-                  selected ? 'border-[#2563EB] ring-2 ring-blue-500/10 bg-white' : 'hover:border-slate-300 bg-slate-50/40'
+                  'p-3.5 transition-all relative',
+                  !isSupported
+                    ? 'opacity-55 cursor-not-allowed bg-slate-50 border-dashed'
+                    : selected
+                      ? 'cursor-pointer border-[#2563EB] ring-2 ring-blue-500/10 bg-white'
+                      : 'cursor-pointer hover:border-slate-300 bg-slate-50/40'
                 )}
+                title={!isSupported ? `${algo.name} is not installed/enabled in the active backend engine.` : undefined}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="text-[13px] font-semibold text-[#0F172A]">{algo.name}</span>
-                      {algo.recommended && <Badge tone="blue">Recommended</Badge>}
+                      {!isSupported ? (
+                        <Badge tone="slate">Not installed</Badge>
+                      ) : (
+                        algo.recommended && <Badge tone="blue">Recommended</Badge>
+                      )}
                     </div>
                     <p className="text-[11.5px] text-[#64748B] mt-1">{algo.description}</p>
                   </div>
@@ -221,34 +515,58 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
 
       {/* Data Split Visualization + Validation + Optuna */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        <Card className="xl:col-span-7 p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-[13.5px] font-semibold text-[#0F172A]">Data Split & Validation Strategy</h3>
-            <Badge tone="amber">
-              <Lock className="w-3 h-3" /> Holdout Test Set Locked
-            </Badge>
+        <Card className="xl:col-span-7 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-[14px] font-semibold text-[#0F172A]">Data Split &amp; Validation Strategy</h3>
+              <p className="text-[11.5px] text-[#64748B]">
+                Live row allocation for <strong>{selectedTable || 'dataset'}</strong> ({totalRows.toLocaleString()} rows loaded).
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={!backendConnected || mcpSplitLoading || !targetColumn}
+                onClick={handleRecommendSplit}
+              >
+                {mcpSplitLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                ProvAI Suggestion
+              </Button>
+              <Badge tone="amber">
+                <Lock className="w-3 h-3" /> Holdout Test Set Locked
+              </Badge>
+            </div>
           </div>
 
-          {/* Visual proportional bar */}
-          <div className="h-8 w-full rounded-[7px] overflow-hidden flex border border-[#E2E8F0] text-[11px] font-semibold text-white">
-            <div className="bg-[#2563EB] flex items-center justify-center" style={{ width: `${trainPct}%` }}>
-              Train {trainPct}% ({trainRows})
+          {mcpSplitNote && (
+            <div className="px-3 py-2 rounded-[8px] bg-blue-50/70 border border-blue-200 text-[11.5px] text-blue-900">
+              {mcpSplitNote}
             </div>
-            <div className="bg-[#64748B] flex items-center justify-center" style={{ width: `${valPct}%` }}>
-              Val {valPct}% ({valRows})
-            </div>
-            <div className="bg-[#0F172A] flex items-center justify-center gap-1" style={{ width: `${testPct}%` }}>
-              <Lock className="w-3 h-3" /> Test {testPct}% ({testRows})
+          )}
+
+          {/* Crisp proportional split bar using real dataset row count */}
+          <div className="space-y-1.5">
+            <div className="h-9 w-full rounded-[8px] overflow-hidden flex border border-[#E2E8F0] text-[11.5px] font-semibold text-white">
+              <div className="bg-[#2563EB] flex items-center justify-center px-1 truncate transition-all" style={{ width: `${trainPct}%` }}>
+                Train {trainPct}% ({trainRows.toLocaleString()})
+              </div>
+              <div className="bg-[#64748B] flex items-center justify-center px-1 truncate transition-all" style={{ width: `${valPct}%` }}>
+                Val {valPct}% ({valRows.toLocaleString()})
+              </div>
+              <div className="bg-[#0F172A] flex items-center justify-center gap-1 px-1 truncate transition-all" style={{ width: `${testPct}%` }}>
+                <Lock className="w-3 h-3 shrink-0" /> Test {testPct}% ({testRows.toLocaleString()})
+              </div>
             </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">Strategy</label>
+              <label className="block text-[11.5px] font-medium text-[#475569] mb-1">Strategy</label>
               <select
                 value={splitStrategy}
                 onChange={(e) => setTrainingSettings({ splitStrategy: e.target.value as SplitStrategy })}
-                className="w-full px-2.5 py-1.5 border rounded-[7px] text-[12px] bg-white"
+                className="w-full px-3 py-2 border border-[#E2E8F0] rounded-[8px] text-[12.5px] bg-white focus:outline-none focus:border-[#2563EB]"
               >
                 <option value="kfold">K-Fold Cross-Validation</option>
                 <option value="stratified_kfold">Stratified K-Fold</option>
@@ -261,54 +579,108 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
               </select>
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">CV Folds</label>
+              <label className="block text-[11.5px] font-medium text-[#475569] mb-1">CV Folds</label>
               <input
                 type="number"
-                min={3}
+                min={2}
                 max={10}
                 value={cvFolds}
-                onChange={(e) => setTrainingSettings({ cvFolds: Number(e.target.value) })}
-                className="w-full px-2.5 py-1.5 border rounded-[7px] text-[12px] font-mono"
+                disabled={!usesCv}
+                onChange={(e) => setTrainingSettings({ cvFolds: Math.max(2, Math.min(10, Number(e.target.value) || 5)) })}
+                className="w-full px-3 py-2 border border-[#E2E8F0] rounded-[8px] text-[12.5px] font-mono disabled:opacity-50 focus:outline-none focus:border-[#2563EB]"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-slate-600 mb-1">Random Seed</label>
+              <label className="block text-[11.5px] font-medium text-[#475569] mb-1">Random Seed</label>
               <input
                 type="number"
                 value={randomSeed}
                 onChange={(e) => setTrainingSettings({ randomSeed: Number(e.target.value) })}
-                className="w-full px-2.5 py-1.5 border rounded-[7px] text-[12px] font-mono"
+                className="w-full px-3 py-2 border border-[#E2E8F0] rounded-[8px] text-[12.5px] font-mono focus:outline-none focus:border-[#2563EB]"
               />
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3 text-[11.5px]">
+          {/* Interactive Train / Val / Test sliders */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[12px]">
             <div>
-              <span className="text-slate-500">Train %: <strong>{trainPct}%</strong></span>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#475569]">Train %</span>
+                <span className="font-mono font-bold text-[#2563EB]">{trainPct}%</span>
+              </div>
               <input
                 type="range"
                 min={50}
-                max={80}
+                max={85}
                 value={trainPct}
                 onChange={(e) => {
                   const t = Number(e.target.value);
                   const rem = 100 - t;
                   setTrainingSettings({ trainPct: t, valPct: Math.floor(rem / 2), testPct: rem - Math.floor(rem / 2) });
                 }}
-                className="w-full"
+                className="w-full accent-[#2563EB]"
               />
             </div>
-            <div className="bg-slate-50 border rounded-[7px] p-2">
-              <div className="text-slate-500 text-[10.5px]">Estimated Model Fits</div>
-              <div className="font-mono font-bold text-[#0F172A] text-[14px]">{totalRuns} fits</div>
+            <div>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#475569]">Validation %</span>
+                <span className="font-mono font-bold text-[#475569]">{valPct}%</span>
+              </div>
+              <input
+                type="range"
+                min={5}
+                max={35}
+                value={valPct}
+                onChange={(e) => {
+                  const v = Math.min(Number(e.target.value), 100 - testPct - 40);
+                  setTrainingSettings({ valPct: v, trainPct: Math.max(40, 100 - v - testPct) });
+                }}
+                className="w-full accent-[#64748B]"
+              />
             </div>
-            <div className="bg-slate-50 border rounded-[7px] p-2">
-              <div className="text-slate-500 text-[10.5px]">Baseline Check</div>
-              <div className="font-semibold text-emerald-700 text-[12px]">Mean Regressor</div>
+            <div>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#475569]">Locked Test %</span>
+                <span className="font-mono font-bold text-[#0F172A]">{testPct}%</span>
+              </div>
+              <input
+                type="range"
+                min={5}
+                max={35}
+                value={testPct}
+                onChange={(e) => {
+                  const ts = Math.min(Number(e.target.value), 100 - valPct - 40);
+                  setTrainingSettings({ testPct: ts, trainPct: Math.max(40, 100 - valPct - ts) });
+                }}
+                className="w-full accent-[#0F172A]"
+              />
             </div>
           </div>
+
+          {/* Crisp 4-tile summary strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="bg-slate-50 border border-[#E2E8F0] rounded-[8px] px-3 py-2">
+              <div className="text-[10.5px] text-[#64748B]">Dev Pool</div>
+              <div className="font-mono font-bold text-[#0F172A] text-[14px] tabular-nums">{(trainRows + valRows).toLocaleString()}</div>
+            </div>
+            <div className="bg-slate-50 border border-[#E2E8F0] rounded-[8px] px-3 py-2">
+              <div className="text-[10.5px] text-[#64748B]">Locked Test</div>
+              <div className="font-mono font-bold text-[#0F172A] text-[14px] tabular-nums">{testRows.toLocaleString()}</div>
+            </div>
+            <div className="bg-slate-50 border border-[#E2E8F0] rounded-[8px] px-3 py-2">
+              <div className="text-[10.5px] text-[#64748B]">Est. Model Fits</div>
+              <div className="font-mono font-bold text-[#2563EB] text-[14px] tabular-nums">
+                {totalRuns}{totalOptunaFits > 0 ? ` + ${totalOptunaFits}` : ''}
+              </div>
+            </div>
+            <div className="bg-slate-50 border border-[#E2E8F0] rounded-[8px] px-3 py-2">
+              <div className="text-[10.5px] text-[#64748B]">Baseline Check</div>
+              <div className="font-semibold text-[#16A34A] text-[12.5px] truncate">{baselineLabel}</div>
+            </div>
+          </div>
+
           <InfoBanner tone="blue">
-            The final test split ({testRows} rows) remains strictly locked until Champion Selection is approved.
+            The final test split (<strong>{testRows.toLocaleString()} rows</strong>) remains strictly locked and untouched during preprocessing, cross-validation, and Optuna tuning until Champion Selection is approved.
           </InfoBanner>
         </Card>
 
@@ -358,6 +730,63 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
             />
             Enable early stopping & Optuna median pruning
           </label>
+
+          {/* Batch-Wise Out-of-Core Training Controls */}
+          <div className="pt-2.5 border-t border-slate-100 space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="inline-flex items-center gap-2 text-[12px] font-semibold text-[#0F172A] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={batchEnabled}
+                  onChange={(e) => setTrainingSettings({ batchEnabled: e.target.checked })}
+                  className="accent-[#2563EB]"
+                />
+                Batch-Wise Training
+              </label>
+              <Badge tone={batchEnabled ? 'blue' : 'slate'}>
+                {batchEnabled ? 'Logs per batch to MLflow' : 'Full dataset'}
+              </Badge>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 text-[12px]">
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">Batch Size (rows)</label>
+                <select
+                  disabled={!batchEnabled}
+                  value={batchSize}
+                  onChange={(e) => setTrainingSettings({ batchSize: Number(e.target.value) })}
+                  className="w-full px-2 py-1.5 border rounded-[7px] bg-white font-mono disabled:opacity-50"
+                >
+                  <option value={500}>500</option>
+                  <option value={1000}>1,000</option>
+                  <option value={2000}>2,000</option>
+                  <option value={5000}>5,000</option>
+                  <option value={10000}>10,000</option>
+                  <option value={25000}>25,000</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">Max Batches</label>
+                <select
+                  disabled={!batchEnabled}
+                  value={maxBatches}
+                  onChange={(e) => setTrainingSettings({ maxBatches: Number(e.target.value) })}
+                  className="w-full px-2 py-1.5 border rounded-[7px] bg-white font-mono disabled:opacity-50"
+                >
+                  <option value={0}>All batches</option>
+                  <option value={2}>2 batches</option>
+                  <option value={3}>3 batches</option>
+                  <option value={5}>5 batches</option>
+                  <option value={10}>10 batches</option>
+                  <option value={20}>20 batches</option>
+                </select>
+              </div>
+            </div>
+            {batchEnabled && (
+              <div className="text-[11px] text-[#64748B]">
+                Processes <strong>{maxBatches > 0 ? `up to ${(batchSize * maxBatches).toLocaleString()}` : 'all'}</strong> training rows sequentially in chunks of <strong>{batchSize.toLocaleString()}</strong>. Logs real <code>batch_val_r2</code> &amp; <code>batch_rmse</code> at each step in MLflow.
+              </div>
+            )}
+          </div>
 
           <div className="pt-2 border-t border-slate-100">
             <div className="text-[11.5px] font-semibold text-slate-700 mb-2 flex items-center gap-1.5">

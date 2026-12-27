@@ -48,10 +48,7 @@ export function CorrelationTab() {
 
   const [highOnly, setHighOnly] = useState(false);
   const [featureSearch, setFeatureSearch] = useState('');
-  const [selectedPair, setSelectedPair] = useState<{ a: string; b: string } | null>({
-    a: 'contract_type',
-    b: 'tenure_months',
-  });
+  const [selectedPair, setSelectedPair] = useState<{ a: string; b: string } | null>(null);
   const [targetChartMode, setTargetChartMode] = useState<'computed' | 'demo'>('computed');
 
   const schemaCols = useMemo(() => inferSchemaFromRows(datasetRows), [datasetRows]);
@@ -460,7 +457,7 @@ export function CorrelationTab() {
               )}
             </div>
             <p className="text-[11.5px] text-slate-700">
-              <code>customer_id</code> has an unusually strong association with <code>tenure_months</code>. Investigate whether the identifier encodes target value or onboarding collection order.
+              An identifier column shows an unusually strong association with <code>{targetColumn || 'target'}</code>. Investigate whether it encodes target value or collection order.
             </p>
             <div className="flex items-center gap-2 pt-1">
               <Button variant="danger" size="xs" onClick={() => setColumnRole('customer_id', 'Excluded')}>

@@ -1,0 +1,41 @@
+{
+  "exported_at": "2026-12-27T05:48:09Z",
+  "platform": "ProvAI AutoML",
+  "git_branch": "fix/enterprise-remediation",
+  "git_commit": "75fc9c2",
+  "github_remote": "https://github.com/KishanSinha2026/ml.git",
+  "model_name": "annual_balance_sheets_2007_2025_provisional_model",
+  "model_version": "v3",
+  "alias": "Production",
+  "experiment_id": "8",
+  "run_id": "0490a66cb728444480851da2d5a75ad9",
+  "algorithm": "Gradient Boosting",
+  "dataset_version": "v1.0",
+  "mlflow_metrics": {
+    "cv_r2_mean": 0.9698,
+    "cv_r2_std": 0.0679,
+    "train_r2": 0.9691,
+    "val_r2": 0.9698,
+    "adjusted_r2": 0.9682,
+    "mse": 1319.0041,
+    "rmse": 36.3181,
+    "mae": 33.7453,
+    "generalization_gap": -0.0007,
+    "bias_proxy": 1319.0041,
+    "variance_proxy": 525.1836,
+    "prediction_corr": 0.9902,
+    "duration_ms": 15035.0,
+    "mape": 12.7044,
+    "batch_val_r2": 0.9698,
+    "batch_rmse": 36.3181,
+    "batch_rows_processed": 6064.0
+  },
+  "mlflow_params": {
+    "n_estimators": "32",
+    "learning_rate": "0.12029",
+    "max_depth": "4",
+    "min_samples_leaf": "14",
+    "subsample": "0.83946",
+    "ccp_alpha": "0.0"
+  }
+}
