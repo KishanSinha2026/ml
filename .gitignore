@@ -18,6 +18,10 @@ data/*.db-shm
 data/*.db-wal
 data/artifacts/
 data/snapshots/
+data/serving_logs/
+data/uploads/
+data/*.csv*
+*.pkl
 mlruns/
 
 # Frontend build output & deps

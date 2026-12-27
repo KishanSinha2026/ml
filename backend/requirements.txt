@@ -4,6 +4,8 @@ sqlalchemy>=2.0.30
 alembic>=1.13.0
 pydantic>=2.8.0
 pydantic-settings>=2.3.0
+cryptography>=42.0.0
+packaging>=24.0
 psycopg2-binary>=2.9.9
 psycopg[binary]>=3.1
 pywin32>=306; sys_platform == "win32"
@@ -12,14 +14,17 @@ pandas>=2.2.0
 numpy>=1.26.0
 scipy>=1.13.0
 scikit-learn>=1.5.0
+optuna>=4.0.0
 mlflow>=3.0
 mcp>=1.2.0
 httpx>=0.27.0
 python-multipart>=0.0.9
 shap>=0.46.0
-# Optional boosting & diagnostics (enabled automatically when installed)
+# Optional durable workers, object storage & boosting extras (install as needed for production)
+# celery>=5.4.0
+# redis>=5.0.0
+# boto3>=1.35.0
 # xgboost>=2.1.0
 # lightgbm>=4.5.0
 # catboost>=1.2.7
-# optuna>=4.0.0
 # evidently>=0.4.30

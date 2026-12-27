@@ -16,16 +16,16 @@ jobs:
           python-version: "3.12"
       - name: Check no tracked secrets or local DBs
         run: |
-          if git ls-files | grep -E '(^\.env$|\.fernet\.key$|\.secret\.key$|\.db$|^mlruns/)'; then
+          if git ls-files | grep -E '(^\.env$|\.fernet\.key$|\.secret\.key$|\.db$|^mlruns/|\.pkl$|serving_logs/)'; then
             echo "ERROR: Sensitive or local runtime file is tracked in git!"
             exit 1
           fi
-      - name: Install Python dependencies
+      - name: Install Python dependencies from project requirements
         run: |
           pip install --upgrade pip
-          pip install numpy pandas scipy scikit-learn optuna mlflow shap fastapi uvicorn sqlalchemy alembic pydantic-settings cryptography httpx pytest mcp
-      - name: Run automated enterprise, explainability, and Phase 2 test suites
-        run: pytest -v tests/test_explainability.py tests/test_phase2_evaluation.py tests/test_enterprise_suite.py
+          pip install -r backend/requirements.txt pytest
+      - name: Run automated enterprise, explainability, and Phase 2-9 test suites
+        run: pytest -v tests/test_explainability.py tests/test_phase2_evaluation.py tests/test_phase3_lifecycle.py tests/test_phase4_monitoring.py tests/test_phase5_6_capabilities.py tests/test_phase7_8_9_security.py tests/test_enterprise_suite.py
 
   frontend-build:
     runs-on: ubuntu-latest

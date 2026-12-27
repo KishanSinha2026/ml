@@ -32,6 +32,11 @@ def _load_or_create_fernet_key() -> bytes:
     env_key = os.getenv("PROVAI_FERNET_KEY")
     if env_key:
         return env_key.encode("utf-8")
+    if os.getenv("PROVAI_ENV", "").strip().lower() == "production":
+        raise RuntimeError(
+            "PROVAI_FERNET_KEY must be explicitly configured when PROVAI_ENV=production. "
+            "Refusing to generate an ephemeral encryption key."
+        )
     if _KEY_FILE.exists():
         raw = _KEY_FILE.read_bytes().strip()
         if len(raw) == 44:
