@@ -145,9 +145,13 @@ export function MonitoringView({
         <>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
             <MetricTile
-              label="Prediction Volume"
-              value={data.metrics.prediction_volume}
-              sub={`${data.drift.reference_rows.toLocaleString()} ref rows`}
+              label="Lifetime Predictions"
+              value={data.metrics.lifetime_predictions ?? data.metrics.prediction_volume}
+              sub={
+                data.metrics.window_predictions !== undefined
+                  ? `Window: ${data.metrics.window_predictions} (max ${data.metrics.window_limit ?? 500}) · ${data.drift.reference_rows.toLocaleString()} ref rows`
+                  : `${data.drift.reference_rows.toLocaleString()} ref rows`
+              }
             />
             <MetricTile
               label="Success Rate"
@@ -162,6 +166,11 @@ export function MonitoringView({
             <MetricTile
               label="P95 Latency"
               value={data.metrics.p95_latency_ms !== null ? `${data.metrics.p95_latency_ms} ms` : '—'}
+              sub={
+                data.metrics.p50_latency_ms != null && data.metrics.p99_latency_ms != null
+                  ? `P50 ${data.metrics.p50_latency_ms} · P99 ${data.metrics.p99_latency_ms} ms`
+                  : undefined
+              }
             />
             <MetricTile
               label="Max Feature PSI"

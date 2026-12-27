@@ -47,8 +47,8 @@ export function FeatureEngineeringTab() {
       formula: newFormula.trim(),
       type: newType,
       enabled: true,
-      leakageSafe: true,
-      note: 'User-defined derived feature',
+      leakageSafe: false,
+      note: 'User-defined derived feature — requires backend validation before training',
     });
     setNewName('');
     setNewFormula('');
@@ -122,7 +122,7 @@ export function FeatureEngineeringTab() {
                 <th className="px-3 py-2">Inc</th>
                 <th className="px-3 py-2">Feature</th>
                 <th className="px-2.5 py-2">Type</th>
-                <th className="px-2.5 py-2">Importance (Demo)</th>
+                <th className="px-2.5 py-2">Completeness (Data Quality)</th>
                 <th className="px-2.5 py-2">Redundancy</th>
                 <th className="px-2.5 py-2">Leakage Risk</th>
                 <th className="px-3 py-2">Recommendation</th>
@@ -133,7 +133,8 @@ export function FeatureEngineeringTab() {
                 const inc = !excludedColumns.includes(col.name) && columnRoles[col.name] !== 'Excluded';
                 const isId = /(^id$|_id$|uuid)/i.test(col.name);
                 const missFrac = datasetRows.length ? datasetRows.filter((r) => r[col.name] === null || r[col.name] === undefined || r[col.name] === '').length / datasetRows.length : 0;
-                const imp = isId ? 0 : Math.max(0, Number((1 - missFrac).toFixed(2)));
+                const completeness = Math.max(0, Math.round((1 - missFrac) * 100));
+                const isConst = datasetRows.length > 0 && new Set(datasetRows.map((r) => String(r[col.name] ?? ''))).size <= 1;
                 return (
                   <tr key={col.name} className={cn('border-b last:border-b-0 border-slate-100', !inc && 'bg-slate-50/70 opacity-70')}>
                     <td className="px-3 py-2">
@@ -148,19 +149,23 @@ export function FeatureEngineeringTab() {
                     <td className="px-2.5 py-2">
                       <div className="flex items-center gap-2">
                         <div className="w-20 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                          <div className="h-full bg-[#2563EB]" style={{ width: `${Math.round(imp * 100)}%` }} />
+                          <div className="h-full bg-[#2563EB]" style={{ width: `${completeness}%` }} />
                         </div>
-                        <span className="font-mono text-[11px] tabular-nums">{isId ? '—' : `${Math.round(imp * 100)}%`}</span>
+                        <span className="font-mono text-[11px] tabular-nums">{completeness}%</span>
                       </div>
                     </td>
-                    <td className="px-2.5 py-2"><Badge tone="green">Low</Badge></td>
                     <td className="px-2.5 py-2">
-                      <Badge tone={isId ? 'red' : 'green'}>
-                        {isId ? 'High' : 'Low'}
+                      <Badge tone={isConst ? 'amber' : 'slate'}>
+                        {isConst ? 'Constant' : 'Not Evaluated'}
+                      </Badge>
+                    </td>
+                    <td className="px-2.5 py-2">
+                      <Badge tone={isId ? 'red' : 'amber'}>
+                        {isId ? 'Potential Leakage' : 'Requires Review'}
                       </Badge>
                     </td>
                     <td className="px-3 py-2 text-[11.5px] text-slate-600">
-                      {isId ? 'Exclude identifier' : 'Retain'}
+                      {isId ? 'Exclude identifier' : isConst ? 'Exclude constant' : 'Run Validation'}
                     </td>
                   </tr>
                 );
@@ -175,7 +180,7 @@ export function FeatureEngineeringTab() {
         <Card className="xl:col-span-7 p-3.5 space-y-3">
           <div className="flex items-center justify-between">
             <h4 className="text-[13px] font-semibold text-[#0F172A]">Derived Feature Creation</h4>
-            <Badge tone="slate">Leakage-safe expressions</Badge>
+            <Badge tone="amber">Requires Review</Badge>
           </div>
           <div className="space-y-2">
             {engineeredFeatures.map((f) => (
@@ -191,7 +196,7 @@ export function FeatureEngineeringTab() {
                     <div className="text-[11px] text-slate-500">{f.note}</div>
                   </div>
                 </div>
-                <Badge tone="green">Safe</Badge>
+                <Badge tone={f.leakageSafe ? 'green' : 'amber'}>{f.leakageSafe ? 'Validated' : 'Requires Review'}</Badge>
               </label>
             ))}
           </div>

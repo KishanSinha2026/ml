@@ -1221,6 +1221,7 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
     lq = db.query(InferenceRequestLog)
     if deployment_id:
         lq = lq.filter(InferenceRequestLog.deployment_id == deployment_id)
+    lifetime_total = int(lq.count())
     logs = lq.order_by(InferenceRequestLog.created_at.desc()).limit(500).all()
     tot = len(logs)
     succ = sum(1 for l in logs if l.success)
@@ -1247,8 +1248,6 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
         if rm:
             job = next((run for run in db.query(TrainingRunRecord).filter_by(experiment_id=rm.experiment_id)
                         if any(m.get("runId") == rm.run_id for m in json.loads(run.payload_json).get("models", []))), None)
-            if not job:
-                job = db.query(TrainingRunRecord).filter(TrainingRunRecord.experiment_id == rm.experiment_id).order_by(TrainingRunRecord.created_at.desc()).first()
             if job and job.connection_id and job.table_name:
                 try:
                     ref_df = _load_df_from_connection(db, job.connection_id, json.loads(job.payload_json).get("source_schema", "main"), job.table_name)
@@ -1302,7 +1301,18 @@ def get_monitoring(deployment_id: str = "", connection_id: str = "", table_name:
     return {
         "deployment_id": deployment_id,
         "config": {"psi_threshold": cfg.psi_threshold, "ks_alpha": cfg.ks_alpha, "frequency": cfg.frequency},
-        "metrics": {"prediction_volume": tot, "success_rate": round((succ / tot) * 100.0, 2) if tot else None, "error_rate": round(((tot - succ) / tot) * 100.0, 2) if tot else None, "p95_latency_ms": round(float(np.percentile(lats, 95)), 2) if lats else None, "max_psi": max((f["psi"] for f in drift["features"]), default=None)},
+        "metrics": {
+            "prediction_volume": lifetime_total,
+            "lifetime_predictions": lifetime_total,
+            "window_predictions": tot,
+            "window_limit": 500,
+            "success_rate": round((succ / tot) * 100.0, 2) if tot else None,
+            "error_rate": round(((tot - succ) / tot) * 100.0, 2) if tot else None,
+            "p50_latency_ms": round(float(np.percentile(lats, 50)), 2) if lats else None,
+            "p95_latency_ms": round(float(np.percentile(lats, 95)), 2) if lats else None,
+            "p99_latency_ms": round(float(np.percentile(lats, 99)), 2) if lats else None,
+            "max_psi": max((f["psi"] for f in drift["features"]), default=None),
+        },
         "mlflow": mlflow_info,
         "recent_requests": recent_requests,
         "drift": drift,
@@ -1756,110 +1766,6 @@ def run_association_rules(req: AssociationRulesRequest, db: Session = Depends(ge
         return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
-
-def _git_cmd(args: list[str]) -> str:
-    import subprocess
-    proc = subprocess.run(["git", *args], cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=10)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "git command failed")
-    return proc.stdout.strip()
-
-
-@app.get(f"{settings.api_prefix}/registry/git-status")
-def get_git_status():
-    try:
-        branch = _git_cmd(["rev-parse", "--abbrev-ref", "HEAD"])
-        commit = _git_cmd(["rev-parse", "--short", "HEAD"])
-        remote = _git_cmd(["remote", "get-url", "origin"])
-        return {"available": True, "branch": branch, "commit": commit, "remote": remote}
-    except Exception as exc:
-        return {"available": False, "error": str(exc), "branch": "", "commit": "", "remote": ""}
-
-
-class ExportGithubRequest(BaseModel):
-    registered_model_id: str | None = None
-    training_job_id: str | None = None
-    commit_and_push: bool = False
-    commit_message: str = ""
-
-
-@app.post(f"{settings.api_prefix}/registry/export-github")
-def export_model_to_github(req: ExportGithubRequest, db: Session = Depends(get_db)):
-    export_dir = ROOT_DIR / "models" / "exported"
-    export_dir.mkdir(parents=True, exist_ok=True)
-    git_info = get_git_status()
-
-    card: dict[str, Any] = {
-        "exported_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "platform": "ProvAI AutoML",
-        "git_branch": git_info.get("branch", ""),
-        "git_commit": git_info.get("commit", ""),
-        "github_remote": git_info.get("remote", ""),
-    }
-    run_id = ""
-    file_slug = "latest_model"
-
-    if req.registered_model_id:
-        rm = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == req.registered_model_id).first()
-        if not rm:
-            raise HTTPException(status_code=404, detail="Registered model not found.")
-        run_id = rm.run_id
-        file_slug = f"{re.sub(r'[^a-zA-Z0-9_]+', '_', rm.name)}_{rm.version}"
-        card.update({"model_name": rm.name, "model_version": rm.version, "alias": rm.alias, "experiment_id": rm.experiment_id, "run_id": rm.run_id, "algorithm": rm.algorithm, "dataset_version": rm.dataset_version})
-    elif req.training_job_id:
-        job = db.query(TrainingRunRecord).filter(TrainingRunRecord.id == req.training_job_id).first()
-        if not job:
-            raise HTTPException(status_code=404, detail="Training job not found.")
-        run_id = job.parent_run_id
-        file_slug = f"{re.sub(r'[^a-zA-Z0-9_]+', '_', job.table_name)}_{job.id}"
-        card.update({"job_id": job.id, "table_name": job.table_name, "best_model": job.best_model, "best_r2": job.best_r2, "best_rmse": job.best_rmse, "experiment_id": job.experiment_id, "run_id": job.parent_run_id})
-    else:
-        raise HTTPException(status_code=400, detail="Provide registered_model_id or training_job_id.")
-
-    if run_id:
-        try:
-            client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
-            r = client.get_run(run_id)
-            card["mlflow_metrics"] = {k: round(float(v), 4) for k, v in r.data.metrics.items() if not k.startswith("system/")}
-            card["mlflow_params"] = dict(r.data.params)
-            if git_info.get("available"):
-                try:
-                    client.set_tag(run_id, "mlflow.source.git.commit", git_info["commit"])
-                    client.set_tag(run_id, "mlflow.source.git.branch", git_info["branch"])
-                    client.set_tag(run_id, "mlflow.source.git.repoURL", git_info["remote"])
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    out_path = export_dir / f"{file_slug}.json"
-    out_path.write_text(json.dumps(card, indent=2), encoding="utf-8")
-    rel_path = f"models/exported/{file_slug}.json"
-
-    pushed = False
-    push_note = "Model card exported cleanly (no secrets included). Run the command below or enable Commit & Push to publish."
-    if req.commit_and_push and git_info.get("available"):
-        msg = (req.commit_message or f"Export MLflow model card {file_slug}").replace('"', "")
-        try:
-            _git_cmd(["add", rel_path])
-            _git_cmd(["commit", "-m", msg])
-            _git_cmd(["push", "origin", git_info["branch"] or "main"])
-            pushed = True
-            push_note = f"Committed and pushed ONLY {rel_path} to origin/{git_info['branch']}."
-        except Exception as exc:
-            push_note = f"Exported {rel_path}, but git push reported: {exc}"
-
-    _audit(db, "mlflow_github_export", "model_card", file_slug, f"pushed={pushed} path={rel_path}")
-    db.commit()
-    return {
-        "file_path": rel_path,
-        "git": git_info,
-        "pushed": pushed,
-        "message": push_note,
-        "command": f'git add {rel_path}; git commit -m "Export MLflow model card {file_slug}"; git push origin {git_info.get("branch") or "main"}',
-        "card": card,
-    }
 
 
 # ---------- Real Validation, Preprocessing Preview & ProvAI Conversational Suggestion ----------

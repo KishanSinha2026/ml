@@ -87,9 +87,14 @@ export interface MonitoringResponse {
   config: { psi_threshold: number; ks_alpha: number; frequency: 'Hourly' | 'Daily' | 'Weekly' };
   metrics: {
     prediction_volume: number;
+    lifetime_predictions?: number;
+    window_predictions?: number;
+    window_limit?: number;
     success_rate: number | null;
     error_rate: number | null;
+    p50_latency_ms?: number | null;
     p95_latency_ms: number | null;
+    p99_latency_ms?: number | null;
     max_psi: number | null;
   };
   mlflow?: {
@@ -329,7 +334,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  // Association Rules & MLflow <-> GitHub Export
+  // Association Rules (MLflow is the authoritative model lifecycle platform — no GitHub export)
   runAssociationRules: (payload: {
     connection_id: string;
     schema_name: string;
@@ -351,18 +356,6 @@ export const api = {
       run_id: string;
       rules: Array<{ antecedent: string[]; consequent: string[]; support: number; confidence: number; lift: number; count: number }>;
     }>('/automl/association-rules', { method: 'POST', body: JSON.stringify(payload) }),
-  getGitStatus: () =>
-    apiFetch<{ available: boolean; branch: string; commit: string; remote: string; error?: string }>('/registry/git-status'),
-  exportToGithub: (payload: {
-    registered_model_id?: string;
-    training_job_id?: string;
-    commit_and_push?: boolean;
-    commit_message?: string;
-  }) =>
-    apiFetch<{ file_path: string; pushed: boolean; message: string; command: string }>('/registry/export-github', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
 
   // Real Validation, Preprocessing Preview & ProvAI Suggestion Chat
   runValidation: (payload: {
