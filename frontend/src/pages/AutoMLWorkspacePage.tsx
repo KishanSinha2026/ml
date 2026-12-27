@@ -289,9 +289,14 @@ export function AutoMLWorkspacePage() {
             </div>
           </div>
 
-          <Button variant="secondary" size="sm" onClick={() => navigate('/')}>
-            Cancel
-          </Button>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button variant="secondary" size="sm" onClick={() => setLogsOpen(true)}>
+              <Terminal className="w-3.5 h-3.5" /> View Logs ({unifiedLogs.length})
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => navigate('/')}>
+              Cancel
+            </Button>
+          </div>
         </div>
 
         {/* Clean 9-step horizontal pill stepper matching AutoML Studio V2 screenshots */}
@@ -342,14 +347,7 @@ export function AutoMLWorkspacePage() {
 
       {/* Main Content + Right EXPERIMENT SUMMARY Card */}
       <div className="flex-1 px-6 pb-20 max-w-[1520px] mx-auto w-full grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        <div inert={busy} className="xl:col-span-9 min-w-0 relative">
-          {!(activeStage === 6 && (isTraining || trainingSubTab === 'runner')) && (
-            <div className="absolute top-5 right-5 z-10">
-              <Button variant="secondary" size="sm" onClick={() => setLogsOpen(true)}>
-                <Terminal className="w-3.5 h-3.5" /> View Logs ({unifiedLogs.length})
-              </Button>
-            </div>
-          )}
+        <div inert={busy} className="xl:col-span-9 min-w-0">
           {activeStage === 1 && <DetailsStepV2 />}
           {activeStage === 2 && <UploadCsvSourceStepV2 />}
           {activeStage === 3 && <ValidationStepV2 />}
