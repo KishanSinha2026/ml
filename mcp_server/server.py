@@ -30,7 +30,7 @@ from mcp.server.mcpserver import MCPServer
 from backend.app.core.database import SessionLocal
 from backend.app.models.entities import TrainingRunRecord
 from backend.app.main import _load_df_from_connection
-from backend.app.services.llm_service import ask_llm_with_context, get_llm_status
+from backend.app.services.llm_service import ask_llm_with_context, enrich_tool_result_with_llm, get_llm_status
 from ml_engine.profiler import profile_dataframe
 from ml_engine.recommendations import generate_rule_recommendations
 
@@ -58,7 +58,7 @@ def analyze_dataset_metadata(
     with SessionLocal() as db:
         df = _load_df_from_connection(db, connection_id, schema_name, table_name, selected_columns or None)
     report = profile_dataframe(df, target_column=target_column)
-    return {
+    return enrich_tool_result_with_llm("analyze_dataset_metadata", {
         "context": {"connection_id": connection_id, "schema_name": schema_name, "table_name": table_name, "target_column": target_column},
         "rows": report["rows"],
         "columns": report["columns"],
@@ -69,7 +69,7 @@ def analyze_dataset_metadata(
         "near_constant_columns": report["near_constant_columns"],
         "quality_score": report["quality_score"],
         "recommended_problem_type": "regression" if target_column in df.columns and df[target_column].dtype.kind in "if" else "classification",
-    }
+    })
 
 
 @mcp.tool()
@@ -86,13 +86,13 @@ def analyze_correlation_and_leakage(
     with SessionLocal() as db:
         df = _load_df_from_connection(db, connection_id, schema_name, table_name)
     report = profile_dataframe(df, target_column=target_column, corr_method=corr_method, excluded_columns=excluded_columns or [], corr_threshold=corr_threshold)
-    return {
+    return enrich_tool_result_with_llm("analyze_correlation_and_leakage", {
         "context": {"connection_id": connection_id, "schema_name": schema_name, "table_name": table_name, "target_column": target_column},
         "target_associations": report["target_associations"],
         "high_correlation_pairs": report["high_correlation_pairs"],
         "vif_scores": report["vif_scores"],
         "leakage_findings": report["leakage_findings"],
-    }
+    })
 
 
 @mcp.tool()
@@ -114,12 +114,12 @@ def recommend_preprocessing_and_algorithms(
         if n_rows < 5000
         else ["ridge", "gradient_boosting", "random_forest"]
     )
-    return {
+    return enrich_tool_result_with_llm("recommend_preprocessing_and_algorithms", {
         "source": "deterministic_rule",
         "context": {"connection_id": connection_id, "table_name": table_name, "target_column": target_column},
         "recommended_algorithms": recommended_algos,
         "recommendations": recs,
-    }
+    })
 
 
 @mcp.tool()
@@ -146,13 +146,13 @@ def recommend_validation_strategy(
         reason = "Continuous numeric target; standard shuffled K-Fold is appropriate."
     cv_folds = 3 if n_rows < 150 else 5 if n_rows < 10000 else 10
     split = {"train_pct": 70, "val_pct": 15, "test_pct": 15} if n_rows >= 200 else {"train_pct": 65, "val_pct": 20, "test_pct": 15}
-    return {
+    return enrich_tool_result_with_llm("recommend_validation_strategy", {
         "rows": n_rows,
         "recommended_strategy": strategy,
         "recommended_cv_folds": cv_folds,
         "recommended_split": split,
         "reason": reason,
-    }
+    })
 
 
 @mcp.tool()
@@ -171,7 +171,7 @@ def diagnose_model_health(
         raise ValueError(f"No model results recorded for training job '{training_job_id}'.")
 
     recs = generate_rule_recommendations(models=[target], gap_threshold=gap_threshold, low_score_threshold=low_score_threshold)
-    return {
+    return enrich_tool_result_with_llm("diagnose_model_health", {
         "source": "deterministic_rule",
         "training_job_id": training_job_id,
         "model_name": target["name"],
@@ -183,7 +183,7 @@ def diagnose_model_health(
         "health": target["health"],
         "explanation": target["healthExplanation"],
         "recommendations": recs,
-    }
+    })
 
 
 @mcp.tool()
@@ -208,7 +208,7 @@ def compare_models_and_select_champion(
 
     ranked = sorted(candidates, key=score, reverse=True)
     top = ranked[0]
-    return {
+    return enrich_tool_result_with_llm("compare_models_and_select_champion", {
         "training_job_id": training_job_id,
         "priority": priority,
         "recommended_champion": {"name": top["name"], "runId": top["runId"], "r2": top["r2"], "rmse": top["rmse"], "gap": top["generalizationGap"], "health": top["health"]},
@@ -217,7 +217,7 @@ def compare_models_and_select_champion(
             for i, m in enumerate(ranked)
         ],
         "note": "Human approval required before promoting to Champion or evaluating the locked holdout test split.",
-    }
+    })
 
 
 @mcp.tool()
@@ -236,7 +236,7 @@ def recommend_regularization_plan(training_job_id: str) -> dict[str, Any]:
         plan = {"preset": "none", "reg_l2_lambda": 0.5, "tree_max_depth": 10, "tree_min_samples_leaf": 2, "reason": f"Low validation R² ({val_r2:.3f}) with tiny gap ({gap:.2f}) signals possible underfitting."}
     else:
         plan = {"preset": "moderate", "reg_l2_lambda": 3.0, "tree_max_depth": 6, "tree_min_samples_leaf": 5, "reason": f"Moderate gap ({gap:.2f}) and R² ({val_r2:.3f}); balanced regularization recommended."}
-    return {"training_job_id": training_job_id, "based_on_model": top["name"], "measured_val_r2": val_r2, "measured_gap": gap, "recommended_plan": plan}
+    return enrich_tool_result_with_llm("recommend_regularization_plan", {"training_job_id": training_job_id, "based_on_model": top["name"], "measured_val_r2": val_r2, "measured_gap": gap, "recommended_plan": plan})
 
 
 @mcp.tool()
@@ -300,7 +300,7 @@ def auto_select_training_parameters(
                 prior_gap = float(top["generalizationGap"])
         except Exception:
             prior_gap = None
-    return auto_select_params_for_dataset(
+    return enrich_tool_result_with_llm("auto_select_training_parameters", auto_select_params_for_dataset(
         df,
         connection_id=connection_id,
         table_name=table_name,
@@ -310,7 +310,7 @@ def auto_select_training_parameters(
         user_column=user_column,
         item_column=item_column,
         prior_generalization_gap=prior_gap,
-    )
+    ))
 
 
 @mcp.tool()
@@ -323,7 +323,7 @@ def check_deployment_readiness(registered_model_id: str) -> dict[str, Any]:
         rec = db.query(RegisteredModelEntry).filter(RegisteredModelEntry.id == registered_model_id).first()
         if not rec:
             raise ValueError(f"Registered model '{registered_model_id}' not found.")
-        return _check_production_eligibility(db, rec, require_approved=True)
+        return enrich_tool_result_with_llm("check_deployment_readiness", _check_production_eligibility(db, rec, require_approved=True))
 
 
 @mcp.tool()
@@ -334,7 +334,7 @@ def analyze_model_drift(deployment_id: str) -> dict[str, Any]:
     with SessionLocal() as db:
         mon = get_monitoring(deployment_id=deployment_id, db=db)
         drifted = [f["feature"] for f in mon["drift"].get("features", []) if f.get("status") == "Drift Detected"]
-        return {
+        return enrich_tool_result_with_llm("analyze_model_drift", {
             "source": "deterministic_service",
             "deployment_id": deployment_id,
             "reference_scope": mon["mlflow"].get("reference_scope", ""),
@@ -343,7 +343,7 @@ def analyze_model_drift(deployment_id: str) -> dict[str, Any]:
             "max_psi": mon["metrics"].get("max_psi"),
             "open_alerts": sum(1 for a in mon["alerts"] if a.get("status") == "Open"),
             "retraining_recommended": bool(drifted),
-        }
+        })
 
 
 if __name__ == "__main__":

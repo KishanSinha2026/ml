@@ -3087,6 +3087,9 @@ def invoke_mcp_tool(req: McpInvokeRequest, db: Session = Depends(get_db)):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    if req.tool_name != "llm_explain_and_advise" and isinstance(result, dict):
+        from .services.llm_service import enrich_tool_result_with_llm
+        result = enrich_tool_result_with_llm(req.tool_name, result)
     lat = max(1, round((time.perf_counter() - t0) * 1000))
     exec_id = f"{'llm' if req.tool_name == 'llm_explain_and_advise' else 'det'}_{uuid.uuid4().hex[:8]}"
     db.add(McpExecutionLog(id=exec_id, tool_name=req.tool_name, module=module, execution_mode=exec_mode, status="completed", latency_ms=lat, arguments_json=json.dumps(args), summary=summary))

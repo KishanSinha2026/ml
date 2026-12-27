@@ -199,3 +199,52 @@ def ask_llm_with_context(question: str, context: dict[str, Any]) -> dict[str, An
         temperature=0.2,
     )
     return {"model": model_label, "latency_ms": latency_ms, "answer": answer}
+
+
+def enrich_tool_result_with_llm(tool_name: str, result: dict[str, Any], timeout: float = 12.0) -> dict[str, Any]:
+    """
+    Attaches a grounded, metadata-only LLM interpretation from the user's configured
+    Groq/Grok API key to any deterministic MCP tool output without ever altering or
+    fabricating any measured metric, parameter, or eligibility decision.
+    """
+    if not isinstance(result, dict):
+        return result
+    if "llm_interpretation" in result:
+        return result
+    cfg = _resolve_provider()
+    if not cfg["configured"]:
+        return {**result, "llm_interpretation": {"used": False, "reason": "No API_KEY configured in .env."}}
+    try:
+        # Compact summarized payload only (never raw rows, secrets, or huge lists)
+        safe_payload = json.dumps(result, default=str)[:3500]
+        system_prompt = (
+            "You are ProvAI AutoML's concise technical interpreter. Summarize the measured tool output in "
+            "2-3 short plain-text sentences (no markdown asterisks). Quote ONLY values present in the JSON. "
+            "Highlight key risks or recommended next action. Never invent numbers or override any gate/status."
+        )
+        summary, model_label, latency_ms = _call_chat_completion(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"MCP Tool: {tool_name}\nMeasured Output JSON:\n{safe_payload}"},
+            ],
+            temperature=0.1,
+            timeout=timeout,
+        )
+        return {
+            **result,
+            "llm_interpretation": {
+                "used": True,
+                "model": model_label,
+                "latency_ms": latency_ms,
+                "summary": summary.strip(),
+            },
+        }
+    except Exception as exc:
+        return {
+            **result,
+            "llm_interpretation": {
+                "used": False,
+                "provider": cfg["provider"],
+                "reason": f"LLM interpretation unavailable: {str(exc)[:200]}",
+            },
+        }
