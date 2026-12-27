@@ -1021,9 +1021,10 @@ def _run_training_job_worker(job_id: str, req: TrainRequest) -> None:
 
 @app.post(f"{settings.api_prefix}/automl/train/start")
 def start_training_async(req: TrainRequest):
-    unsupported = [a for a in req.algorithms if a not in SUPPORTED_ALGORITHMS]
+    allowed = SUPPORTED_CLASSIFIERS if req.classification else SUPPORTED_ALGORITHMS
+    unsupported = [a for a in req.algorithms if a not in allowed]
     if unsupported:
-        raise HTTPException(status_code=400, detail=f"Unsupported algorithm(s): {', '.join(unsupported)}. Supported: {', '.join(SUPPORTED_ALGORITHMS.keys())}")
+        raise HTTPException(status_code=400, detail=f"Unsupported algorithm(s): {', '.join(unsupported)}. Supported: {', '.join(allowed.keys())}")
     job_id = f"job_{uuid.uuid4().hex[:10]}"
     with _JOBS_LOCK:
         _ACTIVE_JOBS[job_id] = {
