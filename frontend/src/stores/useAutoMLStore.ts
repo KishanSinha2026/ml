@@ -119,6 +119,7 @@ export interface AutoMLStore {
   selectionThreshold?: number;
   fittedFeatures?: RealTrainResponse['preprocessing_summary'];
   classificationRun?: { id: string; models: ClassificationCandidate[] };
+  categoryRunResult?: { category: string; data: unknown } | null;
   featureSelectionPreset: 'max_perf' | 'balanced' | 'explainability' | 'minimal';
   pcaEnabled: boolean;
   pcaComponents: number;
@@ -623,9 +624,134 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
       const health = await api.health();
       if (health.training_dependency_error) throw new Error(health.training_dependency_error);
       const classification = s.mlCategory === 'classification';
-      if (!classification && s.mlCategory !== 'regression') throw new Error('This training route supports regression and classification only.');
+      const snapshot = s.uploadedSnapshot;
+      const snapId =
+        snapshot &&
+        snapshot.connection === s.selectedConnectionId &&
+        snapshot.schema === s.selectedSchema &&
+        snapshot.table === s.selectedTable &&
+        !s.rowFilterSql.trim() &&
+        !s.customSqlMode &&
+        s.samplingStrategy === 'none'
+          ? snapshot.id
+          : undefined;
+
+      // Category-aware dispatch for all 6 genuine ML categories
+      if (s.mlCategory === 'clustering') {
+        const res = await api.runClustering({
+          connection_id: s.selectedConnectionId,
+          schema_name: s.selectedSchema,
+          table_name: s.selectedTable,
+          snapshot_id: snapId,
+          selected_columns: s.selectedDatasetColumns,
+          excluded_columns: s.excludedColumns,
+          algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
+          n_clusters: 3,
+          random_seed: s.randomSeed,
+        });
+        set({
+          isTraining: false,
+          activeJobStatus: 'completed',
+          activeJobStage: 'Completed',
+          activeJobProgress: 100,
+          trainingRunComplete: true,
+          workflowStatus: 'Evaluated',
+          categoryRunResult: { category: 'clustering', data: res },
+          trainingLogs: [`Clustering completed: ${res.models.length} algorithm(s) across ${res.rows} rows (snapshot ${res.dataset_snapshot_id || 'auto'}).`],
+        });
+        return;
+      }
+      if (s.mlCategory === 'anomaly_detection') {
+        const res = await api.runAnomaly({
+          connection_id: s.selectedConnectionId,
+          schema_name: s.selectedSchema,
+          table_name: s.selectedTable,
+          snapshot_id: snapId,
+          selected_columns: s.selectedDatasetColumns,
+          excluded_columns: s.excludedColumns,
+          algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
+          contamination: 0.05,
+          random_seed: s.randomSeed,
+        });
+        set({
+          isTraining: false,
+          activeJobStatus: 'completed',
+          activeJobStage: 'Completed',
+          activeJobProgress: 100,
+          trainingRunComplete: true,
+          workflowStatus: 'Evaluated',
+          categoryRunResult: { category: 'anomaly_detection', data: res },
+          trainingLogs: [`Anomaly detection completed: ${res.models.length} algorithm(s) across ${res.rows} rows (snapshot ${res.dataset_snapshot_id || 'auto'}).`],
+        });
+        return;
+      }
+      if (s.mlCategory === 'forecasting') {
+        if (!s.timeColumn || !s.targetColumn) {
+          throw new Error('Forecasting requires both a Time column and a Target column.');
+        }
+        const res = await api.runForecasting({
+          connection_id: s.selectedConnectionId,
+          schema_name: s.selectedSchema,
+          table_name: s.selectedTable,
+          snapshot_id: snapId,
+          time_column: s.timeColumn,
+          target_column: s.targetColumn,
+          algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
+          n_lags: 4,
+          horizon: 3,
+          cv_folds: Math.min(5, Math.max(2, s.cvFolds)),
+          test_size: s.testPct / 100,
+          random_seed: s.randomSeed,
+        });
+        set({
+          isTraining: false,
+          activeJobStatus: 'completed',
+          activeJobStage: 'Completed',
+          activeJobProgress: 100,
+          trainingRunComplete: true,
+          workflowStatus: 'Evaluated',
+          categoryRunResult: { category: 'forecasting', data: res },
+          trainingLogs: [`Forecasting completed: ${res.models.length} model(s), horizon=${res.horizon}, MLflow exp=${res.experiment_id}.`],
+        });
+        return;
+      }
+      if (s.mlCategory === 'recommendation') {
+        if (!s.entityIdColumn || !s.itemColumn) {
+          throw new Error('Recommendation requires both a User ID column and an Item column.');
+        }
+        const res = await api.runRecommendation({
+          connection_id: s.selectedConnectionId,
+          schema_name: s.selectedSchema,
+          table_name: s.selectedTable,
+          snapshot_id: snapId,
+          user_column: s.entityIdColumn,
+          item_column: s.itemColumn,
+          rating_column: s.targetColumn || undefined,
+          algorithms: s.selectedAlgorithms.length ? s.selectedAlgorithms : undefined,
+          top_k: 5,
+          random_seed: s.randomSeed,
+        });
+        set({
+          isTraining: false,
+          activeJobStatus: 'completed',
+          activeJobStage: 'Completed',
+          activeJobProgress: 100,
+          trainingRunComplete: true,
+          workflowStatus: 'Evaluated',
+          categoryRunResult: { category: 'recommendation', data: res },
+          trainingLogs: [`Recommendation completed: ${res.models.length} model(s), top_k=${res.top_k}, evaluated_users=${res.evaluated_users}, MLflow exp=${res.experiment_id}.`],
+        });
+        return;
+      }
+
+      if (!classification && s.mlCategory !== 'regression') {
+        throw new Error(`Unsupported ML category: ${s.mlCategory}`);
+      }
       const supported = classification ? health.supported_classifiers : health.supported_algorithms;
-      if (s.splitStrategy !== (classification ? 'stratified_kfold' : 'kfold')) throw new Error('Unsupported validation strategy for the selected task.');
+      const allowedStrategies = ['kfold', 'stratified_kfold', 'group_kfold', 'repeated_kfold', 'timeseries_split'];
+      if (!allowedStrategies.includes(s.splitStrategy)) {
+        throw new Error(`Unsupported validation strategy '${s.splitStrategy}'.`);
+      }
       const validAlgos = s.selectedAlgorithms.filter((a) => supported.includes(a));
       if (!validAlgos.length || validAlgos.length !== s.selectedAlgorithms.length) {
         set({
@@ -636,13 +762,9 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         return;
       }
 
-      const snapshot = s.uploadedSnapshot;
       const startRes = await api.startTraining({
         classification,
-        snapshot_id: snapshot && snapshot.connection === s.selectedConnectionId &&
-          snapshot.schema === s.selectedSchema && snapshot.table === s.selectedTable &&
-          !s.rowFilterSql.trim() && !s.customSqlMode && s.samplingStrategy === 'none'
-          ? snapshot.id : undefined,
+        snapshot_id: snapId,
         connection_id: s.selectedConnectionId,
         schema_name: s.selectedSchema,
         table_name: s.selectedTable,
@@ -662,12 +784,15 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
         algorithms: validAlgos,
         training_mode: s.trainingMode,
         cv_folds: s.cvFolds,
+        validation_strategy: s.splitStrategy,
+        group_column: s.entityIdColumn || '',
+        time_column: s.timeColumn || '',
         test_size: s.testPct / 100,
         val_size: s.valPct / 100,
         random_seed: s.randomSeed,
         shuffle_split: s.shuffleSplit,
         remove_duplicates: s.removeDuplicates,
-        optuna_enabled: !classification && s.optunaEnabled,
+        optuna_enabled: s.optunaEnabled,
         optuna_trials: s.optunaTrials,
         optimization_metric: classification ? 'cv_f1_mean' : s.optimizationMetric,
         timeout_sec: s.timeoutSec,

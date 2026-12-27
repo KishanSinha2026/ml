@@ -30,17 +30,23 @@ def _safe_mape(y_true: np.ndarray, y_pred: np.ndarray) -> float | None:
     return round(float(np.mean(np.abs((y_true[mask] - y_pred[mask]) / y_true[mask])) * 100.0), 4)
 
 
-def _metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, Any]:
+def _metrics(y_true: np.ndarray, y_pred: np.ndarray, in_sample_naive_mae: float | None = None) -> dict[str, Any]:
     err = y_true - y_pred
     mae = float(np.mean(np.abs(err)))
     rmse = float(np.sqrt(np.mean(err ** 2)))
     ss_res = float(np.sum(err ** 2))
     ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
     r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else 0.0
+    denom = (np.abs(y_true) + np.abs(y_pred)) / 2.0
+    smape_mask = denom > 1e-8
+    smape = round(float(np.mean(np.abs(err[smape_mask]) / denom[smape_mask]) * 100.0), 4) if np.any(smape_mask) else None
+    mase = round(mae / in_sample_naive_mae, 4) if (in_sample_naive_mae is not None and in_sample_naive_mae > 1e-8) else None
     return {
         "mae": round(mae, 4),
         "rmse": round(rmse, 4),
         "mape": _safe_mape(y_true, y_pred),
+        "smape": smape,
+        "mase": mase,
         "r2": round(r2, 4),
     }
 
@@ -131,6 +137,7 @@ def train_forecasting_suite(
             parent_run_id = parent_ctx.__enter__().info.run_id
             mlflow.log_params({"time_column": time_column, "target_column": target_column, "n_lags": eff_lags, "horizon": int(horizon), "cv_folds": eff_folds})
 
+        in_sample_naive_mae = float(np.mean(np.abs(np.diff(y_train)))) if len(y_train) >= 2 else None
         for aid, is_base in plan:
             mt0 = time.perf_counter()
             if is_base:
@@ -157,24 +164,64 @@ def train_forecasting_suite(
                     future_preds.append(round(nxt, 4))
                     buf.append(nxt)
 
-            hold_m = _metrics(y_hold, hold_pred)
+            hold_m = _metrics(y_hold, hold_pred, in_sample_naive_mae=in_sample_naive_mae)
             metrics = {
                 **hold_m,
                 "cv_mae_mean": round(float(np.mean(cv_maes)), 4),
                 "cv_mae_std": round(float(np.std(cv_maes)), 4),
             }
             run_id = ""
+            pyfunc_uri = None
             if mlflow_tracking_uri:
                 with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as ch:
                     run_id = ch.info.run_id
                     mlflow.log_metrics({k: v for k, v in metrics.items() if v is not None})
                     mlflow.log_dict({"horizon": int(horizon), "forecast": future_preds}, "evaluation/forecast.json")
+                    # Log genuine MLflow PyFunc preserving lag history & recursive forecasting state
+                    tail_hist = [float(v) for v in values[-eff_lags:]]
+
+                    class _ForecastPyfunc(mlflow.pyfunc.PythonModel):
+                        def __init__(self, model_obj, n_l, history, baseline_flag):
+                            self.model_obj = model_obj
+                            self.n_l = n_l
+                            self.history = history
+                            self.baseline_flag = baseline_flag
+
+                        def predict(self, context, model_input):
+                            steps = int(model_input["horizon"].iloc[0]) if "horizon" in model_input else 1
+                            buf = list(self.history)
+                            out = []
+                            for _ in range(max(1, steps)):
+                                if self.baseline_flag or self.model_obj is None:
+                                    nxt = float(buf[-1])
+                                else:
+                                    w = np.asarray(buf[-self.n_l:], dtype=float)
+                                    fv = np.asarray([list(w[::-1]) + [float(np.mean(w)), float(np.std(w))]], dtype=float)
+                                    nxt = float(self.model_obj.predict(fv)[0])
+                                out.append(round(nxt, 4))
+                                buf.append(nxt)
+                            return out
+
+                    sample_in = pd.DataFrame({"horizon": [int(horizon)]})
+                    try:
+                        from mlflow.models.signature import infer_signature
+                        sig = infer_signature(sample_in, np.asarray(future_preds, dtype=float))
+                        info = mlflow.pyfunc.log_model(
+                            name="pyfunc_model",
+                            python_model=_ForecastPyfunc(None if is_base else est, eff_lags, tail_hist, is_base),
+                            signature=sig,
+                            input_example=sample_in,
+                        )
+                        pyfunc_uri = info.model_uri
+                    except Exception:
+                        pyfunc_uri = None
 
             results.append({
                 "algorithmId": aid,
                 "name": SUPPORTED_FORECASTERS[aid],
                 "isBaseline": is_base,
                 "runId": run_id,
+                "pyfuncUri": pyfunc_uri,
                 "metrics": metrics,
                 "forecast": future_preds,
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),

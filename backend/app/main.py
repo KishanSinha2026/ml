@@ -3024,6 +3024,7 @@ class ClusteringRequest(BaseModel):
     connection_id: str
     schema_name: str = "main"
     table_name: str
+    snapshot_id: str | None = None
     selected_columns: list[str] = Field(default_factory=list)
     excluded_columns: list[str] = Field(default_factory=list)
     algorithms: list[str] = Field(default_factory=lambda: ["kmeans", "minibatch_kmeans", "gmm", "agglomerative", "dbscan"])
@@ -3034,7 +3035,13 @@ class ClusteringRequest(BaseModel):
 @app.post(f"{settings.api_prefix}/automl/clustering/run")
 def run_clustering_endpoint(req: ClusteringRequest, db: Session = Depends(get_db)):
     try:
-        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        if req.snapshot_id:
+            df = _load_df_from_snapshot(db, req.snapshot_id)
+            snap_id = req.snapshot_id
+            snap_sha = db.get(DatasetSnapshot, snap_id).fingerprint_sha256
+        else:
+            df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+            snap_id, snap_sha = _create_immutable_snapshot(db, req.connection_id, req.schema_name, req.table_name, df, req.selected_columns or None)
         res = train_clustering_suite(
             df,
             selected_columns=req.selected_columns or None,
@@ -3043,7 +3050,8 @@ def run_clustering_endpoint(req: ClusteringRequest, db: Session = Depends(get_db
             n_clusters=req.n_clusters,
             random_seed=req.random_seed,
         )
-        _audit(db, "clustering_completed", "dataset", req.table_name, f"k={req.n_clusters}, models={len(res['models'])}")
+        res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
+        _audit(db, "clustering_completed", "dataset", req.table_name, f"snap={snap_id}, k={req.n_clusters}, models={len(res['models'])}")
         db.commit()
         return res
     except Exception as exc:
@@ -3054,6 +3062,7 @@ class AnomalyRequest(BaseModel):
     connection_id: str
     schema_name: str = "main"
     table_name: str
+    snapshot_id: str | None = None
     selected_columns: list[str] = Field(default_factory=list)
     excluded_columns: list[str] = Field(default_factory=list)
     algorithms: list[str] = Field(default_factory=lambda: ["isolation_forest", "lof", "one_class_svm"])
@@ -3064,7 +3073,13 @@ class AnomalyRequest(BaseModel):
 @app.post(f"{settings.api_prefix}/automl/anomaly/run")
 def run_anomaly_endpoint(req: AnomalyRequest, db: Session = Depends(get_db)):
     try:
-        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        if req.snapshot_id:
+            df = _load_df_from_snapshot(db, req.snapshot_id)
+            snap_id = req.snapshot_id
+            snap_sha = db.get(DatasetSnapshot, snap_id).fingerprint_sha256
+        else:
+            df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+            snap_id, snap_sha = _create_immutable_snapshot(db, req.connection_id, req.schema_name, req.table_name, df, req.selected_columns or None)
         res = train_anomaly_suite(
             df,
             selected_columns=req.selected_columns or None,
@@ -3073,7 +3088,8 @@ def run_anomaly_endpoint(req: AnomalyRequest, db: Session = Depends(get_db)):
             contamination=req.contamination,
             random_seed=req.random_seed,
         )
-        _audit(db, "anomaly_detection_completed", "dataset", req.table_name, f"contamination={req.contamination}")
+        res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
+        _audit(db, "anomaly_detection_completed", "dataset", req.table_name, f"snap={snap_id}, contamination={req.contamination}")
         db.commit()
         return res
     except Exception as exc:
@@ -3084,6 +3100,7 @@ class ForecastingRequest(BaseModel):
     connection_id: str
     schema_name: str = "main"
     table_name: str
+    snapshot_id: str | None = None
     time_column: str
     target_column: str
     algorithms: list[str] = Field(default_factory=lambda: ["ridge_lag", "random_forest_lag", "gradient_boosting_lag"])
@@ -3098,7 +3115,13 @@ class ForecastingRequest(BaseModel):
 def run_forecasting_endpoint(req: ForecastingRequest, db: Session = Depends(get_db)):
     try:
         from ml_engine.forecasting import train_forecasting_suite
-        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        if req.snapshot_id:
+            df = _load_df_from_snapshot(db, req.snapshot_id)
+            snap_id = req.snapshot_id
+            snap_sha = db.get(DatasetSnapshot, snap_id).fingerprint_sha256
+        else:
+            df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+            snap_id, snap_sha = _create_immutable_snapshot(db, req.connection_id, req.schema_name, req.table_name, df)
         res = train_forecasting_suite(
             df,
             time_column=req.time_column,
@@ -3112,7 +3135,8 @@ def run_forecasting_endpoint(req: ForecastingRequest, db: Session = Depends(get_
             mlflow_tracking_uri=settings.mlflow_tracking_uri,
             mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_forecasting_{req.table_name}",
         )
-        _audit(db, "forecasting_completed", "dataset", req.table_name, f"target={req.target_column}, horizon={req.horizon}")
+        res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
+        _audit(db, "forecasting_completed", "dataset", req.table_name, f"snap={snap_id}, target={req.target_column}, horizon={req.horizon}")
         db.commit()
         return res
     except Exception as exc:
@@ -3123,6 +3147,7 @@ class RecommendationRequest(BaseModel):
     connection_id: str
     schema_name: str = "main"
     table_name: str
+    snapshot_id: str | None = None
     user_column: str
     item_column: str
     rating_column: str | None = None
@@ -3136,7 +3161,13 @@ class RecommendationRequest(BaseModel):
 def run_recommendation_endpoint(req: RecommendationRequest, db: Session = Depends(get_db)):
     try:
         from ml_engine.recommendation import train_recommendation_suite
-        df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+        if req.snapshot_id:
+            df = _load_df_from_snapshot(db, req.snapshot_id)
+            snap_id = req.snapshot_id
+            snap_sha = db.get(DatasetSnapshot, snap_id).fingerprint_sha256
+        else:
+            df = _load_df_from_connection(db, req.connection_id, req.schema_name, req.table_name)
+            snap_id, snap_sha = _create_immutable_snapshot(db, req.connection_id, req.schema_name, req.table_name, df)
         res = train_recommendation_suite(
             df,
             user_column=req.user_column,
@@ -3149,7 +3180,8 @@ def run_recommendation_endpoint(req: RecommendationRequest, db: Session = Depend
             mlflow_tracking_uri=settings.mlflow_tracking_uri,
             mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_recommendation_{req.table_name}",
         )
-        _audit(db, "recommendation_completed", "dataset", req.table_name, f"user={req.user_column}, item={req.item_column}, k={req.top_k}")
+        res.update(dataset_snapshot_id=snap_id, dataset_snapshot_sha256=snap_sha)
+        _audit(db, "recommendation_completed", "dataset", req.table_name, f"snap={snap_id}, user={req.user_column}, item={req.item_column}, k={req.top_k}")
         db.commit()
         return res
     except Exception as exc:
@@ -3820,9 +3852,11 @@ def provai_chat(req: ProvAIChatRequest, db: Session = Depends(get_db)):
             else:
                 algos = ["linear_regression", "ridge", "lasso", "decision_tree"]
             if wants_forecast:
+                problem_type = "forecasting"
+                algos = ["ridge_lag", "random_forest_lag", "gradient_boosting_lag"]
                 reason = (
-                    f"Dedicated forecasting (ARIMA/SARIMA/Prophet) is not yet available in this runtime. "
-                    f"For continuous target '{inferred_target}' ({t_uniq:,} unique values), use supervised regression with `validation_strategy='timeseries_split'` and an explicit chronological time column."
+                    f"Use the Forecasting engine (`POST /automl/forecasting/run`) with chronological lag features "
+                    f"and `timeseries_split` for target '{inferred_target}' ({t_uniq:,} unique values)."
                 )
             else:
                 reason = f"Target '{inferred_target}' is continuous numeric ({t_uniq:,} unique values) across {n_rows:,} rows."

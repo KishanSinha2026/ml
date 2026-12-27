@@ -159,8 +159,8 @@ def test_provai_chat_classifies_code_targets_and_disables_unsupported_batch():
                 })
                 assert r_fc.status_code == 200
                 sug_fc = r_fc.json()["suggestion"]
+                assert sug_fc["problem_type"] == "forecasting"
                 assert "timeseries_split" in sug_fc["reason"]
-                assert "not yet available" in sug_fc["reason"]
                 assert sug_fc["batch_enabled"] is False
         finally:
             main_mod.app.dependency_overrides.clear()

@@ -550,13 +550,10 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
                 className="w-full px-3 py-2 border border-[#E2E8F0] rounded-[8px] text-[12.5px] bg-white focus:outline-none focus:border-[#2563EB]"
               >
                 <option disabled={classification} value="kfold">K-Fold Cross-Validation</option>
-                <option disabled={!classification} value="stratified_kfold">Stratified K-Fold</option>
-                <option disabled value="group_kfold">Group K-Fold</option>
-                <option disabled value="timeseries_cv">Time-Series CV</option>
-                <option disabled value="random">Random Holdout Split</option>
-                <option disabled value="stratified">Stratified Holdout</option>
-                <option disabled value="group">Group-aware Split</option>
-                <option disabled value="time">Time-based Split</option>
+                <option value="stratified_kfold">Stratified K-Fold</option>
+                <option value="group_kfold">Group K-Fold (requires Entity ID)</option>
+                <option value="repeated_kfold">Repeated K-Fold</option>
+                <option value="timeseries_split">Time-Series Split (requires Time col)</option>
               </select>
             </div>
             <div>
@@ -672,8 +669,8 @@ export function TrainingConfigStep({ onStartTraining }: { onStartTraining: () =>
             <label className="inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer">
               <input
                 type="checkbox"
-                disabled={classification || !backendHealth?.optuna_available}
-                checked={!classification && optunaEnabled}
+                disabled={!backendHealth?.optuna_available}
+                checked={optunaEnabled}
                 onChange={(e) => setTrainingSettings({ optunaEnabled: e.target.checked })}
               />
               Optuna Enabled

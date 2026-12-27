@@ -488,6 +488,95 @@ export const api = {
       run_id: string;
       rules: Array<{ antecedent: string[]; consequent: string[]; support: number; confidence: number; lift: number; count: number }>;
     }>('/automl/association-rules', { method: 'POST', body: JSON.stringify(payload) }),
+  runClustering: (payload: {
+    connection_id: string;
+    schema_name: string;
+    table_name: string;
+    snapshot_id?: string;
+    selected_columns?: string[];
+    excluded_columns?: string[];
+    algorithms?: string[];
+    n_clusters: number;
+    random_seed?: number;
+  }) =>
+    apiFetch<{
+      problem_type: string;
+      engine: string;
+      dataset_snapshot_id?: string;
+      rows: number;
+      duration_ms: number;
+      models: Array<{ algorithmId: string; name: string; metrics: Record<string, number | null>; durationMs: number }>;
+    }>('/automl/clustering/run', { method: 'POST', body: JSON.stringify(payload) }),
+  runAnomaly: (payload: {
+    connection_id: string;
+    schema_name: string;
+    table_name: string;
+    snapshot_id?: string;
+    selected_columns?: string[];
+    excluded_columns?: string[];
+    algorithms?: string[];
+    contamination: number;
+    random_seed?: number;
+  }) =>
+    apiFetch<{
+      problem_type: string;
+      engine: string;
+      dataset_snapshot_id?: string;
+      rows: number;
+      duration_ms: number;
+      models: Array<{ algorithmId: string; name: string; anomalies_detected: number; anomaly_rate_pct: number; score_mean: number; score_p95: number; durationMs: number }>;
+    }>('/automl/anomaly/run', { method: 'POST', body: JSON.stringify(payload) }),
+  runForecasting: (payload: {
+    connection_id: string;
+    schema_name: string;
+    table_name: string;
+    snapshot_id?: string;
+    time_column: string;
+    target_column: string;
+    algorithms?: string[];
+    n_lags: number;
+    horizon: number;
+    cv_folds: number;
+    test_size?: number;
+    random_seed?: number;
+  }) =>
+    apiFetch<{
+      problem_type: string;
+      engine: string;
+      experiment_id: string;
+      parent_run_id: string;
+      dataset_snapshot_id?: string;
+      n_timestamps: number;
+      horizon: number;
+      duration_ms: number;
+      models: Array<{ algorithmId: string; name: string; isBaseline: boolean; runId: string; pyfuncUri?: string | null; metrics: Record<string, number | null>; forecast: number[]; rank: number }>;
+    }>('/automl/forecasting/run', { method: 'POST', body: JSON.stringify(payload) }),
+  runRecommendation: (payload: {
+    connection_id: string;
+    schema_name: string;
+    table_name: string;
+    snapshot_id?: string;
+    user_column: string;
+    item_column: string;
+    rating_column?: string;
+    algorithms?: string[];
+    top_k: number;
+    n_factors?: number;
+    random_seed?: number;
+  }) =>
+    apiFetch<{
+      problem_type: string;
+      engine: string;
+      experiment_id: string;
+      parent_run_id: string;
+      dataset_snapshot_id?: string;
+      n_users: number;
+      n_items: number;
+      evaluated_users: number;
+      top_k: number;
+      duration_ms: number;
+      models: Array<{ algorithmId: string; name: string; isBaseline: boolean; runId: string; pyfuncUri?: string | null; metrics: Record<string, number | null>; sample_recommendations?: Array<{ user: string; items: Array<{ item: string; score: number }> }>; rank: number }>;
+    }>('/automl/recommendation/run', { method: 'POST', body: JSON.stringify(payload) }),
 
   // Real Validation, Preprocessing Preview & ProvAI Suggestion Chat
   runValidation: (payload: {

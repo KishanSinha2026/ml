@@ -107,6 +107,8 @@ def test_category5_forecasting_e2e():
     assert res["validation_strategy"] == "timeseries_split"
     ridge = next(m for m in res["models"] if m["algorithmId"] == "ridge_lag")
     assert ridge["metrics"]["r2"] > 0.85
+    assert "smape" in ridge["metrics"]
+    assert "mase" in ridge["metrics"]
     assert len(ridge["forecast"]) == 5
 
 
@@ -128,7 +130,10 @@ def test_category6_recommendation_e2e():
     assert res["evaluated_users"] == 12
     cf = next(m for m in res["models"] if m["algorithmId"] == "item_knn_cosine")
     assert cf["metrics"]["hit_rate_at_k"] >= 0.5
+    assert "ndcg_at_k" in cf["metrics"]
+    assert "map_at_k" in cf["metrics"]
     assert cf["metrics"]["catalog_coverage"] > 0.0
+    assert cf["cold_start_policy"] == "popularity_fallback"
 
 
 def test_capability_registry_reports_all_six_categories():

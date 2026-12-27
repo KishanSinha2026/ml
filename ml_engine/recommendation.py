@@ -30,7 +30,7 @@ def _eval_topk(
     holdout_by_user: dict[int, set[int]],
     k: int,
 ) -> dict[str, float]:
-    precisions, recalls, hits = [], [], []
+    precisions, recalls, hits, ndcgs, maps = [], [], [], [], []
     recommended_items: set[int] = set()
     eff_k = max(1, min(int(k), len(items)))
     for u_idx, true_items in holdout_by_user.items():
@@ -43,10 +43,24 @@ def _eval_topk(
         precisions.append(overlap / eff_k)
         recalls.append(overlap / max(1, len(true_items)))
         hits.append(1.0 if overlap > 0 else 0.0)
+        # NDCG@K & AP@K
+        dcg = 0.0
+        ap_sum = 0.0
+        hit_cnt = 0
+        for rank_i, item_id in enumerate(top_idx, start=1):
+            if int(item_id) in true_items:
+                dcg += 1.0 / np.log2(rank_i + 1)
+                hit_cnt += 1
+                ap_sum += hit_cnt / rank_i
+        idcg = sum(1.0 / np.log2(r + 1) for r in range(1, min(len(true_items), eff_k) + 1))
+        ndcgs.append(dcg / idcg if idcg > 0 else 0.0)
+        maps.append(ap_sum / max(1, min(len(true_items), eff_k)))
     return {
         "precision_at_k": round(float(np.mean(precisions)) if precisions else 0.0, 4),
         "recall_at_k": round(float(np.mean(recalls)) if recalls else 0.0, 4),
         "hit_rate_at_k": round(float(np.mean(hits)) if hits else 0.0, 4),
+        "ndcg_at_k": round(float(np.mean(ndcgs)) if ndcgs else 0.0, 4),
+        "map_at_k": round(float(np.mean(maps)) if maps else 0.0, 4),
         "catalog_coverage": round(len(recommended_items) / max(1, len(items)), 4),
     }
 
@@ -142,18 +156,75 @@ def train_recommendation_suite(
                 score_mat = (u_s[:, :k_fac] * s_vals[:k_fac]) @ vt_s[:k_fac, :]
 
             metrics = _eval_topk(users, items, train_mat, score_mat, holdout_by_user, top_k)
+            pop_order = np.argsort(train_mat.sum(axis=0))[::-1]
+            # Sample real Top-K recommendations for up to 5 evaluated users
+            sample_recs = []
+            for u_idx in list(holdout_by_user.keys())[:5]:
+                sc = score_mat[u_idx].copy()
+                sc[train_mat[u_idx] > 0] = -np.inf
+                top_i = np.argsort(sc)[::-1][:max(1, min(int(top_k), len(items)))]
+                sample_recs.append({
+                    "user": users[u_idx],
+                    "items": [{"item": items[int(ii)], "score": round(float(sc[int(ii)]), 4)} for ii in top_i if np.isfinite(sc[int(ii)])],
+                })
             run_id = ""
+            pyfunc_uri = None
             if mlflow_tracking_uri:
                 with mlflow.start_run(experiment_id=exp_id, run_name=aid, nested=True, log_system_metrics=False) as ch:
                     run_id = ch.info.run_id
                     mlflow.log_metrics(metrics)
+                    mlflow.log_dict({"cold_start_policy": "popularity_fallback", "sample_recommendations": sample_recs}, "evaluation/recommendations.json")
+                    # Log genuine MLflow PyFunc preserving mappings, fitted matrix, and cold-start popularity fallback
+                    u_index = {u: i for i, u in enumerate(users)}
+
+                    class _RecPyfunc(mlflow.pyfunc.PythonModel):
+                        def __init__(self, u_idx_map, item_names, tr_m, sc_m, pop_idx, k_def):
+                            self.u_idx_map = u_idx_map
+                            self.item_names = item_names
+                            self.tr_m = tr_m
+                            self.sc_m = sc_m
+                            self.pop_idx = pop_idx
+                            self.k_def = k_def
+
+                        def predict(self, context, model_input):
+                            out = []
+                            for _, row in model_input.iterrows():
+                                uid = str(row.get("user_id", ""))
+                                k_req = max(1, min(int(row.get("top_k", self.k_def)), len(self.item_names)))
+                                if uid not in self.u_idx_map:
+                                    # Documented cold-start fallback: globally popular items
+                                    out.append([self.item_names[int(i)] for i in self.pop_idx[:k_req]])
+                                else:
+                                    ui = self.u_idx_map[uid]
+                                    s_v = self.sc_m[ui].copy()
+                                    s_v[self.tr_m[ui] > 0] = -np.inf
+                                    top_r = np.argsort(s_v)[::-1][:k_req]
+                                    out.append([self.item_names[int(i)] for i in top_r])
+                            return out
+
+                    sample_in = pd.DataFrame({"user_id": [users[0]], "top_k": [int(top_k)]})
+                    try:
+                        from mlflow.models.signature import infer_signature
+                        sig = infer_signature(sample_in, [[items[0]]])
+                        info = mlflow.pyfunc.log_model(
+                            name="pyfunc_model",
+                            python_model=_RecPyfunc(u_index, items, train_mat, score_mat, pop_order, int(top_k)),
+                            signature=sig,
+                            input_example=sample_in,
+                        )
+                        pyfunc_uri = info.model_uri
+                    except Exception:
+                        pyfunc_uri = None
 
             results.append({
                 "algorithmId": aid,
                 "name": SUPPORTED_RECOMMENDERS[aid],
                 "isBaseline": is_base,
                 "runId": run_id,
+                "pyfuncUri": pyfunc_uri,
                 "metrics": metrics,
+                "sample_recommendations": sample_recs,
+                "cold_start_policy": "popularity_fallback",
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
             })
 
