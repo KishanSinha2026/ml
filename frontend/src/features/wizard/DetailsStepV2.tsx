@@ -28,11 +28,11 @@ export function DetailsStepV2() {
 
   return (
     <div className="bg-white border border-[#E2E8F0] rounded-[12px] p-6 space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="space-y-1 pr-36">
         <h2 className="text-[16px] font-semibold text-[#0F172A]">Step 1 · Experiment details</h2>
-        <span className="text-[12px] text-[#64748B]">
+        <p className="text-[12px] text-[#64748B]">
           Supervised / Unsupervised &amp; ML category are chosen once in Step 4 (Features), after uploading and validating your CSV.
-        </span>
+        </p>
       </div>
 
       <div className="space-y-4">

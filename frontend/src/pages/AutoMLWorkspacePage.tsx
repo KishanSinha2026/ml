@@ -342,7 +342,14 @@ export function AutoMLWorkspacePage() {
 
       {/* Main Content + Right EXPERIMENT SUMMARY Card */}
       <div className="flex-1 px-6 pb-20 max-w-[1520px] mx-auto w-full grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        <div inert={busy} className="xl:col-span-9 min-w-0">
+        <div inert={busy} className="xl:col-span-9 min-w-0 relative">
+          {!(activeStage === 6 && (isTraining || trainingSubTab === 'runner')) && (
+            <div className="absolute top-5 right-5 z-10">
+              <Button variant="secondary" size="sm" onClick={() => setLogsOpen(true)}>
+                <Terminal className="w-3.5 h-3.5" /> View Logs ({unifiedLogs.length})
+              </Button>
+            </div>
+          )}
           {activeStage === 1 && <DetailsStepV2 />}
           {activeStage === 2 && <UploadCsvSourceStepV2 />}
           {activeStage === 3 && <ValidationStepV2 />}
@@ -394,13 +401,8 @@ export function AutoMLWorkspacePage() {
         {/* Sticky Right-hand EXPERIMENT SUMMARY Panel + compact View Logs button (exact match to Training step) */}
         <aside className="xl:col-span-3 xl:sticky xl:top-[68px] space-y-3">
           <div className="bg-white border border-[#E2E8F0] rounded-[12px] p-5 space-y-4 shadow-subtle">
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-[#0F172A]">
-                Experiment Summary
-              </div>
-              <Button variant="secondary" size="sm" onClick={() => setLogsOpen(true)}>
-                <Terminal className="w-3.5 h-3.5" /> View Logs ({unifiedLogs.length})
-              </Button>
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[#0F172A]">
+              Experiment Summary
             </div>
 
             <div className="space-y-2.5 text-[12.5px]">
