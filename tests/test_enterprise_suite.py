@@ -280,14 +280,25 @@ def test_profiler_high_corr_pairs_respect_all_methods():
 def test_batch_mode_reports_honest_engine():
     df = _make_regression_df(180)
     with tempfile.TemporaryDirectory() as td:
+        with pytest.raises(ValueError, match="Incremental batch training is not supported"):
+            run_real_training_suite(
+                df,
+                target_column="price",
+                algorithms=["ridge", "gradient_boosting"],
+                batch_size=50,
+                max_batches=3,
+                cv_folds=3,
+                artifact_dir=Path(td),
+            )
         res = run_real_training_suite(
             df,
             target_column="price",
-            algorithms=["ridge", "gradient_boosting"],
+            algorithms=["sgd_regressor"],
             batch_size=50,
             max_batches=3,
             cv_folds=3,
             artifact_dir=Path(td),
+            mlflow_tracking_uri="",
         )
-        assert res["engine"] == "numpy_histogram_batched"
-        assert res["models"][0]["r2"] > 0.7
+        assert res["engine"] == "scikit-learn-sgd-incremental"
+        assert res["models"][0]["algorithmId"] == "sgd_regressor"
