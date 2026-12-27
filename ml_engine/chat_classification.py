@@ -15,6 +15,12 @@ def train_classifiers(df, req, directory, tracking_uri, progress, cancelled):
             req.algorithms, req.cv_folds, req.test_size, req.random_seed,
             tracking_uri, experiment.name, req.feature_engineering, req.prep_configs,
             cancelled, progress, artifact_dir=directory,
+            validation_strategy=getattr(req, "validation_strategy", "stratified_kfold"),
+            group_column=getattr(req, "group_column", ""),
+            time_column=getattr(req, "time_column", ""),
+            n_repeats=getattr(req, "n_repeats", 2),
+            val_size=getattr(req, "val_size", None),
+            shuffle_split=getattr(req, "shuffle_split", True),
         )
         winner = results["models"][0]
         results.update(parent_run_id=parent.info.run_id, mlflow_enabled=True, classification={

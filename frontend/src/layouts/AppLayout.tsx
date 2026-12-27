@@ -12,7 +12,6 @@ import {
   Bell,
   HelpCircle,
   Sparkles,
-  CheckCircle2,
   Server,
 } from 'lucide-react';
 import { useAutoMLStore } from '../stores/useAutoMLStore';
@@ -362,9 +361,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
             <li><strong>Governance:</strong> Register & promote versions in the live MLflow Model Registry.</li>
             <li><strong>Review:</strong> Review final configuration, holdout evaluation, and launch deployment/monitoring.</li>
           </ol>
-          <div className="flex items-center gap-2 text-emerald-700 text-[12px] font-medium pt-2">
-            <CheckCircle2 className="w-4 h-4" /> Zero fake metrics or silent mock fallbacks.
-          </div>
+
         </div>
       </Drawer>
     </div>

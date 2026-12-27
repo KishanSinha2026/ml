@@ -99,6 +99,7 @@ app.add_middleware(
 
 _ACTIVE_JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
+_JOB_SUBMIT_LOCK = threading.Lock()
 ARTIFACTS_DIR = DATA_DIR / "artifacts"
 ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 SNAPSHOTS_DIR = DATA_DIR / "snapshots"
@@ -431,11 +432,27 @@ def on_startup():
     _ensure_schema_columns()
     with SessionLocal() as db:
         for dep in db.query(DeploymentEntry).all():
+            if dep.serving_mode == "mlflow_models_serve" and dep.status == "Running" and dep.serving_port:
+                # Probe real serving process /ping before declaring stopped (recover surviving processes!)
+                alive = False
+                try:
+                    with httpx.Client(timeout=1.5) as _hc:
+                        alive = _hc.get(f"http://127.0.0.1:{int(dep.serving_port)}/ping").status_code == 200
+                except Exception:
+                    alive = False
+                if alive:
+                    dep.last_health_check_at = datetime.utcnow()
+                    dep.last_error = ""
+                    continue
             if dep.serving_mode != "mlflow_models_serve" or dep.status in ("Running", "Starting", "Stopping"):
                 dep.status = "Stopped"
-                dep.last_error = "Runtime not verified after restart; explicit restart required."
+                dep.last_error = "Serving process did not survive restart; explicit restart required."
                 dep.serving_pid = dep.serving_port = None
                 dep.serving_uri = ""
+        # Scheduler recovery: reset monitoring jobs stuck in 'running' after an interrupted restart
+        for cfg in db.query(MonitoringConfigEntry).filter(MonitoringConfigEntry.last_status == "running").all():
+            cfg.last_status = "interrupted"
+            cfg.last_error = "Scheduler interrupted by backend restart; will re-run on next due tick."
         # Local job reliability: accurately flag interrupted in-flight training jobs after backend restart
         for j in db.query(TrainingRunRecord).filter(TrainingRunRecord.status.in_(("queued", "running"))).all():
             j.status = "interrupted"
@@ -1309,33 +1326,36 @@ def start_training_async(req: TrainRequest, db: Session = Depends(get_db)):
         raise HTTPException(400, str(exc)) from exc
     if SKLEARN_ERROR:
         raise HTTPException(503, SKLEARN_ERROR)
-    # Prevent duplicate active training on identical immutable snapshot + target
-    dup_active = (
-        db.query(TrainingRunRecord)
-        .filter(
-            TrainingRunRecord.dataset_snapshot_id == req.snapshot_id,
-            TrainingRunRecord.target_column == req.target_column,
-            TrainingRunRecord.status.in_(("queued", "running")),
+    # Serialize duplicate-job check + insert under _JOB_SUBMIT_LOCK + DB lock to prevent race conditions
+    with _JOB_SUBMIT_LOCK:
+        if db.bind and db.bind.dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(77200402)"))
+        dup_active = (
+            db.query(TrainingRunRecord)
+            .filter(
+                TrainingRunRecord.dataset_snapshot_id == req.snapshot_id,
+                TrainingRunRecord.target_column == req.target_column,
+                TrainingRunRecord.status.in_(("queued", "running")),
+            )
+            .first()
         )
-        .first()
-    )
-    if dup_active:
-        raise HTTPException(
-            status_code=409,
-            detail=f"An active training job ('{dup_active.id}') is already running on snapshot '{req.snapshot_id}' for target '{req.target_column}'.",
-        )
-    db.add(TrainingRunRecord(
-        id=job_id, label=req.run_label, status="queued", dataset_snapshot_id=req.snapshot_id,
-        connection_id=req.connection_id, schema_name=req.schema_name, table_name=req.table_name,
-        target_column=req.target_column, problem_type="classification" if req.classification else "regression",
-        experiment_id="", parent_run_id="", best_model="", engine="",
-        config_json=req.model_dump_json(),
-        payload_json=json.dumps({"dataset_snapshot_id": req.snapshot_id, "dataset_snapshot_sha256": checksum}),
-    ))
-    _audit(db, "training_queued", "training_job", job_id, json.dumps({
-        "snapshot_id": req.snapshot_id, "snapshot_sha256": checksum,
-    }))
-    db.commit()
+        if dup_active:
+            raise HTTPException(
+                status_code=409,
+                detail=f"An active training job ('{dup_active.id}') is already running on snapshot '{req.snapshot_id}' for target '{req.target_column}'.",
+            )
+        db.add(TrainingRunRecord(
+            id=job_id, label=req.run_label, status="queued", dataset_snapshot_id=req.snapshot_id,
+            connection_id=req.connection_id, schema_name=req.schema_name, table_name=req.table_name,
+            target_column=req.target_column, problem_type="classification" if req.classification else "regression",
+            experiment_id="", parent_run_id="", best_model="", engine="",
+            config_json=req.model_dump_json(),
+            payload_json=json.dumps({"dataset_snapshot_id": req.snapshot_id, "dataset_snapshot_sha256": checksum}),
+        ))
+        _audit(db, "training_queued", "training_job", job_id, json.dumps({
+            "snapshot_id": req.snapshot_id, "snapshot_sha256": checksum,
+        }))
+        db.commit()
     with _JOBS_LOCK:
         _ACTIVE_JOBS[job_id] = {
             "job_id": job_id,

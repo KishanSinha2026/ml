@@ -87,7 +87,8 @@ def test_mcp_invoke_honest_execution_mode_and_no_latest_fallback():
                 "amount": [float(i) for i in range(120)],
                 "target": [float(i * 2.5 + 1.0) for i in range(120)],
             })
-            with patch("backend.app.main._load_df_from_connection", return_value=fake_df):
+            with patch("backend.app.main._load_df_from_connection", return_value=fake_df), \
+                 patch("backend.app.services.mcp_client.invoke_mcp_tool_remote", return_value=(False, None, "offline in unit test")):
                 resp = client.post("/api/v1/mcp/invoke", json={
                     "tool_name": "auto_select_training_parameters",
                     "arguments": {"connection_id": "c1", "table_name": "orders", "target_column": "target"},

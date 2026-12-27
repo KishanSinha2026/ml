@@ -391,30 +391,16 @@ export function AutoMLWorkspacePage() {
           {activeStage === 9 && <ReviewStepV2 />}
         </div>
 
-        {/* Sticky Right-hand EXPERIMENT SUMMARY Panel + Logs Button (same pattern as Training step) */}
+        {/* Sticky Right-hand EXPERIMENT SUMMARY Panel + compact View Logs button (exact match to Training step) */}
         <aside className="xl:col-span-3 xl:sticky xl:top-[68px] space-y-3">
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              className="w-full justify-center"
-              onClick={() => setLogsOpen(true)}
-            >
-              <span
-                className={cn(
-                  'w-2 h-2 rounded-full shrink-0',
-                  lastTrainError
-                    ? 'bg-red-500'
-                    : (busy || isTraining)
-                    ? 'bg-emerald-500 animate-pulse'
-                    : 'bg-blue-500'
-                )}
-              />
-              <Terminal className="w-3.5 h-3.5" /> View Logs ({unifiedLogs.length})
-            </Button>
-          </div>
           <div className="bg-white border border-[#E2E8F0] rounded-[12px] p-5 space-y-4 shadow-subtle">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-[#0F172A]">
-              Experiment Summary
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#0F172A]">
+                Experiment Summary
+              </div>
+              <Button variant="secondary" size="sm" onClick={() => setLogsOpen(true)}>
+                <Terminal className="w-3.5 h-3.5" /> View Logs ({unifiedLogs.length})
+              </Button>
             </div>
 
             <div className="space-y-2.5 text-[12.5px]">

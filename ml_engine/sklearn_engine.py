@@ -204,6 +204,12 @@ def train_classification_suite(
     mlflow_experiment_name: str = "provai_classification",
     feature_engineering=None, prep_configs=None, cancelled=None, progress=None,
     artifact_dir: Path | None = None,
+    validation_strategy: str = "stratified_kfold",
+    group_column: str = "",
+    time_column: str = "",
+    n_repeats: int = 2,
+    val_size: float | None = None,
+    shuffle_split: bool = True,
 ) -> dict[str, Any]:
     require_sklearn()
     t0 = time.perf_counter()
@@ -228,27 +234,60 @@ def train_classification_suite(
 
     num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(work[c])]
     cat_cols = [c for c in feature_cols if c not in num_cols]
+    strategy = str(validation_strategy or "stratified_kfold").lower()
+    allowed_strategies = ("kfold", "stratified_kfold", "group_kfold", "repeated_kfold", "timeseries_split")
+    if strategy not in allowed_strategies:
+        raise ValueError(f"Unsupported validation_strategy '{strategy}'. Supported: {', '.join(allowed_strategies)}")
+    if strategy == "group_kfold" and (not group_column or group_column not in work.columns):
+        raise ValueError("group_kfold requires an explicit valid group_column present in the dataset.")
+    if strategy == "timeseries_split":
+        if not time_column or time_column not in work.columns:
+            raise ValueError("timeseries_split requires an explicit valid time_column present in the dataset.")
+        parsed_t = pd.to_datetime(work[time_column], errors="coerce")
+        if parsed_t.isna().any():
+            raise ValueError(f"time_column '{time_column}' contains unparseable datetime values.")
+        work = work.assign(__provai_sort_t__=parsed_t).sort_values("__provai_sort_t__", kind="mergesort").drop(columns=["__provai_sort_t__"]).reset_index(drop=True)
+        shuffle_split = False
+
+    # Keep group/time columns out of model features if not explicitly needed
+    feature_cols = [c for c in feature_cols if c in work.columns]
     X = work[feature_cols]
     y = work[target_column]
     is_binary = len(vc) == 2
 
-    # Strict 3-way stratified split:
+    # Strict 3-way split (chronological for timeseries_split; stratified otherwise):
     #   - X_train: model fitting & CV
     #   - X_val: candidate comparison, diagnostics, confusion matrix & explainability
     #   - X_holdout: LOCKED final holdout — NEVER accessed during candidate evaluation!
-    X_dev, X_holdout, y_dev, y_holdout = train_test_split(X, y, test_size=test_size, stratify=y, random_state=random_seed)
-    val_ratio = min(0.35, max(0.15, 0.2 / max(0.2, 1.0 - test_size)))
-    if len(X_dev) < 20 or int(y_dev.value_counts().min()) < 2:
-        raise ValueError(
-            "Dataset cannot form valid independent stratified train, validation, and holdout partitions "
-            f"(dev_rows={len(X_dev)}, min_class_count={int(y_dev.value_counts().min())})."
+    eff_val_size = float(val_size) if val_size is not None else min(0.35, max(0.15, 0.2 / max(0.2, 1.0 - test_size)))
+    if strategy == "timeseries_split":
+        n_tot = len(work)
+        n_hold = max(2, int(round(n_tot * test_size)))
+        n_val = max(2, int(round(n_tot * eff_val_size)))
+        if n_tot - n_hold - n_val < 6:
+            raise ValueError("Dataset too small for independent chronological train/validation/holdout splits.")
+        train_end = n_tot - n_hold - n_val
+        val_end = n_tot - n_hold
+        X_train, y_train = X.iloc[:train_end], y.iloc[:train_end]
+        X_val, y_val = X.iloc[train_end:val_end], y.iloc[train_end:val_end]
+        X_holdout, y_holdout = X.iloc[val_end:], y.iloc[val_end:]
+        groups_train = None
+    else:
+        X_dev, X_holdout, y_dev, y_holdout = train_test_split(X, y, test_size=test_size, stratify=y, random_state=random_seed)
+        if len(X_dev) < 20 or int(y_dev.value_counts().min()) < 2:
+            raise ValueError(
+                "Dataset cannot form valid independent stratified train, validation, and holdout partitions "
+                f"(dev_rows={len(X_dev)}, min_class_count={int(y_dev.value_counts().min())})."
+            )
+        val_ratio = eff_val_size / max(0.2, 1.0 - test_size)
+        val_ratio = min(0.45, max(0.1, val_ratio))
+        X_train, X_val, y_train, y_val = train_test_split(
+            X_dev, y_dev, test_size=val_ratio, stratify=y_dev, random_state=random_seed + 17
         )
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_dev, y_dev, test_size=val_ratio, stratify=y_dev, random_state=random_seed + 17
-    )
+        groups_train = work.loc[X_train.index, group_column].to_numpy() if strategy == "group_kfold" else None
     if len(X_train) < 4 or len(X_val) < 2 or int(y_train.value_counts().min()) < 2:
         raise ValueError(
-            "Stratified split left insufficient rows or minority-class samples for independent train/validation evaluation."
+            "Split left insufficient rows or minority-class samples for independent train/validation evaluation."
         )
     X_exp_bg, X_exp_val, y_exp_val = X_train, X_val, y_val
 
@@ -279,8 +318,21 @@ def train_classification_suite(
     if unsupported:
         raise ValueError(f"Unsupported classification algorithm(s): {unsupported}. Supported: {list(SUPPORTED_CLASSIFIERS.keys())}")
 
+    from sklearn.model_selection import GroupKFold, KFold, RepeatedKFold, TimeSeriesSplit
     eff_folds = max(2, min(cv_folds, int(y_train.value_counts().min())))
-    skf = StratifiedKFold(n_splits=eff_folds, shuffle=True, random_state=random_seed)
+    if strategy == "group_kfold":
+        n_groups = int(len(np.unique(groups_train)))
+        if n_groups < eff_folds:
+            raise ValueError(f"group_kfold requires at least {eff_folds} distinct groups in '{group_column}' (found {n_groups}).")
+        skf = GroupKFold(n_splits=eff_folds)
+    elif strategy == "timeseries_split":
+        skf = TimeSeriesSplit(n_splits=eff_folds)
+    elif strategy == "repeated_kfold":
+        skf = RepeatedKFold(n_splits=eff_folds, n_repeats=max(2, min(5, int(n_repeats or 2))), random_state=random_seed)
+    elif strategy == "kfold":
+        skf = KFold(n_splits=eff_folds, shuffle=shuffle_split, random_state=random_seed if shuffle_split else None)
+    else:
+        skf = StratifiedKFold(n_splits=eff_folds, shuffle=shuffle_split, random_state=random_seed if shuffle_split else None)
 
     def make_clf(aid: str):
         if aid == "logistic_regression":
@@ -322,7 +374,11 @@ def train_classification_suite(
             ("prep", FittedFeatures(num_cols, cat_cols, prep_configs or {}, settings)),
             ("model", make_clf(aid)),
         ])
-        cv_scores = cross_val_score(pipe, X_train, y_train, cv=skf, scoring="f1_weighted", error_score="raise")
+        cv_scores = cross_val_score(
+            pipe, X_train, y_train,
+            groups=groups_train if strategy == "group_kfold" else None,
+            cv=skf, scoring="f1_weighted", error_score="raise",
+        )
         pipe.fit(X_train, y_train)
         # STRICT: evaluate candidates ONLY on X_val (X_holdout remains LOCKED!)
         y_pred = pipe.predict(X_val)
@@ -434,6 +490,7 @@ def train_classification_suite(
         "library_versions": get_library_versions(),
         "experiment_id": str(exp_id),
         "feature_columns": feature_cols,
+        "validation_strategy": strategy,
         "cv_folds": eff_folds,
         "train_rows": int(len(X_train)),
         "val_rows": int(len(X_val)),
