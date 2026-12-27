@@ -514,6 +514,8 @@ export const api = {
     random_seed?: number;
     optuna_enabled?: boolean;
     optuna_trials?: number;
+    prep_configs?: Record<string, unknown>;
+    feature_engineering?: Record<string, unknown>;
   }) =>
     apiFetch<{
       problem_type: string;

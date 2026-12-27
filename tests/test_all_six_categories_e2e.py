@@ -134,12 +134,15 @@ def test_category5_forecasting_e2e():
             df, time_column="date", target_column="sales",
             algorithms=["ridge_lag"], n_lags=7, horizon=5, cv_folds=3,
             optuna_enabled=True, optuna_trials=3, optimization_metric=metric,
+            expose_holdout=False,
         )
         assert res["problem_type"] == "forecasting"
         assert res["validation_strategy"] == "timeseries_split"
+        assert res["holdout_locked"] is True
         assert res["optimization_metric"] == metric
         ridge = next(m for m in res["models"] if m["algorithmId"] == "ridge_lag")
-        assert ridge["metrics"]["r2"] > 0.85
+        assert "r2" not in ridge["metrics"]  # Holdout metrics stay gated until approval!
+        assert f"cv_{metric}_mean" in ridge["metrics"]
         assert len(ridge["optunaTrials"]) == 3
         assert ridge["optunaTrials"][0]["metric"] == metric
         assert len(ridge["forecast"]) == 5

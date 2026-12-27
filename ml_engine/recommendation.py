@@ -299,9 +299,17 @@ def train_recommendation_suite(
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
             })
 
-        # Rank candidates strictly by INNER validation metrics (never peeking at final holdout!)
+        # Rank candidates strictly by INNER validation metrics — NEVER fall back to final holdout!
+        if not inner_val_by_user:
+            raise ValueError(
+                "Insufficient user interaction history to form an independent inner validation split "
+                "(requires users with >= 3 distinct items to separate tuning, comparison, and final holdout)."
+            )
+
         def _rank_key(r: dict[str, Any]):
-            vm = r.get("validation_metrics") or r["metrics"]
+            vm = r.get("validation_metrics")
+            if not vm:
+                raise ValueError(f"Missing inner validation metrics for candidate '{r.get('algorithmId')}'.")
             return (1 if r["isBaseline"] else 0, -float(vm.get(opt_metric, 0.0)), -float(vm.get("hit_rate_at_k", 0.0)))
 
         results.sort(key=_rank_key)

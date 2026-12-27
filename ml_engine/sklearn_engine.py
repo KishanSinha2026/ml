@@ -901,7 +901,7 @@ def train_anomaly_suite(
 
     def _fit_anom(aid: str, p: dict[str, Any], use_holdout: bool = False):
         cont = float(p.get("contamination", contamination))
-        X_src = X_fit if (use_holdout and aid != "lof") else X
+        X_src = X_fit if (eval_split_active and aid != "lof") else X
         if aid == "isolation_forest":
             model = IsolationForest(
                 contamination=cont,
@@ -1023,11 +1023,11 @@ def train_anomaly_suite(
                     else:
                         tp["nu"] = trial.suggest_float("nu", 0.01, 0.35)
                         tp["gamma"] = trial.suggest_categorical("gamma", ["scale", "auto"])
-                    try:
-                        _, _, p_arr, s_arr = _fit_anom(aid, tp, use_holdout=False)
-                        sc, _ = _score_anom(p_arr, s_arr, y_fit_a if aid != "lof" else y_true)
-                    except Exception:
-                        sc = -1.0
+                    _, _, p_arr, s_arr = _fit_anom(aid, tp, use_holdout=False)
+                    y_ref_tune = None if y_true is None else (y_fit_a if (eval_split_active and aid != "lof") else y_true)
+                    if y_ref_tune is not None and len(p_arr) != len(y_ref_tune):
+                        raise ValueError(f"Anomaly Optuna length mismatch for '{aid}': preds={len(p_arr)} vs labels={len(y_ref_tune)}.")
+                    sc, _ = _score_anom(p_arr, s_arr, y_ref_tune)
                     optuna_history.append({"number": trial.number, "params": tp, "score": round(float(sc), 4), "metric": eff_metric})
                     return sc
 
@@ -1037,12 +1037,15 @@ def train_anomaly_suite(
             use_ho = bool(eval_split_active and aid != "lof")
             supports_predict, fitted_model, preds, scores = _fit_anom(aid, best_params, use_holdout=use_ho)
             eval_y_ref = (y_ev_a if use_ho else y_true) if y_true is not None else None
+            if eval_y_ref is not None and len(preds) != len(eval_y_ref):
+                raise ValueError(f"Anomaly evaluation length mismatch for '{aid}': preds={len(preds)} vs labels={len(eval_y_ref)}.")
             obj_score, eval_metrics = _score_anom(preds, scores, eval_y_ref)
             eval_scope = (
                 "independent_holdout"
                 if use_ho
                 else ("in_sample_transductive" if aid == "lof" else "unsupervised_in_sample")
             )
+            ranking_comparable = (not eval_split_active) or (aid != "lof")
             n_anom = int(np.sum(preds == -1))
 
             run_id = ""
@@ -1087,6 +1090,7 @@ def train_anomaly_suite(
                 "objective_score": round(float(obj_score), 4),
                 "optimization_metric": eff_metric,
                 "evaluation_scope": eval_scope,
+                "ranking_comparable": ranking_comparable,
                 "labeled_evaluation": y_true is not None,
                 "metrics": eval_metrics,
                 "hyperparameters": best_params,
@@ -1094,7 +1098,8 @@ def train_anomaly_suite(
                 "durationMs": max(1, round((time.perf_counter() - mt0) * 1000)),
             }
             results.append(entry)
-        results.sort(key=lambda r: r["objective_score"], reverse=True)
+        # Never rank in-sample transductive LOF ahead of independent holdout models!
+        results.sort(key=lambda r: (1 if r.get("ranking_comparable", True) else 0, r["objective_score"]), reverse=True)
     finally:
         if parent_ctx is not None:
             parent_ctx.__exit__(None, None, None)

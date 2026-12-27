@@ -1780,33 +1780,60 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
                 holdout_fp = compute_file_sha256(Path(m["artifactPath"]))
 
             # Persistent atomic cross-job reservation keyed by canonical content fingerprint
+            # AND guarded against same-snapshot / seed-change / feature-subset holdout reuse.
             existing_res = db.query(HoldoutReservation).filter_by(content_fingerprint=holdout_fp).first()
+            reservation = None
             if existing_res:
                 if existing_res.training_job_id == training_job_id and existing_res.consumed:
                     persisted = json.loads(existing_res.evaluation_result_json or "{}")
                     return {**persisted, "holdout_status": "completed", "holdout_consumed": True, "idempotent_replay": True}
-                raise ValueError(
-                    f"Reserved holdout observations (canonical sha256:{holdout_fp[:12]}) were already reserved/consumed by job '{existing_res.training_job_id}'. "
-                    "Provide genuinely independent evaluation data for a new unbiased final assessment."
-                )
+                if existing_res.training_job_id == training_job_id and not existing_res.consumed and existing_res.status == "failed":
+                    # Recover failed reservation for legitimate retry of the exact same job
+                    existing_res.status = "evaluating"
+                    existing_res.champion_run_id = model_run_id
+                    db.commit()
+                    reservation = existing_res
+                else:
+                    raise ValueError(
+                        f"Reserved holdout observations (canonical sha256:{holdout_fp[:12]}) were already reserved/consumed by job '{existing_res.training_job_id}'. "
+                        "Provide genuinely independent evaluation data for a new unbiased final assessment."
+                    )
 
-            reservation = HoldoutReservation(
-                id=f"hres_{uuid.uuid4().hex[:10]}",
-                content_fingerprint=holdout_fp,
-                dataset_snapshot_id=job.dataset_snapshot_id or "",
-                training_job_id=training_job_id,
-                champion_run_id=model_run_id,
-                status="evaluating",
-                consumed=0,
-            )
-            db.add(reservation)
-            try:
-                db.commit()
-            except IntegrityError as ie:
-                db.rollback()
-                raise ValueError(
-                    f"Concurrent holdout reservation conflict for canonical fingerprint sha256:{holdout_fp[:12]}."
-                ) from ie
+            # Block seed-change / feature-subset reuse of an already-consumed dataset snapshot
+            if reservation is None and job.dataset_snapshot_id:
+                snap_consumed = (
+                    db.query(HoldoutReservation)
+                    .filter(
+                        HoldoutReservation.dataset_snapshot_id == job.dataset_snapshot_id,
+                        HoldoutReservation.consumed == 1,
+                        HoldoutReservation.training_job_id != training_job_id,
+                    )
+                    .first()
+                )
+                if snap_consumed:
+                    raise ValueError(
+                        f"Snapshot '{job.dataset_snapshot_id}' already had its holdout consumed by job '{snap_consumed.training_job_id}'. "
+                        "Changing random seeds or selected features cannot reuse consumed evaluation data — upload/create an independent holdout dataset."
+                    )
+
+            if reservation is None:
+                reservation = HoldoutReservation(
+                    id=f"hres_{uuid.uuid4().hex[:10]}",
+                    content_fingerprint=holdout_fp,
+                    dataset_snapshot_id=job.dataset_snapshot_id or "",
+                    training_job_id=training_job_id,
+                    champion_run_id=model_run_id,
+                    status="evaluating",
+                    consumed=0,
+                )
+                db.add(reservation)
+                try:
+                    db.commit()
+                except IntegrityError as ie:
+                    db.rollback()
+                    raise ValueError(
+                        f"Concurrent holdout reservation conflict for canonical fingerprint sha256:{holdout_fp[:12]}."
+                    ) from ie
 
             res = evaluate_artifact_on_holdout(m["artifactPath"])
             now = datetime.utcnow()
@@ -1851,6 +1878,12 @@ def evaluate_champion_holdout(training_job_id: str, model_run_id: str, db: Sessi
             db.commit()
             return {**res_payload, "holdout_status": "completed", "holdout_consumed": True}
         except Exception as exc:
+            db.rollback()
+            # Recover failed unconsumed reservation so legitimate retries of the same job are never blocked
+            if "reservation" in locals() and reservation is not None:
+                res_err = db.get(HoldoutReservation, reservation.id)
+                if res_err and not res_err.consumed:
+                    res_err.status = "failed"
             champ_err = db.get(ChampionSelection, champ.id)
             if champ_err and not champ_err.holdout_evaluated:
                 champ_err.holdout_status = "failed"
@@ -3218,6 +3251,8 @@ class ClusteringRequest(BaseModel):
     random_seed: int = 42
     optuna_enabled: bool = False
     optuna_trials: int = Field(6, ge=2, le=30)
+    prep_configs: dict[str, Any] = Field(default_factory=dict)
+    feature_engineering: dict[str, Any] = Field(default_factory=dict)
 
 
 @app.post(f"{settings.api_prefix}/automl/clustering/run")
@@ -3239,6 +3274,8 @@ def run_clustering_endpoint(req: ClusteringRequest, db: Session = Depends(get_db
             random_seed=req.random_seed,
             optuna_enabled=req.optuna_enabled,
             optuna_trials=req.optuna_trials,
+            prep_configs=req.prep_configs or None,
+            feature_engineering=req.feature_engineering or None,
             mlflow_tracking_uri=settings.mlflow_tracking_uri,
             mlflow_experiment_name=f"{settings.mlflow_experiment_prefix}_clustering_{req.table_name}",
         )

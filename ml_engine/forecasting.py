@@ -76,6 +76,7 @@ def train_forecasting_suite(
     optuna_enabled: bool = False,
     optuna_trials: int = 6,
     optimization_metric: str = "rmse",
+    expose_holdout: bool = False,
     mlflow_tracking_uri: str | None = None,
     mlflow_experiment_name: str = "provai_forecasting",
 ) -> dict[str, Any]:
@@ -198,7 +199,16 @@ def train_forecasting_suite(
                     "cv_rmse_std": round(float(np.std(b_rmses)), 4),
                     "cv_smape_mean": round(float(np.mean(b_smapes)), 4) if b_smapes else 0.0,
                 }
-                hold_pred = X_hold[:, 0]
+                # Multi-step recursive naive baseline matching configured horizon (repeat last observed value before each origin)
+                b_hold_list: list[float] = []
+                raw_hold_start_b = eff_lags + split_idx
+                h_step_b = max(1, int(horizon))
+                for offset_b in range(0, len(y_hold), h_step_b):
+                    origin_b = raw_hold_start_b + offset_b
+                    anchor_val = float(values[origin_b - 1])
+                    chunk_b = min(h_step_b, len(y_hold) - offset_b)
+                    b_hold_list.extend([anchor_val] * chunk_b)
+                hold_pred = np.asarray(b_hold_list, dtype=float)
                 history = list(values[-eff_lags:])
                 future_preds = [round(float(history[-1]), 4) for _ in range(max(1, int(horizon)))]
             else:
@@ -257,7 +267,8 @@ def train_forecasting_suite(
                     buf.append(nxt)
 
             hold_m = _metrics(y_hold, hold_pred, in_sample_naive_mae=in_sample_naive_mae)
-            metrics = {**hold_m, **cv_stats}
+            # Keep final holdout metrics gated until champion approval (unless expose_holdout=True)
+            metrics = {**hold_m, **cv_stats} if expose_holdout else {**cv_stats}
             run_id = ""
             pyfunc_uri = None
             if mlflow_tracking_uri:
@@ -321,6 +332,8 @@ def train_forecasting_suite(
                 "runId": run_id,
                 "pyfuncUri": pyfunc_uri,
                 "metrics": metrics,
+                "cv_metrics": cv_stats,
+                "holdout_locked": not expose_holdout,
                 "hyperparameters": best_params,
                 "optunaTrials": optuna_history,
                 "optimization_metric": opt_metric,
@@ -351,6 +364,7 @@ def train_forecasting_suite(
         "holdout_rows": int(len(X_hold)),
         "validation_strategy": "timeseries_split",
         "evaluation_mode": "recursive_multi_step",
+        "holdout_locked": not expose_holdout,
         "optimization_metric": opt_metric,
         "optuna_enabled": bool(optuna_enabled),
         "duration_ms": max(1, round((time.perf_counter() - t0) * 1000)),

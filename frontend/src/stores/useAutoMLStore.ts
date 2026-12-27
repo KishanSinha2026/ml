@@ -661,6 +661,12 @@ export const useAutoMLStore = create<AutoMLStore>((set, get) => ({
           random_seed: s.randomSeed,
           optuna_enabled: s.optunaEnabled,
           optuna_trials: s.optunaTrials,
+          prep_configs: s.prepConfigs,
+          feature_engineering: {
+            ...s.featureEng,
+            derived: s.engineeredFeatures,
+            selection: s.featureSelectionMethod,
+          },
         });
         set({
           isTraining: false,
